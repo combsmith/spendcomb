@@ -98,6 +98,18 @@ jobs:
           distribution: temurin
           java-version: "21"
 
+      - name: Disable SonarCloud Automatic Analysis for CI coverage scan
+        if: env.SONAR_TOKEN != ''
+        run: |
+          code=$(curl -sS -o /tmp/autoscan.json -w '%{http_code}' \
+            --connect-timeout 15 --max-time 30 --proto '=https' --proto-redir '=https' \
+            -X POST -H "Authorization: Bearer ${SONAR_TOKEN}" \
+            "https://sonarcloud.io/api/autoscan/activation?projectKey=${GITHUB_REPOSITORY_OWNER}_${GITHUB_REPOSITORY#*/}&enable=false" || echo "000")
+          echo "autoscan/activation HTTP ${code}"
+          if [ "${code}" -ge 400 ]; then
+            cat /tmp/autoscan.json || true
+          fi
+
       - name: SonarCloud Scan
         id: sonar
         if: env.SONAR_TOKEN != ''

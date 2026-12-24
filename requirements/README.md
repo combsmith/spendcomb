@@ -35,7 +35,7 @@ uv pip compile pyproject.toml requirements/build-backend.in \
 
 uv pip compile pyproject.toml requirements/build-backend.in \
   --extra test --extra beancount --extra fava --extra mcp --extra mutation \
-  --python-version 3.12 --generate-hashes --no-annotate \
+  --universal --python-version 3.11 --generate-hashes --no-annotate \
   -o requirements/mutation/requirements.txt
 
 uv pip compile pyproject.toml requirements/build-backend.in \

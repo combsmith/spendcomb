@@ -413,8 +413,8 @@ actionlint.tar.gz
 
 # Dependencies / build output
 node_modules/
-dist/
-build/
+/dist/
+/build/
 coverage/
 
 # Logs
@@ -424,8 +424,6 @@ coverage/
 __pycache__/
 *.py[cod]
 *$py.class
-build/
-dist/
 *.egg-info/
 .venv/
 .pytest_cache/

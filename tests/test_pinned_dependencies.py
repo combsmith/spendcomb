@@ -15,6 +15,7 @@ REQ_DIR = ROOT / "requirements"
 PYPROJECT = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
 LOCK_EXTRAS: dict[str, list[str]] = {
+    "../requirements.txt": [],
     "minimal/requirements.txt": [],
     "ci/requirements.txt": ["test", "beancount", "fava", "mcp"],
     "build/requirements.txt": ["build"],
