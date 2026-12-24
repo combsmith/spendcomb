@@ -1,6 +1,6 @@
 ---
 name: spendcomb
-description: Offline-first subscription-creep, price-hike, zombie-renewal, and anomaly watchdog across Beancount, Fava, hledger, Firefly III, Actual Budget, Plaid, SimpleFIN, CSV, and OFX exports. Keeps every calculation deterministic in Python, defaults to read-only, gates mutations behind --write, and never submits cancellations, payments, or disputes.
+description: Offline-first subscription-creep, price-hike, zombie-renewal, and anomaly watchdog across Beancount, Fava, hledger, Firefly III, Actual Budget, Plaid, SimpleFIN, CSV, and OFX exports. Keeps every calculation deterministic in Python, defaults to read-only, gates CLI mutations behind --write, gates MCP mutations behind --allow-write, protects Fava POST mutations with CSRF/read-only controls, and never submits cancellations, payments, or disputes.
 ---
 
 # SpendComb

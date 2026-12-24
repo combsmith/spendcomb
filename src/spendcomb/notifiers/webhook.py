@@ -9,7 +9,12 @@ import urllib.error
 import urllib.request
 from collections.abc import Sequence
 
-from spendcomb._safe_io import build_safe_opener, read_bounded_response, validate_endpoint_url
+from spendcomb._safe_io import (
+    build_safe_opener,
+    read_bounded_response,
+    resolve_pinned_address,
+    validate_endpoint_url,
+)
 from spendcomb.exceptions import InputLimitError
 from spendcomb.models import Finding, SeverityType
 from spendcomb.state import tx_fingerprint
@@ -91,6 +96,7 @@ class WebhookNotifier:
         timeout: float = 10.0,
     ) -> None:
         self.url = validate_endpoint_url(url, allow_local_targets=allow_local_targets)
+        resolve_pinned_address(self.url, allow_local_targets=allow_local_targets)
         self.secret = secret
         self.allow_local_targets = allow_local_targets
         self.min_severity = min_severity
@@ -116,10 +122,13 @@ class WebhookNotifier:
         if self.secret:
             headers["X-SpendComb-Signature"] = sign_payload(body, self.secret)
         validate_endpoint_url(self.url, allow_local_targets=self.allow_local_targets)
+        pinned = resolve_pinned_address(self.url, allow_local_targets=self.allow_local_targets)
         req = urllib.request.Request(  # noqa: S310
             self.url, data=body, headers=headers, method="POST"
         )
-        opener = build_safe_opener(allow_local_targets=self.allow_local_targets)
+        opener = build_safe_opener(
+            allow_local_targets=self.allow_local_targets, pinned_address=pinned
+        )
         try:
             with opener.open(req, timeout=self.timeout) as resp:
                 status = int(getattr(resp, "status", resp.getcode()))

@@ -13,7 +13,6 @@ from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Finding, Transaction
 from spendcomb.normalize import normalize_merchant
 
-_TWO_PLACES = Decimal("0.01")
 _FOUR_PLACES = Decimal("0.0001")
 
 
@@ -22,9 +21,7 @@ def _decimal_median(values: Sequence[Decimal]) -> Decimal:
     mid = len(ordered) // 2
     if len(ordered) % 2 == 1:
         return ordered[mid]
-    return ((ordered[mid - 1] + ordered[mid]) / Decimal("2")).quantize(
-        _TWO_PLACES, rounding=ROUND_HALF_UP
-    )
+    return (ordered[mid - 1] + ordered[mid]) / Decimal("2")
 
 
 def _build_feature_rows(
@@ -47,22 +44,39 @@ def _build_feature_rows(
     last_seen: dict[tuple[str, str], datetime.date] = {}
     rows: list[list[float]] = []
     medians: list[Decimal] = []
+    gaps: list[float | None] = []
+    gap_keys: list[tuple[str, str]] = []
     for tx, mkey in zip(eligible, mkeys, strict=True):
         key = (tx.account, mkey)
         med = medians_by_key[key]
         prev_date = last_seen.get(key)
-        gap_days = float((tx.posted_date - prev_date).days) if prev_date is not None else 365.0
+        gap_days = float((tx.posted_date - prev_date).days) if prev_date is not None else None
         last_seen[key] = tx.posted_date
+        gaps.append(gap_days)
+        gap_keys.append(key)
         amt_f = float(tx.amount)
         rows.append(
             [
                 math.log1p(amt_f),
                 math.log1p(float(counts_by_key[key])),
                 math.log1p(abs(amt_f - float(med))),
-                gap_days,
+                0.0,
             ]
         )
         medians.append(med)
+    # Impute missing first-seen intervals with a neutral (median) value so the
+    # first transaction of a group is not an artificial temporal outlier.
+    known = sorted(g for g in gaps if g is not None)
+    overall = known[len(known) // 2] if known else 0.0
+    per_key: dict[tuple[str, str], list[float]] = defaultdict(list)
+    for g, k in zip(gaps, gap_keys, strict=True):
+        if g is not None:
+            per_key[k].append(g)
+    for row, g, k in zip(rows, gaps, gap_keys, strict=True):
+        if g is None:
+            vals = sorted(per_key.get(k, []))
+            g = vals[len(vals) // 2] if vals else overall
+        row[3] = g
     return eligible, mkeys, medians, rows
 
 

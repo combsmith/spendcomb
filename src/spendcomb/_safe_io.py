@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import errno
+import http.client
 import io
 import ipaddress
 import os
@@ -416,8 +417,82 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
-def build_safe_opener(*, allow_local_targets: bool = False) -> urllib.request.OpenerDirector:
-    """Create a urllib opener enforcing safe redirect and SSRF validation."""
-    return urllib.request.build_opener(
-        _SafeRedirectHandler(allow_local_targets=allow_local_targets)
-    )
+def resolve_pinned_address(raw_url: str, *, allow_local_targets: bool = False) -> str:
+    """Validate ``raw_url`` and return one resolved IP to pin the connection to.
+
+    Closes the DNS-rebinding window between validation and connect. Plaintext
+    HTTP is only accepted when every resolved address is non-global (local).
+    """
+    validate_endpoint_url(raw_url, allow_local_targets=allow_local_targets, resolve_dns=False)
+    parsed = urllib.parse.urlsplit(raw_url)
+    hostname = parsed.hostname or ""
+    port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    try:
+        addrs = [ipaddress.ip_address(hostname)]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as exc:
+            raise UnsafeEndpointError(f"Cannot resolve host: {hostname}") from exc
+        addrs = [ipaddress.ip_address(str(i[4][0]).split("%", 1)[0]) for i in infos]
+    if not addrs:
+        raise UnsafeEndpointError(f"Cannot resolve host: {hostname}")
+    for addr in addrs:
+        if not allow_local_targets and _is_disallowed_ip(addr):
+            raise UnsafeEndpointError(f"Blocked non-public resolved address: {addr}")
+        if parsed.scheme.lower() == "http" and addr.is_global:
+            raise UnsafeEndpointError("Plaintext HTTP is only allowed for local addresses")
+    return str(addrs[0])
+
+
+class _PinnedHTTPConnection(http.client.HTTPConnection):
+    pinned_address: str = ""
+
+    def connect(self) -> None:
+        self.sock = socket.create_connection(
+            (self.pinned_address, self.port), self.timeout, self.source_address
+        )
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    pinned_address: str = ""
+
+    def connect(self) -> None:
+        sock = socket.create_connection(
+            (self.pinned_address, self.port), self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self.host)  # type: ignore[attr-defined]
+
+
+class _PinnedHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, address: str) -> None:
+        super().__init__()
+        self._address = address
+
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        conn_cls = type("_Conn", (_PinnedHTTPConnection,), {"pinned_address": self._address})
+        return self.do_open(conn_cls, req)
+
+
+class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, address: str) -> None:
+        super().__init__()
+        self._address = address
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        conn_cls = type("_Conn", (_PinnedHTTPSConnection,), {"pinned_address": self._address})
+        return self.do_open(conn_cls, req)
+
+
+def build_safe_opener(
+    *, allow_local_targets: bool = False, pinned_address: str | None = None
+) -> urllib.request.OpenerDirector:
+    """Create a urllib opener enforcing safe redirect and SSRF validation.
+
+    When ``pinned_address`` is given, connections go to that pre-validated IP
+    (Host header and TLS SNI/verification keep the original hostname).
+    """
+    handlers: list[Any] = [_SafeRedirectHandler(allow_local_targets=allow_local_targets)]
+    if pinned_address is not None:
+        handlers += [_PinnedHTTPHandler(pinned_address), _PinnedHTTPSHandler(pinned_address)]
+    return urllib.request.build_opener(*handlers)
