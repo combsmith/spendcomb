@@ -17,7 +17,7 @@ import urllib.request
 import uuid
 from collections.abc import Callable, Iterator
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, cast
 
 import yaml
 
@@ -452,7 +452,7 @@ class _PinnedHTTPConnection(http.client.HTTPConnection):
 
     def connect(self) -> None:
         self.sock = socket.create_connection(
-            (self.pinned_address, self.port), self.timeout, self.source_address
+            (self.pinned_address, self.port), self.timeout, getattr(self, "source_address", None)
         )
 
 
@@ -462,7 +462,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         sock = socket.create_connection(
-            (self.pinned_address, self.port), self.timeout, self.source_address
+            (self.pinned_address, self.port), self.timeout, getattr(self, "source_address", None)
         )
         context: ssl.SSLContext = getattr(self, "_context", None) or ssl.create_default_context()
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -475,12 +475,8 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
         self._address = address
 
     def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        address = self._address
-
-        class _Conn(_PinnedHTTPConnection):
-            pinned_address = address
-
-        return self.do_open(_Conn, req)
+        conn_cls = type("_Conn", (_PinnedHTTPConnection,), {"pinned_address": self._address})
+        return self.do_open(cast(Any, conn_cls), req)
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
@@ -489,12 +485,8 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
         self._address = address
 
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        address = self._address
-
-        class _Conn(_PinnedHTTPSConnection):
-            pinned_address = address
-
-        return self.do_open(_Conn, req, context=getattr(self, "_context", None))
+        conn_cls = type("_Conn", (_PinnedHTTPSConnection,), {"pinned_address": self._address})
+        return self.do_open(cast(Any, conn_cls), req, context=getattr(self, "_context", None))
 
 
 def build_safe_opener(
