@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import os
 import socket
+import urllib.error
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
@@ -300,3 +301,63 @@ def test_resolve_pinned_address_and_pinned_handlers() -> None:
         https_handler.https_open(urllib.request.Request("https://example.com/hook"))
         conn_cls = mock_open.call_args.args[0]
         assert conn_cls.pinned_address == "93.184.216.34"
+
+def test_pinned_http_opener_connects_to_pinned_address_and_keeps_host() -> None:
+    """The pinned HTTP handler must dial the pinned IP, not re-resolve the hostname."""
+    import http.server
+    import socket
+    import threading
+    from typing import Any
+
+    seen_hosts: list[str] = []
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_hosts.append(self.headers.get("Host", ""))
+            body = b"pinned-ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _Handler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        opener = build_safe_opener(allow_local_targets=True, pinned_address="127.0.0.1")
+        # ``pinned.invalid`` never resolves (RFC 6761); reaching the server proves pinning.
+        real_getaddrinfo = socket.getaddrinfo
+
+        def _no_hostname_lookup(host: str, *args: Any, **kwargs: Any) -> Any:
+            assert host != "pinned.invalid", "pinned hostname must not be resolved"
+            return real_getaddrinfo(host, *args, **kwargs)
+
+        with patch("socket.getaddrinfo", _no_hostname_lookup):
+            with opener.open(f"http://pinned.invalid:{port}/probe", timeout=5) as resp:
+                assert resp.read() == b"pinned-ok"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+    assert seen_hosts == [f"pinned.invalid:{port}"]
+
+
+def test_pinned_https_opener_dials_pinned_address() -> None:
+    """The pinned HTTPS handler must dial the pinned IP on the URL's port."""
+    import socket
+
+    calls: list[tuple[object, ...]] = []
+
+    def _fake_create_connection(*args: object, **kwargs: object) -> socket.socket:
+        calls.append(args)
+        raise OSError("stop before TLS")
+
+    opener = build_safe_opener(pinned_address="93.184.216.34")
+    with patch("spendcomb._safe_io.socket.create_connection", _fake_create_connection):
+        with pytest.raises(urllib.error.URLError):
+            opener.open("https://pinned.invalid:8443/x", timeout=5)
+    assert calls and calls[0][0] == ("93.184.216.34", 8443)
