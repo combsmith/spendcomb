@@ -1,0 +1,50 @@
+{
+  "data": [
+    {
+      "id": "101",
+      "attributes": {
+        "transactions": [
+          {"transaction_journal_id": "FF-0001", "type": "withdrawal", "date": "2025-07-05T00:00:00+00:00", "amount": "14.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "StreamFlix", "description": "Monthly streaming"},
+          {"transaction_journal_id": "FF-0002", "type": "withdrawal", "date": "2025-08-05T00:00:00+00:00", "amount": "14.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "StreamFlix", "description": "Monthly streaming"},
+          {"transaction_journal_id": "FF-0003", "type": "withdrawal", "date": "2025-09-05T00:00:00+00:00", "amount": "15.01", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "StreamFlix", "description": "Monthly streaming"},
+          {"transaction_journal_id": "FF-0004", "type": "withdrawal", "date": "2025-10-05T00:00:00+00:00", "amount": "14.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "StreamFlix", "description": "Monthly streaming"}
+        ]
+      }
+    },
+    {
+      "id": "102",
+      "attributes": {
+        "transactions": [
+          {"transaction_journal_id": "FF-0005", "type": "withdrawal", "date": "2025-07-10T00:00:00+00:00", "amount": "19.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "CloudSuite Pro", "description": "Cloud plan"},
+          {"transaction_journal_id": "FF-0006", "type": "withdrawal", "date": "2025-08-10T00:00:00+00:00", "amount": "19.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "CloudSuite Pro", "description": "Cloud plan"},
+          {"transaction_journal_id": "FF-0007", "type": "withdrawal", "date": "2025-09-10T00:00:00+00:00", "amount": "19.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "CloudSuite Pro", "description": "Cloud plan"},
+          {"transaction_journal_id": "FF-0008", "type": "withdrawal", "date": "2025-10-10T00:00:00+00:00", "amount": "29.99", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "CloudSuite Pro", "description": "Cloud plan"}
+        ]
+      }
+    },
+    {
+      "id": "103",
+      "attributes": {
+        "transactions": [
+          {"transaction_journal_id": "FF-0009", "type": "withdrawal", "date": "2026-06-12T00:00:00+00:00", "amount": "14.95", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "AudioBooks Plus", "description": "Membership"},
+          {"transaction_journal_id": "FF-0010", "type": "withdrawal", "date": "2026-07-12T00:00:00+00:00", "amount": "14.95", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "AudioBooks Plus", "description": "Membership"},
+          {"transaction_journal_id": "FF-0011", "type": "withdrawal", "date": "2026-08-12T00:00:00+00:00", "amount": "14.95", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "AudioBooks Plus", "description": "Membership"},
+          {"transaction_journal_id": "FF-0012", "type": "withdrawal", "date": "2026-06-12T00:00:00+00:00", "amount": "14.95", "currency_code": "USD", "source_name": "Liabilities:CardB", "destination_name": "AudioBooks Plus", "description": "Membership"},
+          {"transaction_journal_id": "FF-0013", "type": "withdrawal", "date": "2026-07-12T00:00:00+00:00", "amount": "14.95", "currency_code": "USD", "source_name": "Liabilities:CardB", "destination_name": "AudioBooks Plus", "description": "Membership"},
+          {"transaction_journal_id": "FF-0014", "type": "withdrawal", "date": "2026-08-12T00:00:00+00:00", "amount": "14.95", "currency_code": "USD", "source_name": "Liabilities:CardB", "destination_name": "AudioBooks Plus", "description": "Membership"}
+        ]
+      }
+    },
+    {
+      "id": "104",
+      "attributes": {
+        "transactions": [
+          {"transaction_journal_id": "FF-0015", "type": "withdrawal", "date": "2026-12-03T00:00:00+00:00", "amount": "6.50", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "CoffeeCorner", "description": "Espresso"},
+          {"transaction_journal_id": "FF-0016", "type": "withdrawal", "date": "2026-12-03T00:00:00+00:00", "amount": "6.50", "currency_code": "USD", "source_name": "Liabilities:CardA", "destination_name": "CoffeeCorner", "description": "Espresso"},
+          {"transaction_journal_id": "FF-0017", "type": "withdrawal", "date": "2026-12-10T00:00:00+00:00", "amount": "420.00", "currency_code": "USD", "source_name": "Liabilities:DormantCard", "destination_name": "UnknownGadgets", "description": "Online order"},
+          {"transaction_journal_id": "FF-XFER", "type": "transfer", "date": "2026-12-11T00:00:00+00:00", "amount": "500.00", "currency_code": "USD", "source_name": "Assets:Checking", "destination_name": "Liabilities:CardA", "description": "Card payment"}
+        ]
+      }
+    }
+  ]
+}

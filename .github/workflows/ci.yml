@@ -133,6 +133,10 @@ jobs:
           print("OK minimal runtime set:", sorted(installed), "core requires:", reqs)
           '
           spendcomb --version
+          spendcomb scan examples/household.csv --html /tmp/report.html --json > /tmp/scan.json
+          spendcomb scan examples/firefly_transactions.json --format firefly --markdown > /tmp/firefly.md
+          spendcomb scan --sandbox > /dev/null
+          test -s /tmp/report.html && test -s /tmp/scan.json && test -s /tmp/firefly.md
 
   secret-scan:
     name: Secret scan (gitleaks)

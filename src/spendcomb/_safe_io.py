@@ -100,6 +100,27 @@ def read_bounded_bytes(path: Path, limit: int | None = None) -> bytes:
         os.close(fd)
 
 
+def read_bounded_text(path: Path, limit: int | None = None) -> str:
+    """Read a regular UTF-8 file up to limit bytes, replacing invalid bytes safely."""
+    return read_bounded_bytes(path, limit=limit).decode("utf-8", errors="replace")
+
+
+def read_bounded_response(resp: Any, limit: int | None = None) -> bytes:
+    """Read an HTTP response stream in 64 KiB chunks enforcing max_document_bytes."""
+    cap = max_document_bytes() if limit is None else limit
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = resp.read(min(65536, cap - total + 1))
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > cap:
+            raise InputLimitError(f"HTTP response exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def read_bounded_lines(
     stream: io.BufferedIOBase | IO[bytes],
     limit: int | None = None,
