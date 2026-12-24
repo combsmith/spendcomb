@@ -34,6 +34,8 @@ class SpendCombConfig:
     allow_local_targets: bool = False
     lookback_days: int | None = None
     active_only: bool = False
+    enable_ml: bool = False
+    ml_min_samples: int = 12
 
 
 def _dec(raw: dict[str, Any], key: str, default: Decimal) -> Decimal:
@@ -76,4 +78,6 @@ def load_config(path: Path | None) -> SpendCombConfig:
             int(data["lookback_days"]) if data.get("lookback_days") is not None else None
         ),
         active_only=bool(data.get("active_only", False)),
+        enable_ml=bool(data.get("enable_ml", False)),
+        ml_min_samples=int(data.get("ml_min_samples", 12)),
     )

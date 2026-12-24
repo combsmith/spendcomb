@@ -64,6 +64,11 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
         action="store_true",
         help="Only report active recurring subscriptions within ~2x cadence recency.",
     )
+    parser.add_argument(
+        "--enable-ml",
+        action="store_true",
+        help="Enable optional PyOD ECOD multivariate outlier detector (spendcomb[ml]).",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")
     parser.add_argument("--html", type=Path, default=None, help="Write read-only HTML report.")
@@ -155,13 +160,14 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
     cfg_path = _sanitize_cli_path(args.config) if args.config is not None else None
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     cfg = load_config(cfg_path)
-    if args.lookback_days is not None or args.active_only:
+    if args.lookback_days is not None or args.active_only or args.enable_ml:
         cfg = replace(
             cfg,
             lookback_days=(
                 args.lookback_days if args.lookback_days is not None else cfg.lookback_days
             ),
             active_only=True if args.active_only else cfg.active_only,
+            enable_ml=True if args.enable_ml else cfg.enable_ml,
         )
     return cfg, state_path
 

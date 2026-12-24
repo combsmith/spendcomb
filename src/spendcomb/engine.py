@@ -14,6 +14,7 @@ from spendcomb.detectors import (
     detect_duplicate_subscriptions,
     detect_first_time_high,
     detect_mad_outliers,
+    detect_ml_outliers,
     detect_price_creep,
     detect_refund_overdue,
     detect_subscriptions,
@@ -193,6 +194,14 @@ def run_scan(
             dormant_days=cfg.dormant_days,
         ),
     ]
+    if cfg.enable_ml:
+        raw_findings.extend(
+            detect_ml_outliers(
+                hydrated,
+                min_samples=cfg.ml_min_samples,
+                merchant_aliases=cfg.merchant_aliases,
+            )
+        )
 
     tx_by_id = {tx.tx_id: tx for tx in hydrated}
     findings = _filter_suppressed(raw_findings, tx_by_id, store)

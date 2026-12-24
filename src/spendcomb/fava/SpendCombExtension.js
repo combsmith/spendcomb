@@ -38,8 +38,12 @@ function bindVerdictButtons(root) {
           fingerprint: btn.dataset.fingerprint || "",
           merchant_key: btn.dataset.merchantKey || null,
         };
-        await postJson(root, "verdict", payload);
-        showStatus(root, "Recorded " + payload.verdict + " for " + payload.tx_id + ".");
+        const result = await postJson(root, "verdict", payload);
+        const note =
+          result.beancount_status === "skipped"
+            ? " (ledger annotation skipped; saved in state only)"
+            : "";
+        showStatus(root, "Recorded " + payload.verdict + " for " + payload.tx_id + note + ".");
         window.location.reload();
       } catch (err) {
         showStatus(root, "Error: " + err.message);

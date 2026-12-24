@@ -1,0 +1,61 @@
+---
+name: spendcomb
+description: Offline-first subscription-creep, price-hike, zombie-renewal, and anomaly watchdog across Beancount, Fava, hledger, Firefly III, Actual Budget, Plaid, SimpleFIN, CSV, and OFX exports. Keeps every calculation deterministic in Python, defaults to read-only, gates mutations behind --write, and never submits cancellations, payments, or disputes.
+---
+
+# SpendComb
+
+Use SpendComb to audit recurring subscriptions, detect price hikes and duplicate charges, monitor overdue refunds after cancellation, and triage anomalies deterministically across personal-finance ledgers and exports.
+
+> **Software Utility Only — Not Financial, Tax, Accounting, or Legal Advice.** SpendComb never submits cancellations, disputes, emails, or payments on your behalf.
+
+## Core Rules
+
+1. **Deterministic math only.** Never calculate run-rates, medians, percentages, or anomaly thresholds mentally. Always read figures directly from `spendcomb` CLI JSON, the Fava extension, or `spendcomb-mcp` tool responses.
+2. **Read-only by default.** Never pass `--write` or `--allow-write` unless the user explicitly asks to persist a verdict, refund expectation, or Beancount annotation.
+3. **Never leak secrets or raw ledgers.** Keep `state.yaml`, config files, ledger paths, tokens, and API credentials outside Git and public outputs.
+4. **Preserve refund tracking on cancellation.** When recording a `cancel` verdict for a tracked subscription, pass `--subscription-slug` when known (or let Fava/MCP resolve it) so `expected_refund` and `refund_due_by` remain intact for overdue-refund checks.
+
+## CLI Workflows
+
+```bash
+# Try the built-in synthetic demo dataset (no local files needed)
+spendcomb scan --sandbox
+spendcomb scan --sandbox --json
+
+# Scan any supported ledger or export read-only
+spendcomb scan path/to/ledger.bean --lookback-days 90 --active-only --json
+spendcomb scan path/to/export.csv --html report.html
+spendcomb scan path/to/firefly.json --format firefly --markdown
+spendcomb anomalies path/to/ledger.bean --severity high
+spendcomb subscriptions path/to/ledger.bean --active-only
+spendcomb verify-refunds path/to/ledger.bean --state state.yaml
+
+# Optional multivariate ML outlier pass (requires spendcomb[ml])
+spendcomb scan path/to/ledger.bean --enable-ml --json
+```
+
+Supported `--format` values: `auto`, `csv`, `ofx`, `plaid`, `simplefin`, `hledger`, `firefly`, `actual`, `beancount`.
+
+## Writeback Commands (Explicit User Approval Only)
+
+```bash
+# Record a triage verdict (adds #anomaly + spendcomb_* metadata; never flips * -> ! unless configured)
+spendcomb verdict set --write --state state.yaml --target path/to/main.bean -- "<tx_id>" fraud --note "Unrecognized charge"
+
+# Track or clear an expected refund
+spendcomb refund set --write --state state.yaml streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD --cadence monthly
+spendcomb refund clear --write --state state.yaml streamco --cleared-at 2026-11-20
+```
+
+## Optional Fava & MCP Surfaces
+
+- **Fava extension (`spendcomb[fava]`):** Add `2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'spendcomb-state.yaml'}"` to your main Beancount file. Set `SPENDCOMB_READ_ONLY=1` to disable all POST mutations.
+- **MCP server (`spendcomb[mcp]`):** Launch `spendcomb-mcp --target path/to/main.bean --state state.yaml` (read-only by default). Available tools: `scan_summary`, `list_subscriptions`, `list_anomalies`, `verify_refunds`, and `record_verdict` (requires `--allow-write` and unset `SPENDCOMB_READ_ONLY`).
+
+## Triage Workflow
+
+1. Run `scan --json` (or `scan_summary` + `list_anomalies`) with `--active-only` and an explicit `--lookback-days` window when reviewing a large multi-year ledger.
+2. Group high-severity items (`zombie_renewal`, `refund_overdue`, `duplicate_charge`, `first_time_high`) separately from low-severity ML outliers (`ml_ecod_outlier`).
+3. Present exact currency, amount, account, date, and rule ID directly from SpendComb output, and ask the user which verdicts (`legit`, `cancel`, `fraud`, `ignore`) to record.
+4. Apply only approved `--write` commands and confirm whether Beancount was updated or stored in `state.yaml` only.

@@ -29,6 +29,7 @@ jobs:
       tag: ${{ steps.check_version.outputs.tag }}
       should_publish: ${{ steps.check_version.outputs.should_publish }}
       create_release: ${{ steps.check_version.outputs.create_release }}
+      is_dry_run: ${{ steps.check_version.outputs.is_dry_run }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -46,6 +47,7 @@ jobs:
         env:
           EVENT_NAME: ${{ github.event_name }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
+          DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
         run: |
           VERSION=$(python scripts/pypi_onboard.py --version)
@@ -60,7 +62,13 @@ jobs:
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
             echo "create_release=false" >> "$GITHUB_OUTPUT"
+            if [ "${DRY_RUN_INPUT}" = "false" ]; then
+              echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
+            else
+              echo "is_dry_run=true" >> "$GITHUB_OUTPUT"
+            fi
           elif [ "${EVENT_NAME}" = "release" ]; then
+            echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
             if [ "${RELEASE_TAG}" != "${TAG}" ]; then
               echo "::error::Release tag '${RELEASE_TAG}' does not match '${TAG}'."
               exit 1
@@ -68,6 +76,7 @@ jobs:
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
             echo "create_release=false" >> "$GITHUB_OUTPUT"
           elif [ "${EVENT_NAME}" = "push" ]; then
+            echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
             if ! git fetch --tags origin; then
               echo "::error::Failed to fetch tags from origin."
               exit 1
@@ -92,6 +101,7 @@ jobs:
               exit 1
             fi
           else
+            echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
             echo "create_release=false" >> "$GITHUB_OUTPUT"
           fi
@@ -135,7 +145,7 @@ jobs:
     needs: [prepare, build]
     if: >-
       needs.prepare.outputs.should_publish == 'true' &&
-      (github.event_name != 'workflow_dispatch' || !inputs.dry_run)
+      (github.event_name != 'workflow_dispatch' || needs.prepare.outputs.is_dry_run != 'true')
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -161,7 +171,7 @@ jobs:
     needs: [prepare, build]
     if: >-
       needs.prepare.outputs.should_publish == 'true' &&
-      github.event_name == 'workflow_dispatch' && inputs.dry_run
+      github.event_name == 'workflow_dispatch' && needs.prepare.outputs.is_dry_run == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -194,9 +204,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.prepare.outputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
+          TARGET_SHA: ${{ github.sha }}
         run: |
           if gh release view "${TAG}" >/dev/null 2>&1 || git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
             echo "Release ${TAG} already exists."
           else
-            gh release create "${TAG}" --title "v${VERSION}" --generate-notes --target "${{ github.sha }}"
+            gh release create "${TAG}" --title "v${VERSION}" --generate-notes --target "${TARGET_SHA}"
           fi
