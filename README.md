@@ -5,7 +5,7 @@ and anomaly watchdog for Beancount/Fava, hledger, Ledger-CLI, Firefly III,
 Actual Budget, Plaid, SimpleFIN, and bank CSV/OFX exports.
 
 - **Website:** <https://spendcomb.combsmith.com>
-- **PyPI:** [`spendcomb`](https://pypi.org/project/spendcomb/) *(placeholder `0.0.1`; `0.1.0` publishes once PyPI Trusted Publishing is attached)*
+- **PyPI:** [`spendcomb`](https://pypi.org/project/spendcomb/) (`0.1.0`)
 - **Status:** Rings 0–4 implemented (core engine, 8 adapters, CLI, HTML report, Fava extension, webhooks/Home Assistant notifiers, optional scikit-learn/scipy ECOD ML detector, MCP server, portable skill).
 
 > **Important Notice — Software Utility Only:** SpendComb is a deterministic

@@ -37,7 +37,7 @@ def test_pyproject_metadata_and_urls() -> None:
 def test_pypi_onboard_helpers() -> None:
     assert PACKAGE_NAME == "spendcomb"
     version = get_package_version(PYPROJECT_PATH)
-    assert version == "0.0.1"
+    assert version == "0.1.0"
     assert should_release_version("0.0.1", set()) is False
     assert should_release_version("0.1.0", set()) is True
     assert should_release_version("0.1.0", {"v0.1.0"}) is False

@@ -6,6 +6,10 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
+_No unreleased changes yet._
+
+## [0.1.0] - 2026-12-24
+
 ### Added
 - Bootstrapped `combsmith/spendcomb` from `combsmith/repo-template` (`STACK=backend-python`).
 - Seeded planning artifacts from `combsmith/incubator#230` (Discussion `#229`) into `_bmad-output/planning-artifacts/`.
