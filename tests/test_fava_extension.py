@@ -84,7 +84,13 @@ def test_fava_extension_html_json_and_xss_escaping(tmp_path: Path) -> None:
     assert "Software Utility Only" in body
     assert "<script>alert(1)</script>" not in body
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body
+    assert 'data-verdict="ignore"' in body
+    assert 'id="spendcomb-refund-form"' in body
     assert _extract_csrf(body)
+
+    js_resp = client.get(f"/{slug}/extension_js_module/SpendCombExtension.js")
+    assert js_resp.status_code == 200
+    assert "onExtensionPageLoad" in js_resp.get_data(as_text=True)
 
     json_resp = client.get(
         f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10&lookback_days=30&active_only=1"
@@ -136,13 +142,19 @@ def test_fava_extension_post_security_rejections(tmp_path: Path) -> None:
     )
     assert resp_ref.status_code == 403
 
-    # 5. Missing / wrong CSRF token -> 403
+    # 5. Missing / wrong / non-ASCII CSRF token -> 403
     resp_csrf = client.post(
         url,
         json={"tx_id": "tx-xss-1", "verdict": "legit"},
         headers={"X-SpendComb-CSRF": "wrong-token"},
     )
     assert resp_csrf.status_code == 403
+
+    resp_non_ascii = client.post(
+        url,
+        json={"tx_id": "tx-xss-1", "verdict": "legit", "csrf_token": "tok-é"},
+    )
+    assert resp_non_ascii.status_code == 403
 
     # 6. Non-object JSON body -> 400
     resp_list = client.post(url, json=["bad"], headers={"X-SpendComb-CSRF": csrf})
@@ -162,6 +174,71 @@ def test_fava_extension_post_security_rejections(tmp_path: Path) -> None:
         headers={"X-SpendComb-CSRF": ro_csrf},
     )
     assert resp_ro.status_code == 403
+
+
+def test_fava_extension_env_read_only_and_active_only_override(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, slug = _build_app(tmp_path, ext_cfg="{'state_path': 'state.yaml', 'active_only': True}")
+    client = app.test_client()
+    # Explicit ?active_only=0 must override extension active_only=True
+    scan_all = client.get(
+        f"/{slug}/extension/SpendCombExtension/scan?as_of=2028-01-01&active_only=0"
+    )
+    assert scan_all.status_code == 200
+    assert len(scan_all.get_json()["subscriptions"]) == 1
+    scan_active = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2028-01-01")
+    assert scan_active.status_code == 200
+    assert scan_active.get_json()["subscriptions"] == []
+
+    monkeypatch.setenv("SPENDCOMB_READ_ONLY", "1")
+    csrf = _extract_csrf(
+        client.get(f"/{slug}/extension/SpendCombExtension/").get_data(as_text=True)
+    )
+    resp = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": "tx-xss-1", "verdict": "legit"},
+        headers={"X-SpendComb-CSRF": csrf},
+    )
+    assert resp.status_code == 403
+
+
+def test_fava_cancel_verdict_resolves_tracked_subscription(tmp_path: Path) -> None:
+    app, slug = _build_app(tmp_path)
+    client = app.test_client()
+    csrf = _extract_csrf(
+        client.get(f"/{slug}/extension/SpendCombExtension/").get_data(as_text=True)
+    )
+    headers = {"X-SpendComb-CSRF": csrf}
+    scan_data = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10").get_json()
+    hike = next(f for f in scan_data["findings"] if f["rule_id"] == "price_hike")
+    # Create tracked subscription with expected refund first
+    client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "streamco",
+            "merchant_match": "streamco",
+            "account": "Liabilities:Card",
+            "currency": "USD",
+            "expected_amount": "18.99",
+            "due_by": "2026-12-01",
+            "cadence": "monthly",
+        },
+        headers=headers,
+    )
+    # Cancel without explicit subscription_slug resolves streamco server-side
+    resp = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": hike["tx_id"], "verdict": "cancel", "reviewed_at": "2026-11-10"},
+        headers=headers,
+    )
+    assert resp.status_code == 200
+    store = StateStore.load(tmp_path / "state.yaml")
+    sub = store.subscriptions["streamco"]
+    assert sub.status == "canceled"
+    assert sub.expected_refund == Decimal("18.99")
 
 
 def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:

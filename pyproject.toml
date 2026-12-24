@@ -114,7 +114,7 @@ where = ["src"]
 include = ["spendcomb*"]
 
 [tool.setuptools.package-data]
-spendcomb = ["py.typed", "fava/templates/*.html"]
+spendcomb = ["py.typed", "fava/templates/*.html", "fava/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
