@@ -51,11 +51,11 @@ spendcomb refund clear --write --state state.yaml streamco --cleared-at 2026-11-
 ## Optional Fava & MCP Surfaces
 
 - **Fava extension (`spendcomb[fava]`):** Add `2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'spendcomb-state.yaml'}"` to your main Beancount file. Set `SPENDCOMB_READ_ONLY=1` to disable all POST mutations.
-- **MCP server (`spendcomb[mcp]`):** Launch `spendcomb-mcp --target path/to/main.bean --state state.yaml` (read-only by default). Available tools: `scan_summary`, `list_subscriptions`, `list_anomalies`, `verify_refunds`, and `record_verdict` (requires `--allow-write` and unset `SPENDCOMB_READ_ONLY`).
+- **MCP server (`spendcomb[mcp]`):** Launch `spendcomb-mcp --target path/to/main.bean --state state.yaml` (install `spendcomb[mcp,beancount]` for `.bean` targets; read-only by default). Available tools: `scan_summary`, `list_subscriptions`, `list_anomalies`, `verify_refunds`, and `record_verdict` (requires `--allow-write` and unset `SPENDCOMB_READ_ONLY`).
 
 ## Triage Workflow
 
 1. Run `scan --json` (or `scan_summary` + `list_anomalies`) with `--active-only` and an explicit `--lookback-days` window when reviewing a large multi-year ledger.
-2. Group high-severity items (`zombie_renewal`, `refund_overdue`, `duplicate_charge`, `first_time_high`) separately from low-severity ML outliers (`ml_ecod_outlier`).
+2. Group findings using each finding's `severity` field (`high` vs `medium` vs `low`), keeping low-severity ML outliers (`ml_ecod_outlier`) separated from deterministic alerts.
 3. Present exact currency, amount, account, date, and rule ID directly from SpendComb output, and ask the user which verdicts (`legit`, `cancel`, `fraud`, `ignore`) to record.
 4. Apply only approved `--write` commands and confirm whether Beancount was updated or stored in `state.yaml` only.

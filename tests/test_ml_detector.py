@@ -71,8 +71,17 @@ def test_ml_detector_with_fake_ecod_and_min_samples() -> None:
         detect_ml_outliers(txs, contamination=0.8, model_factory=_FakeECOD)
     assert detect_ml_outliers(txs[:5], min_samples=12, model_factory=_FakeECOD) == []
 
-    findings = detect_ml_outliers(txs, min_samples=12, model_factory=_FakeECOD)
+    seen_models: list[_FakeECOD] = []
+
+    def _factory(c: float) -> _FakeECOD:
+        model = _FakeECOD(c)
+        seen_models.append(model)
+        return model
+
+    findings = detect_ml_outliers(txs, min_samples=12, model_factory=_factory)
     assert len(findings) == 1
+    assert len(seen_models) == 1
+    assert all(len(row) == 4 for row in seen_models[0].seen_rows)
     assert findings[0].rule_id == "ml_ecod_outlier"
     assert findings[0].severity == "low"
     assert findings[0].tx_id == "tx-spike"

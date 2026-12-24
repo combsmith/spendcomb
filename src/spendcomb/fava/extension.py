@@ -391,18 +391,14 @@ class SpendCombExtension(FavaExtensionBase):
         _, bc_data = _import_beancount()
         acct_aliases = cfg.account_aliases if cfg is not None else {}
         merch_aliases = cfg.merchant_aliases if cfg is not None else {}
-        fp_match: Transaction | None = None
+        fp_matches: list[Transaction] = []
         for entry in self.ledger.all_entries:
             for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
                 if tx.tx_id == tx_id:
                     return tx
-                if (
-                    supplied_fp
-                    and fp_match is None
-                    and self._matches_fp(tx, supplied_fp, acct_aliases, merch_aliases)
-                ):
-                    fp_match = tx
-        return fp_match
+                if supplied_fp and self._matches_fp(tx, supplied_fp, acct_aliases, merch_aliases):
+                    fp_matches.append(tx)
+        return fp_matches[0] if len(fp_matches) == 1 else None
 
     def _resolve_verdict_identity(
         self,
@@ -526,7 +522,7 @@ class SpendCombExtension(FavaExtensionBase):
         )
         try:
             bean_updated = adapter.apply_verdict(rec, write=True)
-        except LedgerRollbackError:
+        except Exception:
             self._restore_state_bytes(prior_state_bytes)
             raise
         if bean_updated:

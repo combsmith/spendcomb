@@ -45,10 +45,11 @@ def filter_new_findings(
         if _SEVERITY_RANK.get(finding.severity, 0) < floor:
             continue
         fp = finding_fingerprint(finding)
-        if fp in seen_fingerprints or fp in batch_keys:
+        dedup_key = f"{fp}|{finding.tx_id}" if finding.tx_id else fp
+        if dedup_key in seen_fingerprints or dedup_key in batch_keys:
             continue
-        batch_keys.add(fp)
-        batch.append((fp, finding))
+        batch_keys.add(dedup_key)
+        batch.append((dedup_key, finding))
     return batch
 
 

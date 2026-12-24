@@ -188,6 +188,8 @@ def _safe_scan(
         state_path=state_path,
         as_of=as_of,
     )
+    if lookback_days is not None and lookback_days < 0:
+        raise ConfigurationError("lookback_days must be >= 0")
     if lookback_days is not None or active_only:
         cfg = replace(
             cfg,
@@ -234,7 +236,7 @@ def _persist_verdict(
         if reviewed_at_raw
         else datetime.date.today()
     )
-    txs, _, cfg, _ = _load_runtime_data(
+    txs, default_store, cfg, _ = _load_runtime_data(
         sandbox=sandbox,
         target_path=target_path,
         fmt=fmt,
@@ -248,7 +250,7 @@ def _persist_verdict(
     effective_tx_id = matched_tx.tx_id
     with _state_lock(state_path):
         prior_state_bytes: bytes | None = state_path.read_bytes() if state_path.exists() else None
-        store = StateStore.load(state_path)
+        store = StateStore.load(state_path) if state_path.exists() else default_store
         slug = subscription_slug
         if verdict == "cancel" and not slug:
             slug = _match_sub_slug(store, matched_tx, resolved_mkey, cfg.account_aliases)
@@ -271,7 +273,7 @@ def _persist_verdict(
             adapter = BeancountAdapter(target_path, flag_transactions=cfg.flag_transactions)
             try:
                 bean_updated = adapter.apply_verdict(rec, write=True)
-            except LedgerRollbackError:
+            except Exception:
                 _restore_mcp_state(state_path, prior_state_bytes)
                 raise
     return {

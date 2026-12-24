@@ -50,7 +50,7 @@ Optional extras:
 spendcomb scan --sandbox
 spendcomb scan --sandbox --html /tmp/spendcomb.html --json
 
-# Scan a ledger or export (read-only by default)
+# Scan a ledger or export (read-only by default; .bean requires spendcomb[beancount], --enable-ml requires spendcomb[ml])
 spendcomb scan examples/household.csv --active-only --lookback-days 90
 spendcomb scan examples/household.bean --enable-ml --json
 spendcomb anomalies examples/firefly_transactions.json --format firefly --severity high
@@ -69,11 +69,11 @@ Install `spendcomb[fava]` and add to your main Beancount file:
 2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'spendcomb-state.yaml'}"
 ```
 
-Set `SPENDCOMB_READ_ONLY=1` (or `'read_only': True`) to disable all POST mutations. By default, Beancount writeback keeps `flag_transactions: false` (adds `#anomaly` + `spendcomb_*` metadata without changing `*` to `!`).
+Set `SPENDCOMB_READ_ONLY=1` (or `'read_only': True`) to disable all POST mutations. By default, Beancount writeback keeps `flag_transactions: false` (all verdicts add `spendcomb_*` metadata; `fraud` verdicts also add `#anomaly` without changing `*` to `!`).
 
 ### Notifiers (Webhook & Home Assistant)
 
-- `spendcomb.notifiers.WebhookNotifier`: HMAC-SHA256 (`X-SpendComb-Signature`) JSON webhook with SSRF blocking, severity floor, and fingerprint deduplication recorded only after HTTP 2xx.
+- `spendcomb.notifiers.WebhookNotifier`: JSON webhook (signed with HMAC-SHA256 `X-SpendComb-Signature` when `secret` is configured) with SSRF blocking, severity floor, and fingerprint deduplication recorded only after HTTP 2xx.
 - `spendcomb.notifiers.HomeAssistantNotifier`: REST API push / `persistent_notification` notifier with Bearer authentication, strict `^[a-z0-9_]{1,64}$` service-name validation, and local target support.
 
 ### MCP Server

@@ -151,8 +151,12 @@ def test_webhook_notifier_hmac_filter_dedup_and_ssrf() -> None:
 
 
 def test_home_assistant_notifier_guards_and_send() -> None:
+    with pytest.raises(UnsafeEndpointError):
+        HomeAssistantNotifier("http://127.0.0.1:8123", "tok")
     with pytest.raises(ConfigurationError):
         HomeAssistantNotifier("http://127.0.0.1:8123", "tok", service="bad/service")
+    with pytest.raises(ConfigurationError):
+        HomeAssistantNotifier("http://127.0.0.1:8123", "tok", service="mobile_app\n")
     with pytest.raises(ConfigurationError):
         HomeAssistantNotifier("http://127.0.0.1:8123", "tok\nInjected: 1")
 
@@ -161,6 +165,7 @@ def test_home_assistant_notifier_guards_and_send() -> None:
         "http://127.0.0.1:8123",
         "ha-token",
         service="mobile_app_phone",
+        allow_local_targets=True,
         min_severity="high",
     )
     with (
@@ -180,7 +185,9 @@ def test_home_assistant_notifier_guards_and_send() -> None:
         assert notifier.notify(_sample_findings()) == 0
 
     # persistent_notification + >5 truncation
-    pn = HomeAssistantNotifier("http://127.0.0.1:8123", "ha-token", min_severity="high")
+    pn = HomeAssistantNotifier(
+        "http://127.0.0.1:8123", "ha-token", allow_local_targets=True, min_severity="high"
+    )
     six_high = [
         Finding(
             rule_id="zombie_renewal",
@@ -217,7 +224,11 @@ def test_home_assistant_notifier_guards_and_send() -> None:
     err_opener = _FakeOpener(raise_http=True)
     seen_ha: set[str] = set()
     pn_fail = HomeAssistantNotifier(
-        "http://127.0.0.1:8123", "ha-token", min_severity="high", seen_fingerprints=seen_ha
+        "http://127.0.0.1:8123",
+        "ha-token",
+        allow_local_targets=True,
+        min_severity="high",
+        seen_fingerprints=seen_ha,
     )
     with (
         patch(

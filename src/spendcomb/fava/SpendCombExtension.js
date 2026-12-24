@@ -39,11 +39,19 @@ function bindVerdictButtons(root) {
           merchant_key: btn.dataset.merchantKey || null,
         };
         const result = await postJson(root, "verdict", payload);
-        const note =
-          result.beancount_status === "skipped"
-            ? " (ledger annotation skipped; saved in state only)"
-            : "";
-        showStatus(root, "Recorded " + payload.verdict + " for " + payload.tx_id + note + ".");
+        let note = "";
+        if (result.beancount_status === "skipped") {
+          note = " (ledger annotation skipped; saved in state only)";
+        } else if (result.beancount_status === "disabled") {
+          note = " (write_beancount disabled; saved in state only)";
+        }
+        const msg = "Recorded " + payload.verdict + " for " + payload.tx_id + note + ".";
+        showStatus(root, msg);
+        try {
+          window.sessionStorage.setItem("spendcomb_status", msg);
+        } catch (_err) {
+          // Ignore storage restrictions
+        }
         window.location.reload();
       } catch (err) {
         showStatus(root, "Error: " + err.message);
@@ -98,6 +106,15 @@ function bindSpendCombPage() {
     return;
   }
   root.dataset.spendcombBound = "1";
+  try {
+    const saved = window.sessionStorage.getItem("spendcomb_status");
+    if (saved) {
+      showStatus(root, saved);
+      window.sessionStorage.removeItem("spendcomb_status");
+    }
+  } catch (_err) {
+    // Ignore storage restrictions
+  }
   bindVerdictButtons(root);
   bindRefundControls(root);
 }

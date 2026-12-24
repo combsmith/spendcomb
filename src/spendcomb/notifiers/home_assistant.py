@@ -19,7 +19,7 @@ _SERVICE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 
 
 def _validate_ha_inputs(service: str, token: str) -> None:
-    if not _SERVICE_NAME_RE.match(service):
+    if not _SERVICE_NAME_RE.fullmatch(service):
         raise ConfigurationError(f"Invalid Home Assistant service name: {service!r}")
     if not token or "\r" in token or "\n" in token:
         raise ConfigurationError("Home Assistant token must be non-empty without newlines")
@@ -36,7 +36,7 @@ class HomeAssistantNotifier:
         token: str,
         *,
         service: str = "persistent_notification",
-        allow_local_targets: bool = True,
+        allow_local_targets: bool = False,
         min_severity: SeverityType = "high",
         seen_fingerprints: set[str] | None = None,
         timeout: float = 10.0,
