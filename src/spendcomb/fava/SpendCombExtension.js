@@ -74,7 +74,7 @@ function bindRefundControls(root) {
         action: "set",
         slug: String(formData.get("slug") || "").trim(),
         account: String(formData.get("account") || "").trim(),
-        currency: String(formData.get("currency") || "USD").trim(),
+        currency: String(formData.get("currency") || "").trim(),
         expected_amount: String(formData.get("expected_amount") || "").trim(),
         due_by: String(formData.get("due_by") || "").trim(),
         cadence: String(formData.get("cadence") || "monthly").trim(),

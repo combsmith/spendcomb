@@ -217,12 +217,14 @@ def _match_subscription_slug(
     store: StateStore,
     matched_tx: Transaction | None,
     merchant_key: str | None,
+    account_aliases: dict[str, str] | None = None,
 ) -> str | None:
     if matched_tx is None or not merchant_key:
         return None
+    canonical_acct = (account_aliases or {}).get(matched_tx.account, matched_tx.account)
     for sub in store.subscriptions.values():
         if (
-            sub.account == matched_tx.account
+            sub.account == canonical_acct
             and sub.currency == matched_tx.currency
             and _merchant_matches(sub.merchant_match, merchant_key)
         ):
@@ -245,7 +247,7 @@ def _apply_refund_action(store: StateStore, payload: dict[str, Any]) -> tuple[st
             account_raw = str(payload.get("account") or "").strip()
             if not account_raw:
                 raise ConfigurationError("account is required for new refund rules")
-            currency_raw = str(payload.get("currency") or "USD").strip()
+            currency_raw = str(payload.get("currency") or "").strip()
             try:
                 currency = validate_currency(currency_raw)
             except ValueError as exc:
@@ -361,11 +363,12 @@ class SpendCombExtension(FavaExtensionBase):
     ) -> tuple[str, str | None, Transaction | None]:
         matched_tx = self._find_loaded_tx(tx_id)
         if matched_tx is not None:
+            canonical_acct = cfg.account_aliases.get(matched_tx.account, matched_tx.account)
             mkey = supplied_mkey or normalize_merchant(
                 matched_tx.payee, matched_tx.narration, cfg.merchant_aliases
             )
             fp = supplied_fp or tx_fingerprint(
-                matched_tx.account,
+                canonical_acct,
                 matched_tx.currency,
                 matched_tx.posted_date,
                 matched_tx.amount,
@@ -460,7 +463,9 @@ class SpendCombExtension(FavaExtensionBase):
                 store = StateStore.load(self.state_path)
                 resolved_slug = str(slug_raw) if slug_raw else None
                 if verdict_raw == "cancel" and resolved_slug is None:
-                    resolved_slug = _match_subscription_slug(store, matched_tx, merchant_key)
+                    resolved_slug = _match_subscription_slug(
+                        store, matched_tx, merchant_key, cfg.account_aliases
+                    )
                 rec = store.record_verdict(
                     tx_id=tx_id,
                     fingerprint=fp,

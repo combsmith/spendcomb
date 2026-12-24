@@ -343,6 +343,18 @@ def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
         headers=headers,
     )
     assert missing_acct.status_code == 400
+    missing_cur = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "nocur",
+            "account": "Liabilities:Card",
+            "expected_amount": "9.99",
+            "due_by": "2026-12-01",
+        },
+        headers=headers,
+    )
+    assert missing_cur.status_code == 400
     regex_slug = client.post(
         f"/{slug}/extension/SpendCombExtension/refund",
         json={
