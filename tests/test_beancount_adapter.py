@@ -104,12 +104,17 @@ def test_rollback_restores_exact_bytes_when_post_errors_increase(tmp_path: Path)
     adapter = BeancountAdapter(main)
     adapter.load_transactions()
 
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+
     calls = 0
 
     def _fake_load(path: Path) -> tuple[list[object], list[object], dict[str, object]]:
         nonlocal calls
         calls += 1
-        return ([], [] if calls == 1 else ["simulated syntax error"], {})
+        entries, errs, opts = real_load(path)
+        if calls > 1:
+            return (list(entries), [*errs, "simulated syntax error"], dict(opts))
+        return (list(entries), list(errs), dict(opts))
 
     with (
         patch(
@@ -191,3 +196,47 @@ def test_excludes_cost_lots_pure_income_and_collapses_split_legs(tmp_path: Path)
         ("Merchant", Decimal("-15.00"), "USD"),
         ("Market", Decimal("20.00"), "USD"),
     ]
+
+
+def test_fresh_relocation_under_lock_and_outside_include_ignored(tmp_path: Path) -> None:
+    root = tmp_path / "ledger"
+    root.mkdir()
+    outside = tmp_path / "outside.bean"
+    outside.write_text(
+        '2026-12-01 * "OutsideCo" "External"\n'
+        '  spendcomb_id: "EXT-1"\n'
+        "  Liabilities:CardA -9.00 USD\n"
+        "  Expenses:Food 9.00 USD\n",
+        encoding="utf-8",
+    )
+    main = root / "main.bean"
+    main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "../outside.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Food USD\n"
+        '2026-12-01 * "Target" "Second"\n'
+        '  spendcomb_id: "TGT-1"\n'
+        "  Liabilities:CardA -20.00 USD\n"
+        "  Expenses:Food 20.00 USD\n",
+        encoding="utf-8",
+    )
+    adapter = BeancountAdapter(main, ledger_root=root)
+    txs = adapter.load_transactions()
+    ext_tx = next(t for t in txs if t.tx_id == "EXT-1")
+    assert "source_file" not in dict(ext_tx.external_refs)
+    assert adapter.apply_verdict(_verdict("EXT-1"), write=True) is False
+
+    # Shift TGT-1 down by inserting a same-date directive above it after load_transactions().
+    updated_src = main.read_text(encoding="utf-8").replace(
+        '2026-12-01 * "Target" "Second"\n',
+        '2026-12-01 * "Inserted" "Decoy"\n'
+        "  Liabilities:CardA -5.00 USD\n"
+        "  Expenses:Food 5.00 USD\n"
+        '2026-12-01 * "Target" "Second"\n',
+    )
+    main.write_text(updated_src, encoding="utf-8")
+    assert adapter.apply_verdict(_verdict("TGT-1"), write=True) is True
+    final = main.read_text(encoding="utf-8")
+    assert '"Inserted" "Decoy"\n' in final
+    assert '"Target" "Second" #anomaly\n' in final

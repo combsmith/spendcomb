@@ -349,11 +349,19 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         note=args.note,
     )
     store.save(state_path)
+    bean_note = ""
     if args.target is not None:
         safe_target = _sanitize_cli_path(args.target)
         if safe_target.suffix.lower() in (".bean", ".beancount"):
-            BeancountAdapter(safe_target).apply_verdict(rec, write=True)
-    sys.stdout.write(f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}.\n")
+            annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
+            bean_note = (
+                " (beancount updated)"
+                if annotated
+                else " (beancount unchanged; stored in state.yaml only)"
+            )
+    sys.stdout.write(
+        f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}{bean_note}.\n"
+    )
     return 0
 
 

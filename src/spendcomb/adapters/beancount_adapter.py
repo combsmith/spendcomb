@@ -123,11 +123,13 @@ def _group_payment_legs(
     return grouped
 
 
-def _relative_source(filename: str, ledger_root: Path) -> str:
+def _relative_source(filename: str, ledger_root: Path) -> str | None:
+    if not filename:
+        return None
     try:
         return str(Path(filename).resolve().relative_to(ledger_root.resolve()))
     except ValueError:
-        return Path(filename).name
+        return None
 
 
 def _build_leg_tx(
@@ -139,7 +141,7 @@ def _build_leg_tx(
     p_meta: dict[str, Any],
     meta: dict[str, Any],
     entry: Any,
-    rel_file: str,
+    rel_file: str | None,
     lineno: int,
     payee: str,
     narration: str,
@@ -154,7 +156,9 @@ def _build_leg_tx(
             f"{rel_file}:{lineno}:{p_idx}:{entry.date.isoformat()}:{account}:{currency}:{amount}:{payee}".encode()
         ).hexdigest()[:16]
         tx_id = f"bc-{digest}"
-    refs: list[tuple[str, str]] = [("source_file", rel_file), ("source_line", str(lineno))]
+    refs: list[tuple[str, str]] = []
+    if rel_file is not None and lineno > 0:
+        refs.extend([("source_file", rel_file), ("source_line", str(lineno))])
     if meta.get("spendcomb_verdict"):
         refs.append(("beancount_verdict", str(meta["spendcomb_verdict"])))
     return Transaction(
@@ -364,6 +368,27 @@ class BeancountAdapter:
                 out.append(tx)
         return out
 
+    def _find_tx_location(
+        self,
+        entries: Sequence[Any],
+        tx_id: str,
+        bc_data: Any,
+    ) -> tuple[Path, int, datetime.date] | None:
+        for entry in entries:
+            for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
+                if tx.tx_id != tx_id:
+                    continue
+                refs = dict(tx.external_refs)
+                rel_file = refs.get("source_file", "")
+                lineno = int(refs.get("source_line", "0"))
+                if rel_file and lineno > 0:
+                    return (
+                        _confine_path(self.ledger_root / rel_file, self.ledger_root),
+                        lineno,
+                        tx.posted_date,
+                    )
+        return None
+
     def annotate_transaction(
         self,
         tx_id: str,
@@ -376,17 +401,16 @@ class BeancountAdapter:
         """Surgically tag/annotate a single transaction with atomic reload verification."""
         if not write:
             return False
-        if not self._tx_locations:
-            self.load_transactions()
-        loc = self._tx_locations.get(tx_id)
-        if loc is None:
-            return False
-        raw_target, lineno, expected_date = loc
-        target = _confine_path(raw_target, self.ledger_root)
         use_flag = self.flag_transactions if flag is None else flag
 
         with _ledger_lock(self.ledger_root):
-            _, pre_errors, _ = _load_beancount_uncached(self.main_bean)
+            _, bc_data = _import_beancount()
+            pre_entries, pre_errors, _ = _load_beancount_uncached(self.main_bean)
+            fresh_loc = self._find_tx_location(pre_entries, tx_id, bc_data)
+            if fresh_loc is None:
+                return False
+            raw_target, lineno, expected_date = fresh_loc
+            target = _confine_path(raw_target, self.ledger_root)
             original = read_bounded_text(target)
             lines = original.splitlines(keepends=True)
             header_idx = lineno - 1
