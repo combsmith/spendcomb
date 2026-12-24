@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
-CI_PATH = ROOT / ".github" / "workflows" / "ci.yml"
-SONAR_PATH = ROOT / ".github" / "workflows" / "sonarcloud.yml"
-IDEATION_PATH = ROOT / ".github" / "workflows" / "feature-ideation.yml"
+WORKFLOWS_DIR = ROOT / ".github" / "workflows"
+CI_PATH = WORKFLOWS_DIR / "ci.yml"
+PUBLISH_PATH = WORKFLOWS_DIR / "publish.yml"
+SONAR_PATH = WORKFLOWS_DIR / "sonarcloud.yml"
+IDEATION_PATH = WORKFLOWS_DIR / "feature-ideation.yml"
 GITLEAKS_PATH = ROOT / ".gitleaks.toml"
 
 
@@ -78,8 +81,53 @@ def test_no_duplicate_markdown_headings() -> None:
     assert duplicates == [], "\n".join(duplicates)
 
 
+def _workflow_paths() -> list[Path]:
+    return sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")])
+
+
 def test_all_workflow_yaml_files_parse() -> None:
-    workflows_dir = ROOT / ".github" / "workflows"
-    for path in sorted(workflows_dir.glob("*.yml")):
-        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+    paths = _workflow_paths()
+    assert paths, f"No workflow files found under {WORKFLOWS_DIR}"
+    for path in paths:
+        try:
+            parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        except yaml.YAMLError as exc:
+            pytest.fail(f"{path.name} is not valid YAML: {exc}")
         assert isinstance(parsed, dict), f"{path.name} did not parse to a YAML mapping"
+        assert isinstance(parsed.get("jobs"), dict) and parsed["jobs"], (
+            f"{path.name} must define non-empty jobs"
+        )
+
+
+def test_publish_workflow_structure_and_hash_locked_build() -> None:
+    data = yaml.safe_load(PUBLISH_PATH.read_text(encoding="utf-8"))
+    assert data["permissions"] == {}
+    jobs = data["jobs"]
+    assert {"prepare", "build", "publish", "dry-run", "release"} <= set(jobs)
+    assert jobs["publish"]["permissions"] == {"id-token": "write"}
+    for job_name, job in jobs.items():
+        if job_name != "publish":
+            perms = job.get("permissions") or {}
+            assert perms.get("id-token") != "write", f"{job_name} must not grant id-token: write"
+    build_runs = "\n".join(step.get("run", "") for step in jobs["build"]["steps"])
+    assert (
+        "--require-hashes --only-binary :all: -r requirements/build/requirements.txt" in build_runs
+    )
+
+
+def test_no_minute_zero_scheduled_workflows() -> None:
+    offenders: list[str] = []
+    for path in _workflow_paths():
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+        trigger = data.get("on", data.get(True, {}))
+        if not isinstance(trigger, dict):
+            continue
+        schedules = trigger.get("schedule") or []
+        for entry in schedules:
+            if not isinstance(entry, dict):
+                continue
+            cron = str(entry.get("cron", "")).strip()
+            parts = cron.split()
+            if parts and parts[0] == "0":
+                offenders.append(f"{path.name}: {cron}")
+    assert offenders == [], "Minute-0 crons violate org timing policy: " + ", ".join(offenders)
