@@ -1,0 +1,168 @@
+"""hledger adapter parsing `hledger print -O json` with exact Decimal quantities."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import json
+import shutil
+import subprocess
+from decimal import Decimal
+from pathlib import Path
+from typing import Any
+
+from spendcomb._safe_io import read_bounded_text
+from spendcomb.exceptions import ConfigurationError
+from spendcomb.models import Transaction, TxStatus, VerdictRecord
+from spendcomb.sanitizers import clean_text
+
+_PAYMENT_PREFIXES = ("assets:", "liabilities:")
+_BALANCE_SHEET_PREFIXES = ("assets:", "liabilities:", "equity:")
+
+
+def _is_payment_account(account: str) -> bool:
+    return account.lower().startswith(_PAYMENT_PREFIXES)
+
+
+def _is_category_account(account: str) -> bool:
+    return not account.lower().startswith(_BALANCE_SHEET_PREFIXES)
+
+
+def _amount_from_hledger(raw_amt: dict[str, Any]) -> tuple[Decimal, str]:
+    currency = str(raw_amt.get("acommodity") or "USD").strip().upper()
+    qty = raw_amt.get("aquantity") or {}
+    if "decimalMantissa" in qty and "decimalPlaces" in qty:
+        mantissa = int(qty["decimalMantissa"])
+        places = int(qty["decimalPlaces"])
+        value = Decimal(mantissa).scaleb(-places)
+        return value, currency
+    if "amantissa" in qty and "adecimalplaces" in qty:
+        mantissa = int(qty["amantissa"])
+        places = int(qty["adecimalplaces"])
+        value = Decimal(mantissa).scaleb(-places)
+        return value, currency
+    return Decimal(str(qty.get("floatingPoint", "0"))), currency
+
+
+def _tx_status(raw_status: Any) -> TxStatus:
+    return "pending" if str(raw_status).lower() in ("pending", "!") else "posted"
+
+
+def _posting_to_transactions(
+    posting: dict[str, Any],
+    *,
+    idx: int,
+    p_idx: int,
+    posted_date: datetime.date,
+    desc: str,
+    comment: str,
+    status: TxStatus,
+) -> list[Transaction]:
+    account = str(posting.get("paccount", ""))
+    if not _is_payment_account(account):
+        return []
+    out: list[Transaction] = []
+    for a_idx, amt_entry in enumerate(posting.get("pamount", [])):
+        if not isinstance(amt_entry, dict):
+            continue
+        qty, currency = _amount_from_hledger(amt_entry)
+        # Negative posting on Assets:/Liabilities: is an outflow debit.
+        amount = -qty
+        digest = hashlib.sha256(
+            f"{idx}|{p_idx}|{a_idx}|{posted_date.isoformat()}|{account}|{currency}|{amount}|{desc}".encode()
+        ).hexdigest()[:16]
+        out.append(
+            Transaction(
+                tx_id=f"hl-{digest}",
+                posted_date=posted_date,
+                account=account,
+                payee=desc or "Unknown",
+                narration=comment or desc,
+                amount=amount,
+                currency=currency,
+                status=status,
+                adapter="hledger",
+            )
+        )
+    return out
+
+
+def _entry_to_transactions(entry: dict[str, Any], idx: int) -> list[Transaction]:
+    postings = [p for p in entry.get("tpostings", []) if isinstance(p, dict)]
+    if not postings:
+        return []
+    if not any(_is_category_account(str(p.get("paccount", ""))) for p in postings):
+        return []
+    posted_date = datetime.date.fromisoformat(str(entry.get("tdate") or "")[:10])
+    desc = clean_text(str(entry.get("tdescription") or ""))
+    comment = clean_text(str(entry.get("tcomment") or "")) or desc
+    status = _tx_status(entry.get("tstatus"))
+    out: list[Transaction] = []
+    for p_idx, posting in enumerate(postings):
+        out.extend(
+            _posting_to_transactions(
+                posting,
+                idx=idx,
+                p_idx=p_idx,
+                posted_date=posted_date,
+                desc=desc,
+                comment=comment,
+                status=status,
+            )
+        )
+    return out
+
+
+def parse_hledger_json(payload: Any) -> list[Transaction]:
+    """Parse decoded `hledger print -O json` list into canonical Transactions."""
+    if not isinstance(payload, list):
+        raise ConfigurationError("hledger JSON must be an array of transactions")
+    out: list[Transaction] = []
+    for idx, entry in enumerate(payload):
+        if isinstance(entry, dict):
+            out.extend(_entry_to_transactions(entry, idx))
+    return out
+
+
+def load_hledger_transactions(path: Path) -> list[Transaction]:
+    """Load hledger transactions from JSON export or via `hledger` CLI if installed."""
+    if "\x00" in str(path) or ".." in path.parts:
+        raise ConfigurationError(f"Unsafe hledger path: {path!r}")
+    resolved = path.resolve()
+    if resolved.suffix.lower() == ".json":
+        return parse_hledger_json(json.loads(read_bounded_text(resolved)))
+    if resolved.suffix.lower() not in (".journal", ".hledger"):
+        raise ConfigurationError(f"Unsupported hledger file extension: {resolved.suffix!r}")
+    if not resolved.is_file() or not str(resolved).startswith("/"):
+        raise ConfigurationError(f"hledger journal must be an existing regular file: {resolved}")
+    binary = shutil.which("hledger")
+    if binary is None:
+        raise ConfigurationError(
+            "hledger binary not found; export JSON with `hledger print -O json` first"
+        )
+    res = subprocess.run(  # noqa: S603
+        [binary, f"--file={resolved}", "print", "-O", "json"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+        shell=False,
+    )
+    return parse_hledger_json(json.loads(res.stdout))
+
+
+class HledgerAdapter:
+    """Read-only LedgerAdapter for hledger JSON exports or journals."""
+
+    name = "hledger"
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+
+    def load_transactions(self) -> list[Transaction]:
+        """Load canonical transactions from this hledger source."""
+        return load_hledger_transactions(self.path)
+
+    def apply_verdict(self, verdict: VerdictRecord, *, write: bool = False) -> bool:
+        """hledger adapter is read-only; verdicts persist in state.yaml instead."""
+        return False

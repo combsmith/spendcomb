@@ -28,9 +28,7 @@ def load_stats(mutants_dir: Path) -> tuple[int, int, int]:
         payload = json.loads(meta.read_text(encoding="utf-8"))
         exit_codes = payload.get("exit_code_by_key", {})
         for code in exit_codes.values():
-            if code is None:
-                continue
-            if code == 0:
+            if code == 0 or code is None:
                 survived += 1
             elif code == 33:
                 timeout += 1

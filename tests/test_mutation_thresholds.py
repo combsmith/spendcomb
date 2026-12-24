@@ -54,4 +54,5 @@ def test_mutmut3_stats_json_falls_back_to_meta(tmp_path: Path) -> None:
         json.dumps({"exit_code_by_key": {"k1": 1, "k2": 1, "k3": 1, "k4": 0, "k5": None}}),
         encoding="utf-8",
     )
-    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "75"]) == 0
+    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "60"]) == 0
+    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "75"]) == 1
