@@ -348,8 +348,6 @@ def test_pinned_http_opener_connects_to_pinned_address_and_keeps_host() -> None:
 
 def test_pinned_https_opener_dials_pinned_address() -> None:
     """The pinned HTTPS handler must dial the pinned IP on the URL's port."""
-    import socket
-
     calls: list[tuple[object, ...]] = []
 
     def _fake_create_connection(*args: object, **kwargs: object) -> socket.socket:
