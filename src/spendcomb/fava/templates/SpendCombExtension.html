@@ -166,6 +166,8 @@
     {% if not ctx.read_only %}
       <form id="spendcomb-refund-form" class="spendcomb-refund-form">
         <label>Slug <input type="text" name="slug" required placeholder="streamco"></label>
+        <label>Account <input type="text" name="account" required placeholder="Liabilities:Card"></label>
+        <label>Currency <input type="text" name="currency" required value="USD" maxlength="16"></label>
         <label>Amount <input type="number" name="expected_amount" step="0.01" min="0.01" required placeholder="19.99"></label>
         <label>Due By <input type="date" name="due_by" required></label>
         <label>Cadence

@@ -28,7 +28,7 @@ from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError, UnsafeEndpointError
 from spendcomb.models import CadenceType, ScanResult, SubscriptionRule, Transaction, VerdictType
 from spendcomb.normalize import normalize_merchant
-from spendcomb.sanitizers import validate_iso_date
+from spendcomb.sanitizers import validate_currency, validate_iso_date
 from spendcomb.state import StateStore, tx_fingerprint
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
@@ -142,6 +142,28 @@ def _state_lock(state_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
+def _load_or_create_csrf_token(state_path: Path, *, read_only: bool) -> str:
+    """Share a mode-0600 CSRF secret across workers sharing state_path."""
+    csrf_name = f".{state_path.name}.csrf"
+    if read_only:
+        candidate = state_path.parent / csrf_name
+        if candidate.is_file():
+            with PinnedDir(state_path.parent) as pdir:
+                tok = pdir.open_bytes(csrf_name, limit=256).decode("utf-8", errors="ignore").strip()
+                if tok and tok.isascii():
+                    return tok
+        return secrets.token_urlsafe(32)
+    with _state_lock(state_path), PinnedDir(state_path.parent, create=True) as pdir:
+        candidate = state_path.parent / csrf_name
+        if candidate.is_file():
+            tok = pdir.open_bytes(csrf_name, limit=256).decode("utf-8", errors="ignore").strip()
+            if tok and tok.isascii():
+                return tok
+        tok = secrets.token_urlsafe(32)
+        pdir.write_atomic(csrf_name, lambda h: h.write(tok), mode=0o600)
+        return tok
+
+
 def _env_read_only() -> bool:
     return os.environ.get("SPENDCOMB_READ_ONLY", "").strip().lower() in ("1", "true", "yes")
 
@@ -219,13 +241,21 @@ def _apply_refund_action(store: StateStore, payload: dict[str, Any]) -> tuple[st
             raise ConfigurationError("due_by (YYYY-MM-DD) is required")
         due_by = _parse_iso_or_today(due_raw)
         if slug not in store.subscriptions:
+            account_raw = str(payload.get("account") or "").strip()
+            if not account_raw:
+                raise ConfigurationError("account is required for new refund rules")
+            currency_raw = str(payload.get("currency") or "USD").strip()
+            try:
+                currency = validate_currency(currency_raw)
+            except ValueError as exc:
+                raise ConfigurationError(str(exc)) from exc
             cadence_raw = str(payload.get("cadence", "monthly")).strip().lower()
             cadence = cadence_raw if cadence_raw in _VALID_CADENCES else "monthly"
             store.subscriptions[slug] = SubscriptionRule(
                 slug=slug,
                 merchant_match=str(payload.get("merchant_match") or slug),
-                account=str(payload.get("account") or "Liabilities:Default"),
-                currency=str(payload.get("currency") or "USD").upper(),
+                account=account_raw,
+                currency=currency,
                 cadence=cast(CadenceType, cadence),
                 expected_amount=expected,
                 status="cancel_pending",
@@ -267,7 +297,12 @@ class SpendCombExtension(FavaExtensionBase):
         self.default_active_only: bool | None = (
             bool(opts["active_only"]) if "active_only" in opts else None
         )
-        self.csrf_token = secrets.token_urlsafe(32)
+        raw_tok = str(opts.get("csrf_token") or "").strip()
+        self.csrf_token = (
+            raw_tok
+            if raw_tok and raw_tok.isascii()
+            else _load_or_create_csrf_token(self.state_path, read_only=self.is_read_only())
+        )
 
     def is_read_only(self) -> bool:
         """Return True if env var, extension config, or Fava app enforces read-only mode."""

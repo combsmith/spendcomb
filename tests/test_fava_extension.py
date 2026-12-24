@@ -241,6 +241,25 @@ def test_fava_cancel_verdict_resolves_tracked_subscription(tmp_path: Path) -> No
     assert sub.expected_refund == Decimal("18.99")
 
 
+def test_fava_extension_shares_csrf_token_across_workers(tmp_path: Path) -> None:
+    app1, slug1 = _build_app(tmp_path)
+    app2 = create_app([tmp_path / "main.bean"], load=True)
+    app2.config["TESTING"] = True
+    csrf1 = _extract_csrf(
+        app1.test_client().get(f"/{slug1}/extension/SpendCombExtension/").get_data(as_text=True)
+    )
+    csrf2 = _extract_csrf(
+        app2.test_client().get(f"/{slug1}/extension/SpendCombExtension/").get_data(as_text=True)
+    )
+    assert csrf1 == csrf2
+    resp = app2.test_client().post(
+        f"/{slug1}/extension/SpendCombExtension/verdict",
+        json={"tx_id": "tx-xss-1", "verdict": "ignore", "reviewed_at": "2026-11-10"},
+        headers={"X-SpendComb-CSRF": csrf1},
+    )
+    assert resp.status_code == 200
+
+
 def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
     app, slug = _build_app(tmp_path)
     client = app.test_client()
@@ -303,6 +322,8 @@ def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
         json={
             "action": "set",
             "slug": "streamco",
+            "account": "Liabilities:Card",
+            "currency": "USD",
             "expected_amount": "18.99",
             "due_by": "2026-12-01",
             "cadence": "monthly",
@@ -311,6 +332,17 @@ def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
     )
     assert set_r.status_code == 200
     assert set_r.get_json() == {"ok": True, "action": "set", "slug": "streamco"}
+    missing_acct = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "noacct",
+            "expected_amount": "9.99",
+            "due_by": "2026-12-01",
+        },
+        headers=headers,
+    )
+    assert missing_acct.status_code == 400
     html_after = client.get(f"/{slug}/extension/SpendCombExtension/?as_of=2026-11-10").get_data(
         as_text=True
     )
