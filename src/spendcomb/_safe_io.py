@@ -465,6 +465,7 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             (self.pinned_address, self.port), self.timeout, self.source_address
         )
         context: ssl.SSLContext = getattr(self, "_context", None) or ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         self.sock = context.wrap_socket(sock, server_hostname=self.host)
 
 
