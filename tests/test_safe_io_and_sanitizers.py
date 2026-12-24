@@ -302,13 +302,26 @@ def test_resolve_pinned_address_and_pinned_handlers() -> None:
         conn_cls = mock_open.call_args.args[0]
         assert conn_cls.pinned_address == "93.184.216.34"
 
-def test_pinned_http_opener_connects_to_pinned_address_and_keeps_host() -> None:
+
+def _isolate_proxy_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Drop proxy settings and bypass proxies for ``pinned.invalid``."""
+    for var in ("http_proxy", "https_proxy", "all_proxy"):
+        monkeypatch.delenv(var, raising=False)
+        monkeypatch.delenv(var.upper(), raising=False)
+    monkeypatch.setenv("no_proxy", "pinned.invalid")
+    monkeypatch.setenv("NO_PROXY", "pinned.invalid")
+
+
+def test_pinned_http_opener_connects_to_pinned_address_and_keeps_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """The pinned HTTP handler must dial the pinned IP, not re-resolve the hostname."""
     import http.server
     import socket
     import threading
     from typing import Any
 
+    _isolate_proxy_env(monkeypatch)
     seen_hosts: list[str] = []
 
     class _Handler(http.server.BaseHTTPRequestHandler):
@@ -346,8 +359,9 @@ def test_pinned_http_opener_connects_to_pinned_address_and_keeps_host() -> None:
     assert seen_hosts == [f"pinned.invalid:{port}"]
 
 
-def test_pinned_https_opener_dials_pinned_address() -> None:
+def test_pinned_https_opener_dials_pinned_address(monkeypatch: pytest.MonkeyPatch) -> None:
     """The pinned HTTPS handler must dial the pinned IP on the URL's port."""
+    _isolate_proxy_env(monkeypatch)
     calls: list[tuple[object, ...]] = []
 
     def _fake_create_connection(*args: object, **kwargs: object) -> socket.socket:
