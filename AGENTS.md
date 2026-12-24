@@ -52,6 +52,13 @@ Core invariants:
   - `SPENDCOMB_SANDBOX` (`1` uses deterministic synthetic data in `spendcomb-mcp`)
 - CI secrets (`SONAR_TOKEN`, `APP_ID`/`APP_PRIVATE_KEY`, `GH_PAT_WORKFLOWS`, `GH_PAT_DON_PETRY`, `CLAUDE_CODE_OAUTH_TOKEN`) are org-level and inherited. Never commit credentials or session tokens.
 
+## Security & Secrets
+
+- **Confinement & atomic writes:** Route local reads/writes through `PinnedDir` (`O_NOFOLLOW` / `dir_fd`), enforce bounded byte caps on lines/documents/archives, and roll back `.bean` writes whenever uncached `beancount.loader._load` reports new errors.
+- **Outbound HTTP & XML safety:** Validate every external URL with SSRF blocking, `resolve_pinned_address` DNS pinning, plaintext HTTP restricted to local addresses, and `ssl.TLSVersion.TLSv1_2` minimum. Reject DTD/ENTITY declarations in OFX/SGML inputs.
+- **Mutation gates & web hardening:** Keep CLI and MCP strictly read-only unless `--write` / `--allow-write` is explicitly supplied; guard Fava POST handlers with `SPENDCOMB_READ_ONLY`, `fcntl.flock`, Origin/Referer/`Sec-Fetch-Site` checks, and a mode-`0600` CSRF token; keep `--html` strict-CSP (`default-src 'none'`) with zero `innerHTML`.
+- **Zero-PII & secrets hygiene:** Never commit `.env` files, real ledgers, card numbers, merchant-statement dumps, API keys, or session tokens. `scripts/check_no_pii.py` and `gitleaks` gate every PR in CI.
+
 ## Testing Approach & Coverage
 
 - Use `pytest` (no `unittest.TestCase` in new tests).
