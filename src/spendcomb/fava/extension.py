@@ -6,6 +6,7 @@ import datetime
 import fcntl
 import logging
 import os
+import re
 import secrets
 import urllib.parse
 from collections.abc import Callable, Iterator
@@ -251,9 +252,18 @@ def _apply_refund_action(store: StateStore, payload: dict[str, Any]) -> tuple[st
                 raise ConfigurationError(str(exc)) from exc
             cadence_raw = str(payload.get("cadence", "monthly")).strip().lower()
             cadence = cadence_raw if cadence_raw in _VALID_CADENCES else "monthly"
+            raw_match = str(payload.get("merchant_match") or "").strip()
+            if raw_match:
+                try:
+                    re.compile(raw_match, re.IGNORECASE)
+                except re.error as exc:
+                    raise ConfigurationError("Invalid merchant_match regex") from exc
+                merchant_match = raw_match
+            else:
+                merchant_match = re.escape(slug)
             store.subscriptions[slug] = SubscriptionRule(
                 slug=slug,
-                merchant_match=str(payload.get("merchant_match") or slug),
+                merchant_match=merchant_match,
                 account=account_raw,
                 currency=currency,
                 cadence=cast(CadenceType, cadence),

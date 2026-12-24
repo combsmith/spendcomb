@@ -343,6 +343,36 @@ def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
         headers=headers,
     )
     assert missing_acct.status_code == 400
+    regex_slug = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "stream[bad(regex",
+            "account": "Liabilities:Card",
+            "currency": "USD",
+            "expected_amount": "5.00",
+            "due_by": "2026-10-01",
+        },
+        headers=headers,
+    )
+    assert regex_slug.status_code == 200
+    assert (
+        client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10").status_code == 200
+    )
+    bad_regex = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "badre",
+            "merchant_match": "[unclosed",
+            "account": "Liabilities:Card",
+            "currency": "USD",
+            "expected_amount": "5.00",
+            "due_by": "2026-10-01",
+        },
+        headers=headers,
+    )
+    assert bad_regex.status_code == 400
     html_after = client.get(f"/{slug}/extension/SpendCombExtension/?as_of=2026-11-10").get_data(
         as_text=True
     )
