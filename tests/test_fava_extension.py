@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime
 import re
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +17,7 @@ from spendcomb.fava.extension import (
     _parse_extension_options,
     _resolve_confined_option,
 )
-from spendcomb.state import StateStore
+from spendcomb.state import StateStore, tx_fingerprint
 
 _LEDGER_TEMPLATE = """option "title" "SpendComb Test"
 option "operating_currency" "USD"
@@ -95,6 +97,8 @@ def test_fava_extension_html_json_and_xss_escaping(tmp_path: Path) -> None:
 
     bad_as_of = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=not-a-date")
     assert bad_as_of.status_code == 400
+    bad_html_as_of = client.get(f"/{slug}/extension/SpendCombExtension/?as_of=not-a-date")
+    assert bad_html_as_of.status_code == 200
 
 
 def test_fava_extension_post_security_rejections(tmp_path: Path) -> None:
@@ -198,7 +202,16 @@ def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
     assert "#anomaly" in bean_text
     assert 'spendcomb_verdict: "fraud"' in bean_text
     store = StateStore.load(tmp_path / "state.yaml")
-    assert store.verdicts["tx-xss-1"].verdict == "fraud"
+    rec = store.verdicts["tx-xss-1"]
+    assert rec.verdict == "fraud"
+    assert rec.merchant_key == "alertco"
+    assert rec.fingerprint == tx_fingerprint(
+        "Liabilities:Card",
+        "USD",
+        datetime.date(2026, 11, 5),
+        Decimal("499.00"),
+        "alertco",
+    )
 
     # Refund set + invalid + clear
     bad_r = client.post(

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import logging
 import secrets
 import urllib.parse
 from collections.abc import Callable
@@ -20,9 +21,12 @@ from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError, UnsafeEndpointError
 from spendcomb.models import CadenceType, ScanResult, SubscriptionRule, VerdictType
+from spendcomb.normalize import normalize_merchant
 from spendcomb.sanitizers import validate_iso_date
 from spendcomb.state import StateStore, tx_fingerprint
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
+
+logger = logging.getLogger(__name__)
 
 try:
     from fava.ext import FavaExtensionBase, extension_endpoint
@@ -241,13 +245,44 @@ class SpendCombExtension(FavaExtensionBase):
         result = run_scan(txs, config=cfg, state=store, as_of_date=as_of)
         return result, store, cfg
 
+    def _resolve_verdict_identity(
+        self,
+        *,
+        tx_id: str,
+        supplied_fp: str,
+        supplied_mkey: str | None,
+        cfg: SpendCombConfig,
+        reviewed_at: datetime.date,
+    ) -> tuple[str, str | None]:
+        if supplied_fp:
+            return supplied_fp, supplied_mkey
+        _, bc_data = _import_beancount()
+        for entry in self.ledger.all_entries:
+            for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
+                if tx.tx_id != tx_id:
+                    continue
+                mkey = supplied_mkey or normalize_merchant(
+                    tx.payee, tx.narration, cfg.merchant_aliases
+                )
+                fp = tx_fingerprint(tx.account, tx.currency, tx.posted_date, tx.amount, mkey)
+                return fp, mkey
+        return tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), tx_id), supplied_mkey
+
+    def _safe_as_of_arg(self) -> datetime.date | None:
+        raw = request.args.get("as_of")
+        if not raw:
+            return None
+        try:
+            return _parse_iso_or_today(raw)
+        except SpendCombError:
+            return None
+
     def report_context(self) -> dict[str, Any]:
         """Build auto-escape-safe context dictionary for SpendCombExtension.html."""
         lookback = _parse_positive_int(request.args.get("lookback_days"))
         active_param = request.args.get("active_only")
         active_only = None if active_param is None else active_param.lower() in ("1", "true", "yes")
-        as_of_raw = request.args.get("as_of")
-        as_of = _parse_iso_or_today(as_of_raw) if as_of_raw else None
+        as_of = self._safe_as_of_arg()
         result, store, _ = self._run_scan(
             lookback_days=lookback,
             active_only=active_only,
@@ -284,7 +319,8 @@ class SpendCombExtension(FavaExtensionBase):
                 as_of=as_of,
             )
         except SpendCombError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
+            logger.warning("SpendComb Fava scan error: %s", type(exc).__name__)
+            return jsonify({"ok": False, "error": "Invalid scan parameters or configuration"}), 400
         return jsonify(scan_result_to_dict(result, state_path=self.state_path))
 
     @_ext_endpoint("verdict", ["POST"])
@@ -304,8 +340,14 @@ class SpendCombExtension(FavaExtensionBase):
             reviewed_at = _parse_iso_or_today(payload.get("reviewed_at"))
             cfg = load_config(self.config_path)
             store = StateStore.load(self.state_path)
-            fp = str(payload.get("fingerprint") or "").strip() or tx_fingerprint(
-                "unknown", "USD", reviewed_at, Decimal("0"), tx_id
+            supplied_fp = str(payload.get("fingerprint") or "").strip()
+            supplied_mkey = str(payload["merchant_key"]) if payload.get("merchant_key") else None
+            fp, merchant_key = self._resolve_verdict_identity(
+                tx_id=tx_id,
+                supplied_fp=supplied_fp,
+                supplied_mkey=supplied_mkey,
+                cfg=cfg,
+                reviewed_at=reviewed_at,
             )
             slug_raw = payload.get("subscription_slug")
             rec = store.record_verdict(
@@ -313,7 +355,7 @@ class SpendCombExtension(FavaExtensionBase):
                 fingerprint=fp,
                 verdict=cast(VerdictType, verdict_raw),
                 reviewed_at=reviewed_at,
-                merchant_key=str(payload["merchant_key"]) if payload.get("merchant_key") else None,
+                merchant_key=merchant_key,
                 subscription_slug=str(slug_raw) if slug_raw else None,
                 note=str(payload.get("note", "")),
             )
@@ -329,7 +371,8 @@ class SpendCombExtension(FavaExtensionBase):
                 if bean_updated:
                     self.ledger.load_file()
         except SpendCombError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
+            logger.warning("SpendComb Fava verdict error: %s", type(exc).__name__)
+            return jsonify({"ok": False, "error": "Invalid verdict request"}), 400
         return jsonify(
             {
                 "ok": True,
@@ -353,5 +396,6 @@ class SpendCombExtension(FavaExtensionBase):
             action, slug = _apply_refund_action(store, payload)
             store.save(self.state_path)
         except SpendCombError as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 400
+            logger.warning("SpendComb Fava refund error: %s", type(exc).__name__)
+            return jsonify({"ok": False, "error": "Invalid refund request"}), 400
         return jsonify({"ok": True, "action": action, "slug": slug})
