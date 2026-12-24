@@ -18,6 +18,7 @@ LOCK_EXTRAS: dict[str, list[str]] = {
     "../requirements.txt": [],
     "minimal/requirements.txt": [],
     "ci/requirements.txt": ["test", "beancount", "fava", "mcp"],
+    "ci-ml/requirements.txt": ["test", "ml"],
     "build/requirements.txt": ["build"],
     "mutation/requirements.txt": ["test", "beancount", "fava", "mcp", "mutation"],
     "copilot/requirements.txt": ["dev"],

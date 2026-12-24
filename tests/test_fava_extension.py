@@ -293,6 +293,7 @@ def test_fava_extension_verdict_and_refund_roundtrip(tmp_path: Path) -> None:
         "tx_id": "tx-xss-1",
         "verdict": "fraud",
         "beancount_updated": True,
+        "beancount_status": "updated",
     }
     bean_text = (tmp_path / "main.bean").read_text(encoding="utf-8")
     assert "#anomaly" in bean_text

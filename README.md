@@ -5,8 +5,8 @@ and anomaly watchdog for Beancount/Fava, hledger, Ledger-CLI, Firefly III,
 Actual Budget, Plaid, SimpleFIN, and bank CSV/OFX exports.
 
 - **Website:** <https://spendcomb.combsmith.com>
-- **PyPI:** [`spendcomb`](https://pypi.org/project/spendcomb/) *(placeholder `0.0.1` while POC graduation gates complete)*
-- **Status:** Bootstrapped from `combsmith/repo-template` (Phase 0 complete; Ring 0 engine lands next).
+- **PyPI:** [`spendcomb`](https://pypi.org/project/spendcomb/) *(placeholder `0.0.1`; `0.1.0` publishes once PyPI Trusted Publishing is attached)*
+- **Status:** Rings 0–4 implemented (core engine, 8 adapters, CLI, HTML report, Fava extension, webhooks/Home Assistant notifiers, optional scikit-learn/scipy ECOD ML detector, MCP server, portable skill).
 
 > **Important Notice — Software Utility Only:** SpendComb is a deterministic
 > local transaction-scanning and reporting tool. It does **not** provide tax,
@@ -21,19 +21,73 @@ SpendComb is structured as five concentric rings where every outer layer is opti
 | --- | --- | --- | --- |
 | **Ring 0 — Core Engine** | `pip install spendcomb` | Python `>=3.11` + `PyYAML` | Frozen `Decimal` models, 3-stage reconciliation, cadence miner, price-hike/creep, zombie/refund lifecycle, zero-MAD-safe log-Z-score, `0–7d` duplicate rules, portable `state.yaml` |
 | **Ring 1 — Adapters** | `spendcomb scan <source>` | Built-in stdlib (`csv`, `ofx`, `plaid`, `simplefin`, `hledger`, `firefly`, `actual`) + optional `[beancount]` | Cross-ledger normalization and safe atomic writeback (lossless line-anchored Beancount writer with uncached rollback; non-destructive Firefly III group `GET -> PUT`) |
-| **Ring 2 — Dual UIs** | `--html` or `[fava]` | Standalone HTML (zero CDN) or `FavaExtensionBase` | Read-only interactive HTML report with copyable CLI actions + native Fava sidebar triage tab |
-| **Ring 3 — CLI, Notifiers & MCP** | `spendcomb`, `spendcomb-mcp` | Stdlib (`urllib`) or optional `[mcp]` | Read-only-by-default CLI (`--write` required for mutations), generic webhooks, Home Assistant cardholder push, optional MCP server |
+| **Ring 2 — Dual UIs** | `--html` or `[fava]` | Standalone HTML (zero CDN) or `FavaExtensionBase` | Read-only interactive HTML report with copyable CLI actions + native Fava sidebar triage tab (`SpendCombExtension.js` SPA module, CSRF + Origin + flock guards) |
+| **Ring 3 — CLI, Notifiers & MCP** | `spendcomb`, `spendcomb-mcp` | Stdlib (`urllib`) or optional `[mcp]` / `[ml]` | Read-only-by-default CLI (`--write` required for mutations), HMAC webhooks, Home Assistant push, optional scikit-learn/scipy ECOD detector, optional MCP server |
 | **Ring 4 — Portable Skill** | `skills/spendcomb/SKILL.md` | `agentskills.io` compatible harness | Agent-neutral instructions keeping math deterministic in Python |
 
-## Quickstart (Planned for `v0.1.0`)
+## Installation
 
 ```bash
 pip install spendcomb
 spendcomb --version
 ```
 
-Optional extras: `spendcomb[actual]`, `spendcomb[beancount]`, `spendcomb[fava]`,
-`spendcomb[mcp]`, `spendcomb[ml]`, `spendcomb[all]`.
+Optional extras:
+
+- `spendcomb[actual]` (built-in stdlib SQLite/ZIP reader)
+- `spendcomb[beancount]` (lossless atomic Beancount adapter + rollback)
+- `spendcomb[fava]` (native Fava extension dashboard & SPA triage controls)
+- `spendcomb[mcp]` (optional Model Context Protocol stdio server)
+- `spendcomb[ml]` (optional vectorized `scikit-learn`/`scipy` ECOD multivariate outlier detector)
+- `spendcomb[all]` (installs all optional extras)
+
+## Usage
+
+### CLI & HTML Report
+
+```bash
+# Run on built-in synthetic demo data
+spendcomb scan --sandbox
+spendcomb scan --sandbox --html /tmp/spendcomb.html --json
+
+# Scan a ledger or export (read-only by default; .bean requires spendcomb[beancount], --enable-ml requires spendcomb[ml])
+spendcomb scan examples/household.csv --active-only --lookback-days 90
+spendcomb scan examples/household.bean --enable-ml --json
+spendcomb anomalies examples/firefly_transactions.json --format firefly --severity high
+spendcomb verify-refunds path/to/main.bean --state state.yaml
+
+# Record triage verdicts and refund expectations (requires --write)
+spendcomb verdict set --write --state state.yaml --target path/to/main.bean -- "<tx_id>" fraud
+spendcomb refund set --write --state state.yaml streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD
+```
+
+### Fava Extension
+
+Install `spendcomb[fava]` and add to your main Beancount file:
+
+```beancount
+2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'spendcomb-state.yaml'}"
+```
+
+Set `SPENDCOMB_READ_ONLY=1` (or `'read_only': True`) to disable all POST mutations. By default, Beancount writeback keeps `flag_transactions: false` (all verdicts add `spendcomb_*` metadata; `fraud` verdicts also add `#anomaly` without changing `*` to `!`).
+
+### Notifiers (Webhook & Home Assistant)
+
+- `spendcomb.notifiers.WebhookNotifier`: JSON webhook (signed with HMAC-SHA256 `X-SpendComb-Signature` when `secret` is configured) with SSRF blocking, severity floor, and fingerprint deduplication recorded only after HTTP 2xx.
+- `spendcomb.notifiers.HomeAssistantNotifier`: REST API push / `persistent_notification` notifier with Bearer authentication, strict `^[a-z0-9_]{1,64}$` service-name validation, and local target support.
+
+### MCP Server
+
+```bash
+spendcomb-mcp --sandbox --check-only
+spendcomb-mcp --target path/to/main.bean --state state.yaml
+```
+
+Tools exposed: `scan_summary`, `list_subscriptions`, `list_anomalies`, `verify_refunds`, and `record_verdict` (read-only unless started with `--allow-write` and unset `SPENDCOMB_READ_ONLY`). Compatible with both `mcp` 2.x (`MCPServer`) and 1.x (`FastMCP`).
+
+### Portable Agent Skill
+
+Copy [`skills/spendcomb/SKILL.md`](skills/spendcomb/SKILL.md) into any `agentskills.io`-compatible agent harness.
 
 ## Planning Artifacts
 

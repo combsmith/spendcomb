@@ -10,6 +10,7 @@ from spendcomb.detectors.lifecycle import (
     detect_trial_conversions,
     detect_zombie_renewals,
 )
+from spendcomb.detectors.ml import detect_ml_outliers
 from spendcomb.detectors.statistical import (
     detect_dormant_activity,
     detect_duplicate_charges,
@@ -23,6 +24,7 @@ __all__ = [
     "detect_duplicate_subscriptions",
     "detect_first_time_high",
     "detect_mad_outliers",
+    "detect_ml_outliers",
     "detect_price_creep",
     "detect_refund_overdue",
     "detect_subscriptions",

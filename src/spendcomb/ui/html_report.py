@@ -298,6 +298,7 @@ def scan_result_to_dict(
                 "event_date": f.event_date.isoformat(),
                 "tx_id": f.tx_id,
                 "merchant_key": f.merchant_key,
+                "fingerprint": f.fingerprint,
                 "score": str(f.score) if f.score is not None else None,
                 "delta_amount": str(f.delta_amount) if f.delta_amount is not None else None,
                 "delta_pct": str(f.delta_pct) if f.delta_pct is not None else None,
