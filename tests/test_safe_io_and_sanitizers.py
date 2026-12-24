@@ -142,11 +142,17 @@ def test_ssrf_and_redirect_guards() -> None:
     assert not redir.has_header("Authorization")
 
     pinned_opener = build_safe_opener(pinned_address="127.0.0.1")
-    assert pinned_opener is not None
+    pinned_handlers = [h for h in pinned_opener.handlers if type(h).__name__.startswith("_Pinned")]
+    assert {type(h).__name__ for h in pinned_handlers} == {
+        "_PinnedHTTPHandler",
+        "_PinnedHTTPSHandler",
+    }
+    assert all(h._address == "127.0.0.1" for h in pinned_handlers)  # type: ignore[attr-defined]
 
 
 def test_pinned_http_handlers() -> None:
     from unittest.mock import MagicMock
+
     from spendcomb._safe_io import (
         _PinnedHTTPConnection,
         _PinnedHTTPHandler,
@@ -181,6 +187,9 @@ def test_pinned_http_handlers() -> None:
         mock_socket.assert_called_once()
         args, _ = mock_socket.call_args
         assert args[0] == ("127.0.0.1", 443)
+        conn_https._context.wrap_socket.assert_called_once_with(
+            mock_socket.return_value, server_hostname="example.com"
+        )
 
     req = urllib.request.Request("http://example.com/api")
     with patch.object(handler_http, "do_open") as mock_do_open:
@@ -190,6 +199,8 @@ def test_pinned_http_handlers() -> None:
         args, _ = mock_do_open.call_args
         assert len(args) == 2
         assert args[1] is req
+        assert issubclass(args[0], _PinnedHTTPConnection)
+        assert args[0].pinned_address == "127.0.0.1"
 
     req_https = urllib.request.Request("https://example.com/api")
     with patch.object(handler_https, "do_open") as mock_do_open:
@@ -199,6 +210,8 @@ def test_pinned_http_handlers() -> None:
         args, _ = mock_do_open.call_args
         assert len(args) == 2
         assert args[1] is req_https
+        assert issubclass(args[0], _PinnedHTTPSConnection)
+        assert args[0].pinned_address == "127.0.0.1"
 
 
 def test_sanitizers_and_beancount_validators() -> None:
