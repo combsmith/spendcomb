@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +47,38 @@ def test_sonarcloud_isolates_token_from_pr_code() -> None:
     assert jobs["sonarcloud"]["name"] == "SonarCloud"
     assert "SONAR_TOKEN" not in str(jobs["coverage"])
     assert jobs["sonarcloud"]["needs"] == "coverage"
+
+
+WORKFLOWS_DIR = ROOT / ".github" / "workflows"
+PUBLISH_PATH = WORKFLOWS_DIR / "publish.yml"
+WORKFLOW_PATHS = sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")])
+
+
+def test_workflow_directory_is_not_empty() -> None:
+    assert WORKFLOW_PATHS, f"no workflows found under {WORKFLOWS_DIR}"
+
+
+@pytest.mark.parametrize("path", WORKFLOW_PATHS, ids=lambda p: p.name)
+def test_workflow_is_valid_yaml(path: Path) -> None:
+    """An unparseable workflow fails every run at 0s with a 'workflow file issue' (#7)."""
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:  # pragma: no cover - failure path
+        pytest.fail(f"{path.name} is not valid YAML: {exc}")
+    assert isinstance(data, dict), f"{path.name} must be a YAML mapping"
+    assert isinstance(data.get("jobs"), dict) and data["jobs"], f"{path.name} has no jobs"
+
+
+def test_publish_workflow_structure_and_hash_locked_build() -> None:
+    data = yaml.safe_load(PUBLISH_PATH.read_text(encoding="utf-8"))
+    assert data["permissions"] == {}
+    jobs = data["jobs"]
+    assert {"prepare", "build", "publish", "dry-run", "release"} <= set(jobs)
+    assert jobs["publish"]["permissions"] == {"id-token": "write"}
+    build_runs = "\n".join(step.get("run", "") for step in jobs["build"]["steps"])
+    assert (
+        "--require-hashes --only-binary :all: -r requirements/build/requirements.txt" in build_runs
+    )
 
 
 def test_feature_ideation_has_real_project_context() -> None:
