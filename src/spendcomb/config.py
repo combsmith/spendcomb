@@ -32,6 +32,8 @@ class SpendCombConfig:
     merchant_aliases: dict[str, str] = field(default_factory=dict)
     dormant_accounts: tuple[str, ...] = ()
     allow_local_targets: bool = False
+    lookback_days: int | None = None
+    active_only: bool = False
 
 
 def _dec(raw: dict[str, Any], key: str, default: Decimal) -> Decimal:
@@ -70,4 +72,8 @@ def load_config(path: Path | None) -> SpendCombConfig:
         merchant_aliases={str(k): str(v) for k, v in data.get("merchant_aliases", {}).items()},
         dormant_accounts=tuple(str(a) for a in data.get("dormant_accounts", [])),
         allow_local_targets=bool(data.get("allow_local_targets", False)),
+        lookback_days=(
+            int(data["lookback_days"]) if data.get("lookback_days") is not None else None
+        ),
+        active_only=bool(data.get("active_only", False)),
     )

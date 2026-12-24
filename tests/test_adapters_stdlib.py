@@ -459,8 +459,7 @@ def test_adapters_dispatch_and_error_coverage(tmp_path: Path) -> None:
     # Auto-detect URL -> simplefin, .json dispatch for all formats.
     assert detect_format("https://beta-bridge.simplefin.org/simplefin") == "simplefin"
     assert detect_format(tmp_path / "x.journal") == "hledger"
-    with pytest.raises(ConfigurationError):
-        detect_format(tmp_path / "x.bean")
+    assert detect_format(tmp_path / "x.bean") == "beancount"
     bad_arr = tmp_path / "bad_arr.json"
     bad_arr.write_text(json.dumps([{"not": "hledger"}]), encoding="utf-8")
     with pytest.raises(ConfigurationError):

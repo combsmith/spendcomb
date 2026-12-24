@@ -191,3 +191,26 @@ def test_cli_write_gating_verdict_and_refund(
 def test_cli_rejects_path_traversal(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["scan", "../etc/passwd.csv"]) == 1
     assert "traversal" in capsys.readouterr().err.lower()
+
+
+def test_cli_lookback_days_and_active_only(capsys: pytest.CaptureFixture[str]) -> None:
+    rc = cli.main(
+        [
+            "scan",
+            "--sandbox",
+            "--as-of",
+            "2026-12-23",
+            "--lookback-days",
+            "15",
+            "--active-only",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    cutoff = datetime.date(2026, 12, 8)
+    assert all(datetime.date.fromisoformat(f["event_date"]) >= cutoff for f in payload["findings"])
+    assert all(
+        (datetime.date(2026, 12, 23) - datetime.date.fromisoformat(s["last_date"])).days <= 740
+        for s in payload["subscriptions"]
+    )

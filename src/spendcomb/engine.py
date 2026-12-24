@@ -25,6 +25,25 @@ from spendcomb.normalize import normalize_merchant, reconcile_transactions
 from spendcomb.state import StateStore, tx_fingerprint
 
 _TWO_PLACES = Decimal("0.01")
+_ACTIVE_MAX_AGE_DAYS: dict[str, int] = {
+    "weekly": 21,
+    "biweekly": 35,
+    "monthly": 65,
+    "quarterly": 190,
+    "semiannual": 380,
+    "annual": 740,
+}
+
+
+def _filter_active_series(
+    series_list: Sequence[SubscriptionSeries],
+    as_of_date: datetime.date,
+) -> list[SubscriptionSeries]:
+    return [
+        s
+        for s in series_list
+        if (as_of_date - s.last_date).days <= _ACTIVE_MAX_AGE_DAYS.get(s.cadence, 380)
+    ]
 
 
 def _hydrate_verdicts(
@@ -124,6 +143,8 @@ def run_scan(
         as_of_date=effective_date,
         merchant_aliases=cfg.merchant_aliases,
     )
+    if cfg.active_only:
+        series_list = _filter_active_series(series_list, effective_date)
     raw_findings: list[Finding] = [
         *reconciled.ambiguities,
         *detect_price_creep(
@@ -175,6 +196,10 @@ def run_scan(
 
     tx_by_id = {tx.tx_id: tx for tx in hydrated}
     findings = _filter_suppressed(raw_findings, tx_by_id, store)
+    if cfg.lookback_days is not None:
+        findings = [
+            f for f in findings if (effective_date - f.event_date).days <= cfg.lookback_days
+        ]
     annual_burn, trailing_burn = _summarize_burn(series_list)
     return ScanResult(
         as_of_date=effective_date,
