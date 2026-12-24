@@ -3,12 +3,21 @@
 from __future__ import annotations
 
 import datetime
+import re
 from collections.abc import Sequence
 from decimal import ROUND_HALF_UP, Decimal
 
 from spendcomb.models import Finding, SubscriptionRule, SubscriptionSeries
 
 _TWO_PLACES = Decimal("0.01")
+
+
+def _merchant_matches(pattern: str, merchant_key: str) -> bool:
+    """Match like lifecycle detection (regex, case-insensitive); literal if invalid regex."""
+    try:
+        return re.search(pattern, merchant_key, re.IGNORECASE) is not None
+    except re.error:
+        return pattern.lower() in merchant_key
 
 
 def _baseline_for_series(
@@ -19,7 +28,7 @@ def _baseline_for_series(
         if (
             rule.account == series.account
             and rule.currency == series.currency
-            and rule.merchant_match.lower() in series.merchant_key
+            and _merchant_matches(rule.merchant_match, series.merchant_key)
         ):
             return rule.expected_amount
     prior = series.amounts[:-1]

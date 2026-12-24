@@ -320,6 +320,7 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         or ip_obj.is_multicast
         or ip_obj.is_unspecified
         or ip_obj.is_reserved
+        or not ip_obj.is_global
     )
 
 

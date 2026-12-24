@@ -42,7 +42,7 @@ def _evaluate_merchant_mad_outliers(
     history: list[Decimal] = []
     findings: list[Finding] = []
     for tx in tx_list:
-        if len(history) >= min_history:
+        if history and len(history) >= min_history:
             score = _compute_log_mad_score(tx.amount, history, epsilon=epsilon)
             if score >= z_threshold:
                 findings.append(

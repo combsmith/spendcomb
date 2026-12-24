@@ -85,8 +85,10 @@ def _filter_suppressed(
         tx = transactions_by_id.get(finding.tx_id) if finding.tx_id else None
         if tx is not None and tx.verdict in ("legit", "ignore"):
             continue
-        if finding.tx_id is not None and state.lookup_verdict(finding.tx_id, fp) is not None:
-            continue
+        if finding.tx_id is not None:
+            rec = state.lookup_verdict(finding.tx_id, fp)
+            if rec is not None and rec.verdict in ("legit", "ignore"):
+                continue
         kept.append(enriched)
     kept.sort(key=lambda f: (f.severity != "high", f.severity != "medium", f.event_date, f.rule_id))
     return kept
