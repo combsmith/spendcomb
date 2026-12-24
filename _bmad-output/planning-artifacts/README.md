@@ -1,0 +1,21 @@
+# Planning artifacts
+
+Incubation package SpendComb graduated with, seeded from
+[`combsmith/incubator` `ideas/spendcomb/`](https://github.com/combsmith/incubator/tree/902ffebfa3fd0ad76ee5f56921743970ea39c222/ideas/spendcomb)
+at the merge commit of [`combsmith/incubator#230`](https://github.com/combsmith/incubator/pull/230)
+(`902ffebfa3fd0ad76ee5f56921743970ea39c222`). Source Discussion:
+[`combsmith/incubator#229`](https://github.com/combsmith/incubator/discussions/229).
+
+| File | Purpose |
+| --- | --- |
+| `brainstorm.md` | Explored directions, rejected names/approaches, selected ledger-agnostic architecture |
+| `market-research.md` | Competitive landscape (`Wallos`, `Subtrackr`, `Renewlet`, SaaS aggregators, OSS ledgers) |
+| `brief.md` | Decision brief: problem, JTBD, ICE score `64/125`, riskiest assumptions, POC gates |
+| `ost.md` | Mermaid opportunity-solution tree |
+| `prd.md` | Review-hardened PRD (`FR-1`..`FR-17`, NFRs, success metrics) |
+
+## Local Amendments After Import
+
+1. **Canonical homepage URL (`2026-12-23`):** CombSmith standardized all product sites on single-level `*.combsmith.com` subdomains (`https://spendcomb.combsmith.com`). `prd.md` records that amendment; `spendcomb.com` remains held until natural expiry with `auto_renew: false`.
+2. **Direct graduation with gated `v0.1.0`:** Rather than maintaining a separate throwaway `pocs/spendcomb/` fork, POC graduation gates run directly against `combsmith/spendcomb` before bumping PyPI from placeholder `0.0.1` to `0.1.0`.
+3. **Architecture & security hardenings (v2):** Two-job `#1392` `sonarcloud.yml`, `requirements/<profile>/requirements.txt` layout, `PinnedDir` atomic I/O, bounded readers, uncached Beancount validation, `refund set|clear --write`, and strict `currency` keying (documented in `docs/adr/`).

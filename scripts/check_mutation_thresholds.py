@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Threshold checker for mutmut 3 mutation testing results."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+
+def load_stats(mutants_dir: Path) -> tuple[int, int, int]:
+    """Load (killed, survived, timeout) counts from mutmut-stats.json or .meta files."""
+    stats_file = mutants_dir / "mutmut-stats.json"
+    if stats_file.is_file():
+        data = json.loads(stats_file.read_text(encoding="utf-8"))
+        return (
+            int(data.get("killed", 0)),
+            int(data.get("survived", 0)),
+            int(data.get("timeout", 0)),
+        )
+    killed = 0
+    survived = 0
+    timeout = 0
+    for meta in sorted(mutants_dir.rglob("*.meta")):
+        payload = json.loads(meta.read_text(encoding="utf-8"))
+        exit_codes = payload.get("exit_code_by_key", {})
+        for code in exit_codes.values():
+            if code == 0:
+                survived += 1
+            elif code == 33:
+                timeout += 1
+            else:
+                killed += 1
+    return killed, survived, timeout
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Validate mutation kill rate against the configured threshold."""
+    parser = argparse.ArgumentParser(description="Check mutmut kill-rate thresholds.")
+    parser.add_argument("--mutants-dir", type=Path, default=Path("mutants"))
+    parser.add_argument("--min-kill-rate", type=float, default=80.0)
+    parser.add_argument("--report-only", action="store_true")
+    args = parser.parse_args(argv)
+
+    if not args.mutants_dir.is_dir():
+        msg = f"Mutants directory not found: {args.mutants_dir}\n"
+        if args.report_only:
+            sys.stdout.write(msg)
+            return 0
+        sys.stderr.write(msg)
+        return 1
+
+    killed, survived, timeout = load_stats(args.mutants_dir)
+    total = killed + survived + timeout
+    if total <= 0:
+        msg = f"No mutation results found in {args.mutants_dir}\n"
+        if args.report_only:
+            sys.stdout.write(msg)
+            return 0
+        sys.stderr.write(msg)
+        return 1
+
+    rate = (killed / total) * 100.0
+    summary = (
+        f"Mutation kill rate: {rate:.2f}% "
+        f"(killed={killed}, survived={survived}, timeout={timeout}, total={total}, "
+        f"min={args.min_kill_rate:.2f}%)\n"
+    )
+    if not args.report_only and rate < args.min_kill_rate:
+        sys.stderr.write(f"FAILED: {summary}")
+        return 1
+    sys.stdout.write(f"OK: {summary}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
