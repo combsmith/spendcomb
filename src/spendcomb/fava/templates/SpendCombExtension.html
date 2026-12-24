@@ -1,0 +1,189 @@
+{% set ctx = extension.report_context() %}
+<section class="spendcomb-ext" data-csrf="{{ ctx.csrf_token }}" data-read-only="{{ '1' if ctx.read_only else '0' }}">
+  <style>
+    .spendcomb-ext { font-family: ui-sans-serif, system-ui, sans-serif; }
+    .spendcomb-header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 16px; }
+    .spendcomb-muted { color: #64748b; font-size: 0.9rem; }
+    .spendcomb-kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 12px; margin-bottom: 20px; }
+    .spendcomb-kpi { border: 1px solid #cbd5e1; border-radius: 8px; padding: 12px 14px; }
+    .spendcomb-kpi-label { font-size: 0.78rem; text-transform: uppercase; letter-spacing: 0.04em; color: #64748b; }
+    .spendcomb-kpi-val { font-size: 1.3rem; font-weight: 700; margin-top: 4px; }
+    .spendcomb-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 700; text-transform: uppercase; }
+    .spendcomb-sev-high { background: #fee2e2; color: #991b1b; }
+    .spendcomb-sev-medium { background: #fef3c7; color: #92400e; }
+    .spendcomb-sev-low { background: #e0f2fe; color: #075985; }
+    .spendcomb-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .spendcomb-btn { font-size: 0.78rem; padding: 2px 8px; border: 1px solid #94a3b8; border-radius: 4px; cursor: pointer; }
+    .spendcomb-status { margin-top: 8px; font-size: 0.85rem; }
+    .spendcomb-refund-form { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; align-items: end; }
+    .spendcomb-refund-form label { display: flex; flex-direction: column; gap: 2px; font-size: 0.78rem; color: #475569; }
+    .spendcomb-refund-form input, .spendcomb-refund-form select { padding: 4px 6px; font-size: 0.85rem; }
+    .spendcomb-footer { margin-top: 24px; padding-top: 12px; border-top: 1px solid #cbd5e1; font-size: 0.82rem; color: #64748b; }
+  </style>
+
+  <div class="spendcomb-header">
+    <div>
+      <h1>SpendComb Watchdog</h1>
+      <div class="spendcomb-muted">
+        As of {{ ctx.result.as_of_date.isoformat() }} ·
+        {{ ctx.result.transactions_scanned }} transactions scanned ·
+        state: <code>{{ ctx.state_name }}</code>
+      </div>
+    </div>
+    {% if ctx.read_only %}
+      <span class="spendcomb-badge spendcomb-sev-low">Read-only</span>
+    {% endif %}
+  </div>
+
+  <div class="spendcomb-kpis">
+    <div class="spendcomb-kpi">
+      <div class="spendcomb-kpi-label">Subscriptions</div>
+      <div class="spendcomb-kpi-val">{{ ctx.result.subscriptions | length }}</div>
+    </div>
+    <div class="spendcomb-kpi">
+      <div class="spendcomb-kpi-label">Annualized Run-Rate</div>
+      <div class="spendcomb-kpi-val">
+        {% if ctx.result.annualized_burn_by_currency %}
+          {% for cur, amt in ctx.result.annualized_burn_by_currency %}{{ amt }} {{ cur }}{% if not loop.last %} · {% endif %}{% endfor %}
+        {% else %}
+          0.00
+        {% endif %}
+      </div>
+    </div>
+    <div class="spendcomb-kpi">
+      <div class="spendcomb-kpi-label">Findings</div>
+      <div class="spendcomb-kpi-val">{{ ctx.result.findings | length }}</div>
+    </div>
+    <div class="spendcomb-kpi">
+      <div class="spendcomb-kpi-label">High Severity</div>
+      <div class="spendcomb-kpi-val">{{ ctx.high_count }}</div>
+    </div>
+  </div>
+
+  <div class="spendcomb-status" id="spendcomb-status" aria-live="polite"></div>
+
+  <h2>Anomalies &amp; Lifecycle Alerts</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Severity</th>
+        <th>Rule</th>
+        <th>Date</th>
+        <th>Account</th>
+        <th>Amount</th>
+        <th>Detail</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for f in ctx.result.findings %}
+        <tr>
+          <td><span class="spendcomb-badge spendcomb-sev-{{ f.severity }}">{{ f.severity }}</span></td>
+          <td>{{ f.rule_id }}</td>
+          <td>{{ f.event_date.isoformat() }}</td>
+          <td>{{ f.account }}</td>
+          <td>{{ f.amount }} {{ f.currency }}</td>
+          <td>{{ f.detail }}</td>
+          <td>
+            {% if f.tx_id and not ctx.read_only %}
+              <div class="spendcomb-actions">
+                <button type="button" class="spendcomb-btn" data-verdict="legit" data-tx-id="{{ f.tx_id }}" data-fingerprint="{{ f.fingerprint or '' }}" data-merchant-key="{{ f.merchant_key or '' }}">Legit</button>
+                <button type="button" class="spendcomb-btn" data-verdict="cancel" data-tx-id="{{ f.tx_id }}" data-fingerprint="{{ f.fingerprint or '' }}" data-merchant-key="{{ f.merchant_key or '' }}">Cancel</button>
+                <button type="button" class="spendcomb-btn" data-verdict="fraud" data-tx-id="{{ f.tx_id }}" data-fingerprint="{{ f.fingerprint or '' }}" data-merchant-key="{{ f.merchant_key or '' }}">Fraud</button>
+                <button type="button" class="spendcomb-btn" data-verdict="ignore" data-tx-id="{{ f.tx_id }}" data-fingerprint="{{ f.fingerprint or '' }}" data-merchant-key="{{ f.merchant_key or '' }}">Ignore</button>
+              </div>
+            {% else %}
+              <span class="spendcomb-muted">—</span>
+            {% endif %}
+          </td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7" class="spendcomb-muted">No unreviewed findings.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h2>Recurring Subscriptions</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>Merchant</th>
+        <th>Account</th>
+        <th>Cadence</th>
+        <th>Latest</th>
+        <th>Annualized</th>
+        <th>Charges</th>
+        <th>Last Date</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for s in ctx.result.subscriptions %}
+        <tr>
+          <td>{{ s.merchant_key }}</td>
+          <td>{{ s.account }}</td>
+          <td>{{ s.cadence }}</td>
+          <td>{{ s.latest_amount }} {{ s.currency }}</td>
+          <td>{{ s.annualized_run_rate }} {{ s.currency }}</td>
+          <td>{{ s.charge_count }}</td>
+          <td>{{ s.last_date.isoformat() }}</td>
+        </tr>
+      {% else %}
+        <tr><td colspan="7" class="spendcomb-muted">No recurring subscriptions detected.</td></tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  {% if ctx.pending_refunds or not ctx.read_only %}
+    <h2>Expected Refunds</h2>
+    {% if ctx.pending_refunds %}
+      <table>
+        <thead>
+          <tr>
+            <th>Slug</th>
+            <th>Expected</th>
+            <th>Due By</th>
+            <th>Action</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for sub in ctx.pending_refunds %}
+            <tr>
+              <td>{{ sub.slug }}</td>
+              <td>{{ sub.expected_refund }} {{ sub.currency }}</td>
+              <td>{{ sub.refund_due_by.isoformat() if sub.refund_due_by else '' }}</td>
+              <td>
+                {% if not ctx.read_only %}
+                  <button type="button" class="spendcomb-btn" data-refund-clear="{{ sub.slug }}">Clear</button>
+                {% else %}
+                  <span class="spendcomb-muted">—</span>
+                {% endif %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+    {% if not ctx.read_only %}
+      <form id="spendcomb-refund-form" class="spendcomb-refund-form">
+        <label>Slug <input type="text" name="slug" required placeholder="streamco"></label>
+        <label>Account <input type="text" name="account" required placeholder="Liabilities:Card"></label>
+        <label>Currency <input type="text" name="currency" required value="USD" maxlength="16"></label>
+        <label>Amount <input type="number" name="expected_amount" step="0.01" min="0.01" required placeholder="19.99"></label>
+        <label>Due By <input type="date" name="due_by" required></label>
+        <label>Cadence
+          <select name="cadence">
+            <option value="monthly">monthly</option>
+            <option value="annual">annual</option>
+            <option value="quarterly">quarterly</option>
+            <option value="weekly">weekly</option>
+            <option value="biweekly">biweekly</option>
+            <option value="semiannual">semiannual</option>
+          </select>
+        </label>
+        <button type="submit" class="spendcomb-btn">Save Refund</button>
+      </form>
+    {% endif %}
+  {% endif %}
+
+  <footer class="spendcomb-footer">{{ ctx.disclaimer }}</footer>
+</section>
