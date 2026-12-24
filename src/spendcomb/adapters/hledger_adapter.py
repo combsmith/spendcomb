@@ -17,15 +17,19 @@ from spendcomb.models import Transaction, TxStatus, VerdictRecord
 from spendcomb.sanitizers import clean_text
 
 _PAYMENT_PREFIXES = ("assets:", "liabilities:")
-_BALANCE_SHEET_PREFIXES = ("assets:", "liabilities:", "equity:")
 
 
 def _is_payment_account(account: str) -> bool:
     return account.lower().startswith(_PAYMENT_PREFIXES)
 
 
-def _is_category_account(account: str) -> bool:
-    return not account.lower().startswith(_BALANCE_SHEET_PREFIXES)
+def _is_spend_or_refund_account(account: str) -> bool:
+    low = account.lower()
+    if low.startswith("expenses:"):
+        return True
+    return low.startswith("income:") and any(
+        tok in low for tok in ("refund", "rebate", "reimburse", "credit")
+    )
 
 
 def _amount_from_hledger(raw_amt: dict[str, Any]) -> tuple[Decimal, str]:
@@ -91,7 +95,7 @@ def _entry_to_transactions(entry: dict[str, Any], idx: int) -> list[Transaction]
     postings = [p for p in entry.get("tpostings", []) if isinstance(p, dict)]
     if not postings:
         return []
-    if not any(_is_category_account(str(p.get("paccount", ""))) for p in postings):
+    if not any(_is_spend_or_refund_account(str(p.get("paccount", ""))) for p in postings):
         return []
     posted_date = datetime.date.fromisoformat(str(entry.get("tdate") or "")[:10])
     desc = clean_text(str(entry.get("tdescription") or ""))

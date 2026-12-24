@@ -1,18 +1,17 @@
-# ADR-0002: Lossless Line-Anchored Beancount Writer & Uncached Rollback
+# ADR 0002: Lossless, Atomic Beancount Writer with Uncached Reload Verification
 
-- **Status:** Accepted (`2026-12-23`)
+## Status
+Accepted
 
 ## Context
-
-Rewriting `.bean` files via `beancount.parser.printer.print_entries()` strips `;` comments and destroys formatting. Worse, `beancount.loader.load_file()` uses an on-disk pickle cache keyed on 1-second `mtime`, which can mask sub-second corruptions immediately after a write.
+Beancount users maintain hand-edited, comment-rich, git-tracked ledgers spanning multiple included files. In-place writes risk corrupting comments, multiline headers, or balance assertions, and `beancount.loader.load_file` caches parsed results using a 1-second `mtime` pickle cache that can mask immediate post-write syntax errors.
 
 ## Decision
-
-- Never register a Beancount `plugin "..."` directive; Fava integration uses `custom "fava-extension" "spendcomb.fava"`.
-- Extract canonical debits/refunds from payment-instrument postings (`Assets:*`/`Liabilities:*`), collapsing split `Expenses:*` legs and ignoring internal transfers.
-- Hold `<ledger_root>/.spendcomb.lock` (`fcntl.flock`), confine writes strictly inside `ledger_root` with `PinnedDir`, verify header SHA-256, insert tags before any unquoted `;` comment via a quote-aware lexer (falling back to `state.yaml` on multiline headers), and update metadata keys in place.
-- Validate pre- and post-write ledgers with Beancount caching disabled (`_uncached_load_file`), restoring snapshots byte-for-byte on any error increase.
+1. Default `flag_transactions: false`, adding `#anomaly` tags and `spendcomb_*` metadata without flipping `*` to `!` unless opted in.
+2. Confine every write inside `ledger_root`, serialize writes via `fcntl.flock` on `<ledger_root>/.spendcomb.lock` opened through `PinnedDir`, and write atomically via `PinnedDir.write_atomic` (`fsync` + `os.replace`).
+3. Use a quote-aware single-line header lexer inserting tags before unquoted `;` comments, refusing multiline headers cleanly (relying on `state.yaml` instead).
+4. Bypass Beancount's cache via `beancount.loader._load([(resolved, True)], None, None, None)` before and after writes; restore exact original bytes and raise `LedgerRollbackError` if error count increases.
 
 ## Consequences
-
-User comments and indentation stay untouched, concurrent Fava/cron writes serialize safely, and sub-millisecond corruption tests trigger rollback 100% of the time.
+- Byte-idempotent writes verified by 1,000 Hypothesis property examples.
+- Zero risk of silently persisting a malformed `.bean` edit.

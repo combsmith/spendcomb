@@ -1,0 +1,103 @@
+; 100% synthetic Beancount ledger mirroring examples/household.csv & firefly_transactions.json
+option "title" "SpendComb Synthetic Household"
+option "operating_currency" "USD"
+
+2025-01-01 open Assets:Checking USD
+2025-01-01 open Liabilities:CardA USD
+2025-01-01 open Liabilities:CardB USD
+2025-01-01 open Liabilities:DormantCard USD
+2025-01-01 open Expenses:Streaming USD
+2025-01-01 open Expenses:Cloud USD
+2025-01-01 open Expenses:Books USD
+2025-01-01 open Expenses:Coffee USD
+2025-01-01 open Expenses:Shopping USD
+
+2025-07-05 * "StreamFlix" "Monthly streaming" ; inline trailing comment
+  spendcomb_id: "BC-0001"
+  Liabilities:CardA -14.99 USD
+  Expenses:Streaming 14.99 USD
+
+2025-08-05 * "StreamFlix" "Monthly streaming"
+  spendcomb_id: "BC-0002"
+  Liabilities:CardA -14.99 USD
+  Expenses:Streaming 14.99 USD
+
+2025-09-05 * "StreamFlix" "Monthly streaming"
+  spendcomb_id: "BC-0003"
+  Liabilities:CardA -15.01 USD
+  Expenses:Streaming 15.01 USD
+
+2025-10-05 * "StreamFlix" "Monthly streaming"
+  spendcomb_id: "BC-0004"
+  Liabilities:CardA -14.99 USD
+  Expenses:Streaming 14.99 USD
+
+2025-07-10 * "CloudSuite Pro" "Cloud plan"
+  spendcomb_id: "BC-0005"
+  Liabilities:CardA -19.99 USD
+  Expenses:Cloud 19.99 USD
+
+2025-08-10 * "CloudSuite Pro" "Cloud plan"
+  spendcomb_id: "BC-0006"
+  Liabilities:CardA -19.99 USD
+  Expenses:Cloud 19.99 USD
+
+2025-09-10 * "CloudSuite Pro" "Cloud plan"
+  spendcomb_id: "BC-0007"
+  Liabilities:CardA -19.99 USD
+  Expenses:Cloud 19.99 USD
+
+2025-10-10 * "CloudSuite Pro" "Cloud plan"
+  spendcomb_id: "BC-0008"
+  Liabilities:CardA -29.99 USD
+  Expenses:Cloud 29.99 USD
+
+2026-06-12 * "AudioBooks Plus" "Membership"
+  spendcomb_id: "BC-0009"
+  Liabilities:CardA -14.95 USD
+  Expenses:Books 14.95 USD
+
+2026-07-12 * "AudioBooks Plus" "Membership"
+  spendcomb_id: "BC-0010"
+  Liabilities:CardA -14.95 USD
+  Expenses:Books 14.95 USD
+
+2026-08-12 * "AudioBooks Plus" "Membership"
+  spendcomb_id: "BC-0011"
+  Liabilities:CardA -14.95 USD
+  Expenses:Books 14.95 USD
+
+2026-06-12 * "AudioBooks Plus" "Membership"
+  spendcomb_id: "BC-0012"
+  Liabilities:CardB -14.95 USD
+  Expenses:Books 14.95 USD
+
+2026-07-12 * "AudioBooks Plus" "Membership"
+  spendcomb_id: "BC-0013"
+  Liabilities:CardB -14.95 USD
+  Expenses:Books 14.95 USD
+
+2026-08-12 * "AudioBooks Plus" "Membership"
+  spendcomb_id: "BC-0014"
+  Liabilities:CardB -14.95 USD
+  Expenses:Books 14.95 USD
+
+2026-12-03 * "CoffeeCorner" "Espresso"
+  spendcomb_id: "BC-0015"
+  Liabilities:CardA -6.50 USD
+  Expenses:Coffee 6.50 USD
+
+2026-12-03 * "CoffeeCorner" "Espresso"
+  spendcomb_id: "BC-0016"
+  Liabilities:CardA -6.50 USD
+  Expenses:Coffee 6.50 USD
+
+2026-12-10 * "UnknownGadgets" "Online order"
+  spendcomb_id: "BC-0017"
+  Liabilities:DormantCard -420.00 USD
+  Expenses:Shopping 420.00 USD
+
+; Pure internal transfer — MUST be ignored by canonical extractor
+2026-12-11 * "Card Payment" "Internal transfer"
+  Assets:Checking -500.00 USD
+  Liabilities:CardA 500.00 USD

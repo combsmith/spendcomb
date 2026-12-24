@@ -13,8 +13,12 @@ from pathlib import Path
 from typing import cast
 
 from spendcomb import __version__
-from spendcomb.adapters import load_simplefin_transactions, load_transactions_auto
-from spendcomb.config import load_config
+from spendcomb.adapters import (
+    BeancountAdapter,
+    load_simplefin_transactions,
+    load_transactions_auto,
+)
+from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule, VerdictType
@@ -33,12 +37,33 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
         "--format",
         dest="fmt",
         default="auto",
-        choices=("auto", "csv", "ofx", "plaid", "simplefin", "hledger", "firefly", "actual"),
+        choices=(
+            "auto",
+            "csv",
+            "ofx",
+            "plaid",
+            "simplefin",
+            "hledger",
+            "firefly",
+            "actual",
+            "beancount",
+        ),
         help="Input adapter format (default: auto).",
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
     parser.add_argument("--state", type=Path, default=None, help="Optional state.yaml path.")
     parser.add_argument("--as-of", dest="as_of", default=None, help="Override date YYYY-MM-DD.")
+    parser.add_argument(
+        "--lookback-days",
+        type=int,
+        default=None,
+        help="Only emit findings within this many days of --as-of (keeps full history baselines).",
+    )
+    parser.add_argument(
+        "--active-only",
+        action="store_true",
+        help="Only report active recurring subscriptions within ~2x cadence recency.",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")
     parser.add_argument("--html", type=Path, default=None, help="Write read-only HTML report.")
@@ -79,6 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     vset.add_argument("--note", default="")
     vset.add_argument("--reviewed-at", default=None)
     vset.add_argument("--state", type=Path, default=Path("state.yaml"))
+    vset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     vset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
 
     refund_p = sub.add_parser("refund", help="Manage expected refund tracking.")
@@ -125,10 +151,23 @@ def _parse_iso_or_today(raw: str | None) -> datetime.date:
     return datetime.date.fromisoformat(validate_iso_date(raw))
 
 
-def _load_scan_result(args: argparse.Namespace) -> ScanResult:
+def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Path | None]:
     cfg_path = _sanitize_cli_path(args.config) if args.config is not None else None
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     cfg = load_config(cfg_path)
+    if args.lookback_days is not None or args.active_only:
+        cfg = replace(
+            cfg,
+            lookback_days=(
+                args.lookback_days if args.lookback_days is not None else cfg.lookback_days
+            ),
+            active_only=True if args.active_only else cfg.active_only,
+        )
+    return cfg, state_path
+
+
+def _load_scan_result(args: argparse.Namespace) -> ScanResult:
+    cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
         txs, store, default_as_of = sandbox_dataset()
         if state_path is not None:
@@ -143,11 +182,9 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
             raise ConfigurationError("URL targets are only supported for --format simplefin")
         txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
     else:
-        safe_target = _sanitize_cli_path(raw_target)
-        _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
+        _, txs = load_transactions_auto(_sanitize_cli_path(raw_target), fmt=args.fmt, config=cfg)
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    as_of = _parse_iso_or_today(args.as_of)
-    return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
+    return run_scan(txs, config=cfg, state=store, as_of_date=_parse_iso_or_today(args.as_of))
 
 
 def _format_findings_text(findings: Sequence[Finding]) -> str:
@@ -302,7 +339,7 @@ def _handle_verdict(args: argparse.Namespace) -> int:
     store = StateStore.load(state_path)
     reviewed_at = _parse_iso_or_today(args.reviewed_at)
     fp = args.fingerprint or tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), args.tx_id)
-    store.record_verdict(
+    rec = store.record_verdict(
         tx_id=args.tx_id,
         fingerprint=fp,
         verdict=cast(VerdictType, args.verdict),
@@ -312,7 +349,19 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         note=args.note,
     )
     store.save(state_path)
-    sys.stdout.write(f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}.\n")
+    bean_note = ""
+    if args.target is not None:
+        safe_target = _sanitize_cli_path(args.target)
+        if safe_target.suffix.lower() in (".bean", ".beancount"):
+            annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
+            bean_note = (
+                " (beancount updated)"
+                if annotated
+                else " (beancount unchanged; stored in state.yaml only)"
+            )
+    sys.stdout.write(
+        f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}{bean_note}.\n"
+    )
     return 0
 
 

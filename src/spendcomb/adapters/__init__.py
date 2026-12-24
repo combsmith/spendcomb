@@ -8,6 +8,7 @@ from typing import Any
 
 from spendcomb._safe_io import read_bounded_text
 from spendcomb.adapters.actual_adapter import ActualAdapter, load_actual_transactions
+from spendcomb.adapters.beancount_adapter import BeancountAdapter, load_beancount_transactions
 from spendcomb.adapters.csv_adapter import CsvAdapter, load_csv_transactions
 from spendcomb.adapters.firefly_adapter import FireflyAdapter, load_firefly_transactions
 from spendcomb.adapters.hledger_adapter import HledgerAdapter, load_hledger_transactions
@@ -55,6 +56,8 @@ def detect_format(target: Path | str) -> str:
         ".sqlite": "actual",
         ".db": "actual",
         ".zip": "actual",
+        ".bean": "beancount",
+        ".beancount": "beancount",
         ".journal": "hledger",
         ".hledger": "hledger",
     }
@@ -95,11 +98,14 @@ def load_transactions_auto(
         return resolved_fmt, load_firefly_transactions(target)
     if resolved_fmt == "actual":
         return resolved_fmt, load_actual_transactions(target)
+    if resolved_fmt == "beancount":
+        return resolved_fmt, load_beancount_transactions(target)
     raise ConfigurationError(f"Unsupported adapter format: {resolved_fmt!r}")
 
 
 __all__ = [
     "ActualAdapter",
+    "BeancountAdapter",
     "CsvAdapter",
     "FireflyAdapter",
     "HledgerAdapter",
@@ -108,6 +114,7 @@ __all__ = [
     "SimpleFinAdapter",
     "detect_format",
     "load_actual_transactions",
+    "load_beancount_transactions",
     "load_csv_transactions",
     "load_firefly_transactions",
     "load_hledger_transactions",
