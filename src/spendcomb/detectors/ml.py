@@ -1,4 +1,4 @@
-"""Optional multivariate outlier detector powered by PyOD ECOD (spendcomb[ml])."""
+"""Optional multivariate outlier detector using numpy/scipy ECOD (spendcomb[ml])."""
 
 from __future__ import annotations
 
@@ -31,29 +31,24 @@ def _build_feature_rows(
     transactions: Sequence[Transaction],
     merchant_aliases: dict[str, str] | None,
 ) -> tuple[list[Transaction], list[str], list[Decimal], list[list[float]]]:
-    """Build 4D log-scaled feature rows for positive outflows in pure Python."""
-    eligible = sorted(
-        (tx for tx in transactions if tx.amount > Decimal("0")),
-        key=lambda t: (t.posted_date, t.tx_id),
-    )
-    amounts_by_key: dict[tuple[str, str, str], list[Decimal]] = defaultdict(list)
+    """Build 4D log-scaled feature rows for single-currency positive outflows."""
+    eligible = sorted(transactions, key=lambda t: (t.posted_date, t.tx_id))
+    amounts_by_key: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
     mkeys: list[str] = []
     for tx in eligible:
         mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
         mkeys.append(mkey)
-        amounts_by_key[(tx.account, tx.currency, mkey)].append(tx.amount)
+        amounts_by_key[(tx.account, mkey)].append(tx.amount)
 
-    medians_by_key: dict[tuple[str, str, str], Decimal] = {
+    medians_by_key: dict[tuple[str, str], Decimal] = {
         k: _decimal_median(vals) for k, vals in amounts_by_key.items()
     }
-    counts_by_key: dict[tuple[str, str, str], int] = {
-        k: len(vals) for k, vals in amounts_by_key.items()
-    }
-    last_seen: dict[tuple[str, str, str], datetime.date] = {}
+    counts_by_key: dict[tuple[str, str], int] = {k: len(vals) for k, vals in amounts_by_key.items()}
+    last_seen: dict[tuple[str, str], datetime.date] = {}
     rows: list[list[float]] = []
     medians: list[Decimal] = []
     for tx, mkey in zip(eligible, mkeys, strict=True):
-        key = (tx.account, tx.currency, mkey)
+        key = (tx.account, mkey)
         med = medians_by_key[key]
         prev_date = last_seen.get(key)
         gap_days = float((tx.posted_date - prev_date).days) if prev_date is not None else 365.0
@@ -74,36 +69,66 @@ def _build_feature_rows(
 def _fit_default_ecod(
     rows: list[list[float]], contamination: float
 ) -> tuple[list[int], list[float]]:
+    """Compute vectorized ECOD tail-probability scores using numpy/scipy/scikit-learn."""
     try:
         import numpy as np  # type: ignore[import-not-found]
-        from pyod.models.ecod import ECOD  # type: ignore[import-not-found]
+        import sklearn  # noqa: F401  # type: ignore[import-not-found]
+        from scipy.stats import rankdata, skew  # type: ignore[import-untyped]
     except ImportError as exc:
         raise ConfigurationError(
             "ML extra not installed. Install with: pip install 'spendcomb[ml]'"
         ) from exc
+
     matrix = np.asarray(rows, dtype=float)
-    model = ECOD(contamination=contamination)
-    model.fit(matrix)
-    labels = [int(v) for v in model.labels_]
-    scores = [float(v) for v in model.decision_scores_]
+    n_samples, n_features = matrix.shape
+    u_left = np.empty_like(matrix)
+    u_right = np.empty_like(matrix)
+    skews = np.zeros(n_features, dtype=float)
+    for col_idx in range(n_features):
+        col = matrix[:, col_idx]
+        u_left[:, col_idx] = -np.log(rankdata(col, method="max") / n_samples)
+        u_right[:, col_idx] = -np.log(rankdata(-col, method="max") / n_samples)
+        if float(np.ptp(col)) > 0.0:
+            s_val = float(skew(col))
+            skews[col_idx] = 0.0 if math.isnan(s_val) else s_val
+    u_skew = np.where(skews < 0.0, u_left, u_right)
+    raw_scores = np.maximum(
+        np.maximum(u_left.sum(axis=1), u_right.sum(axis=1)),
+        u_skew.sum(axis=1),
+    )
+    cutoff = float(np.quantile(raw_scores, 1.0 - contamination))
+    labels = [1 if float(sc) > cutoff else 0 for sc in raw_scores]
+    scores = [float(sc) for sc in raw_scores]
     return labels, scores
 
 
-def _detect_for_currency(
-    transactions: Sequence[Transaction],
+def _fit_custom_model(
+    rows: list[list[float]],
+    contamination: float,
+    model_factory: Callable[[float], Any],
+) -> tuple[list[int], list[float]]:
+    model = model_factory(contamination)
+    model.fit(rows)
+    if hasattr(model, "labels_") and hasattr(model, "decision_scores_"):
+        return [int(v) for v in model.labels_], [float(v) for v in model.decision_scores_]
+    preds = [1 if int(v) == -1 else 0 for v in model.predict(rows)]
+    raw_scores = [-float(v) for v in model.score_samples(rows)]
+    return preds, raw_scores
+
+
+def _score_currency_partition(
+    txs: Sequence[Transaction],
+    *,
     min_samples: int,
     contamination: float,
     merchant_aliases: dict[str, str] | None,
     model_factory: Callable[[float], Any] | None,
 ) -> list[Finding]:
-    eligible, mkeys, medians, rows = _build_feature_rows(transactions, merchant_aliases)
+    eligible, mkeys, medians, rows = _build_feature_rows(txs, merchant_aliases)
     if len(rows) < min_samples:
         return []
     if model_factory is not None:
-        model = model_factory(contamination)
-        model.fit(rows)
-        labels = [int(v) for v in model.labels_]
-        scores = [float(v) for v in model.decision_scores_]
+        labels, scores = _fit_custom_model(rows, contamination, model_factory)
     else:
         labels, scores = _fit_default_ecod(rows, contamination)
 
@@ -141,19 +166,27 @@ def detect_ml_outliers(
     merchant_aliases: dict[str, str] | None = None,
     model_factory: Callable[[float], Any] | None = None,
 ) -> list[Finding]:
-    """Flag upward multivariate spend outliers using optional PyOD ECOD."""
+    """Flag upward multivariate spend outliers independently per currency."""
     if min_samples < 2:
         raise ConfigurationError("min_samples must be >= 2")
     if not (0.0 < contamination <= 0.5):
         raise ConfigurationError("contamination must be in (0, 0.5]")
+
     by_currency: dict[str, list[Transaction]] = defaultdict(list)
     for tx in transactions:
-        by_currency[tx.currency].append(tx)
+        if tx.amount > Decimal("0"):
+            by_currency[tx.currency].append(tx)
+
     findings: list[Finding] = []
     for currency in sorted(by_currency):
         findings.extend(
-            _detect_for_currency(
-                by_currency[currency], min_samples, contamination, merchant_aliases, model_factory
+            _score_currency_partition(
+                by_currency[currency],
+                min_samples=min_samples,
+                contamination=contamination,
+                merchant_aliases=merchant_aliases,
+                model_factory=model_factory,
             )
         )
+    findings.sort(key=lambda f: (f.event_date, f.account, f.tx_id or ""))
     return findings

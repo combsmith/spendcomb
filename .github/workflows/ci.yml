@@ -96,7 +96,7 @@ jobs:
         run: pytest -q
 
   python-ml:
-    name: python-ml (PyOD ECOD)
+    name: python-ml (ECOD / scikit-learn)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

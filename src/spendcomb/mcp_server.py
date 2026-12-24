@@ -12,7 +12,6 @@ import sys
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
-from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
 
@@ -94,21 +93,34 @@ def _import_mcp_server_class() -> Any:
         ) from exc
 
 
+def _matches_tx_fingerprint(
+    tx: Transaction,
+    target_fp: str,
+    cfg: SpendCombConfig,
+) -> tuple[bool, str, str]:
+    canonical_acct = cfg.account_aliases.get(tx.account, tx.account)
+    canonical_mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
+    fp = tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey)
+    return fp == target_fp, fp, canonical_mkey
+
+
 def _resolve_tx_context(
     transactions: Sequence[Transaction],
     tx_id: str,
+    supplied_fp: str,
     cfg: SpendCombConfig,
-    reviewed_at: datetime.date,
     supplied_mkey: str | None,
-) -> tuple[str, str | None, Transaction | None]:
+) -> tuple[str, str | None, Transaction]:
+    fp_match: tuple[str, str | None, Transaction] | None = None
     for tx in transactions:
-        if tx.tx_id != tx_id:
-            continue
-        canonical_acct = cfg.account_aliases.get(tx.account, tx.account)
-        canonical_mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
-        fp = tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey)
-        return fp, supplied_mkey or canonical_mkey, tx
-    return tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), tx_id), supplied_mkey, None
+        matched, fp, canonical_mkey = _matches_tx_fingerprint(tx, supplied_fp, cfg)
+        if tx.tx_id == tx_id:
+            return fp, supplied_mkey or canonical_mkey, tx
+        if supplied_fp and fp_match is None and matched:
+            fp_match = (fp, supplied_mkey or canonical_mkey, tx)
+    if fp_match is not None:
+        return fp_match
+    raise ConfigurationError("Transaction not found in target dataset")
 
 
 def _match_sub_slug(
@@ -207,6 +219,7 @@ def _persist_verdict(
     tx_id: str,
     verdict: str,
     note: str,
+    fingerprint: str,
     subscription_slug: str | None,
     merchant_key: str | None,
     reviewed_at_raw: str | None,
@@ -229,20 +242,10 @@ def _persist_verdict(
         state_path=state_path,
         as_of=None,
     )
-    fp, resolved_mkey, matched_tx = _resolve_tx_context(txs, tx_id, cfg, reviewed_at, merchant_key)
-    is_beancount = (
-        not sandbox
-        and target_path is not None
-        and target_path.suffix.lower() in (".bean", ".beancount")
+    fp, resolved_mkey, matched_tx = _resolve_tx_context(
+        txs, tx_id, fingerprint.strip(), cfg, merchant_key
     )
-    if is_beancount and matched_tx is None:
-        # Beancount tx IDs are line-derived and shift after annotation; never persist a
-        # successful-but-ineffective verdict under an invented fingerprint.
-        return {
-            "ok": False,
-            "error": "Unknown or stale tx_id; re-run list_anomalies to refresh IDs",
-            "disclaimer": DISCLAIMER,
-        }
+    effective_tx_id = matched_tx.tx_id
     with _state_lock(state_path):
         prior_state_bytes: bytes | None = state_path.read_bytes() if state_path.exists() else None
         store = StateStore.load(state_path)
@@ -250,7 +253,7 @@ def _persist_verdict(
         if verdict == "cancel" and not slug:
             slug = _match_sub_slug(store, matched_tx, resolved_mkey, cfg.account_aliases)
         rec = store.record_verdict(
-            tx_id=tx_id,
+            tx_id=effective_tx_id,
             fingerprint=fp,
             verdict=cast(VerdictType, verdict),
             reviewed_at=reviewed_at,
@@ -273,11 +276,17 @@ def _persist_verdict(
                 raise
     return {
         "ok": True,
-        "tx_id": tx_id,
+        "tx_id": effective_tx_id,
         "verdict": verdict,
         "beancount_updated": bean_updated,
         "disclaimer": DISCLAIMER,
     }
+
+
+def _verdict_error_message(exc: ConfigurationError) -> str:
+    if "Transaction not found" in str(exc):
+        return "Transaction not found in target dataset"
+    return "Invalid verdict request"
 
 
 def _validate_record_args(
@@ -456,6 +465,7 @@ def create_mcp_server(
         tx_id: str,
         verdict: str,
         note: str = "",
+        fingerprint: str = "",
         subscription_slug: str | None = None,
         merchant_key: str | None = None,
         reviewed_at: str | None = None,
@@ -473,6 +483,7 @@ def create_mcp_server(
                 tx_id=clean_id,
                 verdict=clean_verdict,
                 note=note,
+                fingerprint=fingerprint,
                 subscription_slug=subscription_slug,
                 merchant_key=merchant_key,
                 reviewed_at_raw=reviewed_at,
@@ -485,6 +496,9 @@ def create_mcp_server(
         except LedgerRollbackError:
             logger.warning("SpendComb MCP record_verdict rolled back")
             return {"ok": False, "error": "Ledger annotation rolled back", "disclaimer": DISCLAIMER}
+        except ConfigurationError as exc:
+            logger.warning("SpendComb MCP record_verdict error: %s", type(exc).__name__)
+            return {"ok": False, "error": _verdict_error_message(exc), "disclaimer": DISCLAIMER}
         except (SpendCombError, ValueError) as exc:
             logger.warning("SpendComb MCP record_verdict error: %s", type(exc).__name__)
             return {"ok": False, "error": "Invalid verdict request", "disclaimer": DISCLAIMER}

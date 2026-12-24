@@ -54,7 +54,7 @@ mcp = [
     "mcp>=1.23.0",
 ]
 ml = [
-    "pyod>=2.0.0; python_version < '3.14'",
+    "scikit-learn>=1.5.0",
 ]
 test = [
     "pytest>=8.0",
@@ -93,7 +93,7 @@ all = [
     "beancount>=3.0.0",
     "fava>=1.28",
     "mcp>=1.23.0",
-    "pyod>=2.0.0; python_version < '3.14'",
+    "scikit-learn>=1.5.0",
 ]
 
 [project.scripts]

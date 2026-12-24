@@ -9,7 +9,7 @@ import urllib.request
 from collections.abc import Sequence
 
 from spendcomb._safe_io import build_safe_opener, read_bounded_response, validate_endpoint_url
-from spendcomb.exceptions import ConfigurationError
+from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.models import Finding, SeverityType
 from spendcomb.notifiers.webhook import filter_new_findings
 from spendcomb.sanitizers import terminal_safe_text
@@ -98,7 +98,12 @@ class HomeAssistantNotifier:
         try:
             with opener.open(req, timeout=self.timeout) as resp:
                 status = int(getattr(resp, "status", resp.getcode()))
-                read_bounded_response(resp, limit=65536)
+                # Drain best-effort; an oversized body must not discard a
+                # delivery that already succeeded (it would be resent).
+                try:
+                    read_bounded_response(resp, limit=65536)
+                except InputLimitError:
+                    pass
         except (urllib.error.URLError, TimeoutError):
             return 0
         if 200 <= status < 300:

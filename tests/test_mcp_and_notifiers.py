@@ -288,25 +288,50 @@ def test_mcp_server_tools_and_write_gates(
 
     asyncio.run(_exercise_no_state())
 
+    from spendcomb.normalize import normalize_merchant
+    from spendcomb.sandbox import sandbox_dataset
+    from spendcomb.state import tx_fingerprint
+
+    sbx_txs, _, _ = sandbox_dataset()
+    first_tx = sbx_txs[0]
+    first_fp = tx_fingerprint(
+        first_tx.account,
+        first_tx.currency,
+        first_tx.posted_date,
+        first_tx.amount,
+        normalize_merchant(first_tx.payee, first_tx.narration, {}),
+    )
     rw_server = mcp_server.create_mcp_server(sandbox=True, state_path=state_file, allow_write=True)
 
     async def _exercise_rw() -> None:
+        # Unknown tx_id with no fingerprint must fail cleanly instead of saving garbage
+        missing = await rw_server.call_tool(
+            "record_verdict", {"tx_id": "does-not-exist", "verdict": "legit"}
+        )
+        assert "Transaction not found" in str(missing)
+
+        # Stale tx_id recovered via canonical fingerprint
         res = await rw_server.call_tool(
             "record_verdict",
-            {"tx_id": "sbx-1", "verdict": "legit", "reviewed_at": "2026-11-10"},
+            {
+                "tx_id": "stale-line-id",
+                "fingerprint": first_fp,
+                "verdict": "legit",
+                "reviewed_at": "2026-11-10",
+            },
         )
-        assert "true" in str(res).lower() or "True" in str(res)
+        assert "true" in str(res).lower()
 
         monkeypatch.setenv("SPENDCOMB_READ_ONLY", "1")
         blocked = await rw_server.call_tool(
-            "record_verdict", {"tx_id": "sbx-2", "verdict": "fraud"}
+            "record_verdict", {"tx_id": first_tx.tx_id, "verdict": "fraud"}
         )
         assert "read-only" in str(blocked)
 
     asyncio.run(_exercise_rw())
     store = StateStore.load(state_file)
-    assert store.verdicts["sbx-1"].verdict == "legit"
-    assert "sbx-2" not in store.verdicts
+    assert store.verdicts[first_tx.tx_id].verdict == "legit"
+    assert "does-not-exist" not in store.verdicts
 
 
 def test_mcp_server_beancount_target_writeback(tmp_path: Path) -> None:
@@ -347,20 +372,3 @@ def test_mcp_server_beancount_target_writeback(tmp_path: Path) -> None:
     asyncio.run(_run())
     assert "#anomaly" in bean.read_text(encoding="utf-8")
     assert StateStore.load(state_file).verdicts
-
-
-def test_mcp_beancount_rejects_unknown_tx_id(tmp_path: Path) -> None:
-    src_bean = Path(__file__).resolve().parent.parent / "examples" / "household.bean"
-    bean = tmp_path / "household.bean"
-    bean.write_text(src_bean.read_text(encoding="utf-8"), encoding="utf-8")
-    state_file = tmp_path / "bc-state.yaml"
-    server = mcp_server.create_mcp_server(target_path=bean, state_path=state_file, allow_write=True)
-
-    async def _run() -> None:
-        res = await server.call_tool(
-            "record_verdict", {"tx_id": "stale-id-999", "verdict": "legit"}
-        )
-        assert "stale" in str(res).lower()
-
-    asyncio.run(_run())
-    assert not state_file.exists() or not StateStore.load(state_file).verdicts

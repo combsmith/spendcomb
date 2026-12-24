@@ -67,7 +67,7 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--enable-ml",
         action="store_true",
-        help="Enable optional PyOD ECOD multivariate outlier detector (spendcomb[ml]).",
+        help="Enable optional scikit-learn/scipy ECOD outlier detector (spendcomb[ml]).",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")

@@ -6,7 +6,7 @@ Actual Budget, Plaid, SimpleFIN, and bank CSV/OFX exports.
 
 - **Website:** <https://spendcomb.combsmith.com>
 - **PyPI:** [`spendcomb`](https://pypi.org/project/spendcomb/) *(placeholder `0.0.1`; `0.1.0` publishes once PyPI Trusted Publishing is attached)*
-- **Status:** Rings 0–4 implemented (core engine, 8 adapters, CLI, HTML report, Fava extension, webhooks/Home Assistant notifiers, optional PyOD ECOD ML detector, MCP server, portable skill).
+- **Status:** Rings 0–4 implemented (core engine, 8 adapters, CLI, HTML report, Fava extension, webhooks/Home Assistant notifiers, optional scikit-learn/scipy ECOD ML detector, MCP server, portable skill).
 
 > **Important Notice — Software Utility Only:** SpendComb is a deterministic
 > local transaction-scanning and reporting tool. It does **not** provide tax,
@@ -22,7 +22,7 @@ SpendComb is structured as five concentric rings where every outer layer is opti
 | **Ring 0 — Core Engine** | `pip install spendcomb` | Python `>=3.11` + `PyYAML` | Frozen `Decimal` models, 3-stage reconciliation, cadence miner, price-hike/creep, zombie/refund lifecycle, zero-MAD-safe log-Z-score, `0–7d` duplicate rules, portable `state.yaml` |
 | **Ring 1 — Adapters** | `spendcomb scan <source>` | Built-in stdlib (`csv`, `ofx`, `plaid`, `simplefin`, `hledger`, `firefly`, `actual`) + optional `[beancount]` | Cross-ledger normalization and safe atomic writeback (lossless line-anchored Beancount writer with uncached rollback; non-destructive Firefly III group `GET -> PUT`) |
 | **Ring 2 — Dual UIs** | `--html` or `[fava]` | Standalone HTML (zero CDN) or `FavaExtensionBase` | Read-only interactive HTML report with copyable CLI actions + native Fava sidebar triage tab (`SpendCombExtension.js` SPA module, CSRF + Origin + flock guards) |
-| **Ring 3 — CLI, Notifiers & MCP** | `spendcomb`, `spendcomb-mcp` | Stdlib (`urllib`) or optional `[mcp]` / `[ml]` | Read-only-by-default CLI (`--write` required for mutations), HMAC webhooks, Home Assistant push, optional PyOD ECOD detector, optional MCP server |
+| **Ring 3 — CLI, Notifiers & MCP** | `spendcomb`, `spendcomb-mcp` | Stdlib (`urllib`) or optional `[mcp]` / `[ml]` | Read-only-by-default CLI (`--write` required for mutations), HMAC webhooks, Home Assistant push, optional scikit-learn/scipy ECOD detector, optional MCP server |
 | **Ring 4 — Portable Skill** | `skills/spendcomb/SKILL.md` | `agentskills.io` compatible harness | Agent-neutral instructions keeping math deterministic in Python |
 
 ## Installation
@@ -38,7 +38,7 @@ Optional extras:
 - `spendcomb[beancount]` (lossless atomic Beancount adapter + rollback)
 - `spendcomb[fava]` (native Fava extension dashboard & SPA triage controls)
 - `spendcomb[mcp]` (optional Model Context Protocol stdio server)
-- `spendcomb[ml]` (optional PyOD ECOD multivariate outlier detector, Python `<3.14`)
+- `spendcomb[ml]` (optional vectorized `scikit-learn`/`scipy` ECOD multivariate outlier detector)
 - `spendcomb[all]` (installs all optional extras)
 
 ## Usage

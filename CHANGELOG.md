@@ -14,5 +14,5 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 - Implemented Ring 0 frozen `Decimal` engine, normalization, reconciliation, lifecycle/creep/statistical detectors, `state.yaml` store, and mutation CI (`mutmut`).
 - Implemented Ring 1 stdlib adapters (`csv`, `ofx`, `plaid`, `simplefin`, `hledger`, `firefly`, `actual`), lossless atomic `[beancount]` adapter with rollback, `--write`-gated CLI, and read-only HTML report.
 - Implemented Ring 2 native `[fava]` extension (`SpendCombExtension`, `SpendCombExtension.js` SPA module, CSRF/Origin/`flock`/read-only guards, refund set/clear controls).
-- Implemented Ring 3 stdlib notifiers (`WebhookNotifier`, `HomeAssistantNotifier`), optional `[ml]` PyOD ECOD outlier detector + hash-locked `ci-ml` job, optional `[mcp]` server (`MCPServer` / `FastMCP` fallback), and Ring 4 portable `skills/spendcomb/SKILL.md`.
+- Implemented Ring 3 stdlib notifiers (`WebhookNotifier`, `HomeAssistantNotifier`), optional `[ml]` vectorized `scikit-learn`/`scipy` ECOD outlier detector (per-currency partitioned) + hash-locked `ci-ml` job, optional `[mcp]` server (`MCPServer` / `FastMCP` fallback), and Ring 4 portable `skills/spendcomb/SKILL.md`.
 - Fixed `.github/workflows/publish.yml` to route `inputs.dry_run` via a `prepare` job output (`is_dry_run`).
