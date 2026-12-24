@@ -1,0 +1,117 @@
+"""FR-6 price-hike and multi-step subscription creep detector."""
+
+from __future__ import annotations
+
+import datetime
+import re
+from collections.abc import Sequence
+from decimal import ROUND_HALF_UP, Decimal
+
+from spendcomb.models import Finding, SubscriptionRule, SubscriptionSeries
+
+_TWO_PLACES = Decimal("0.01")
+
+
+def _merchant_matches(pattern: str, merchant_key: str) -> bool:
+    """Match like lifecycle detection (regex, case-insensitive); literal if invalid regex."""
+    try:
+        return re.search(pattern, merchant_key, re.IGNORECASE) is not None
+    except re.error:
+        return pattern.lower() in merchant_key
+
+
+def _baseline_for_series(
+    series: SubscriptionSeries,
+    rules: Sequence[SubscriptionRule],
+) -> Decimal:
+    for rule in rules:
+        if (
+            rule.account == series.account
+            and rule.currency == series.currency
+            and _merchant_matches(rule.merchant_match, series.merchant_key)
+        ):
+            return rule.expected_amount
+    prior = series.amounts[:-1]
+    if not prior:
+        return series.median_amount
+    ordered = sorted(prior)
+    mid = len(ordered) // 2
+    if len(ordered) % 2 == 1:
+        return ordered[mid]
+    return ((ordered[mid - 1] + ordered[mid]) / Decimal("2")).quantize(
+        _TWO_PLACES, rounding=ROUND_HALF_UP
+    )
+
+
+def _is_monotonic_creep(series: SubscriptionSeries, as_of_date: datetime.date) -> bool:
+    cutoff = as_of_date - datetime.timedelta(days=365)
+    recent = [amt for dt, amt in zip(series.dates, series.amounts, strict=True) if dt >= cutoff]
+    if len(recent) < 3:
+        return False
+    increases = sum(1 for i in range(1, len(recent)) if recent[i] > recent[i - 1])
+    decreases = sum(1 for i in range(1, len(recent)) if recent[i] < recent[i - 1])
+    return increases >= 2 and decreases == 0 and recent[-1] > recent[0]
+
+
+def detect_price_creep(
+    series_list: Sequence[SubscriptionSeries],
+    rules: Sequence[SubscriptionRule],
+    *,
+    as_of_date: datetime.date,
+    min_amount: Decimal = Decimal("1.00"),
+    min_pct: Decimal = Decimal("5.0"),
+) -> list[Finding]:
+    """Emit price_hike for threshold breaches and price_creep for stepped 12m increases."""
+    findings: list[Finding] = []
+    for series in series_list:
+        if len(series.amounts) < 2:
+            continue
+        baseline = _baseline_for_series(series, rules)
+        if baseline <= Decimal("0"):
+            continue
+        delta = (series.latest_amount - baseline).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        pct = ((delta / baseline) * Decimal("100")).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+        if delta >= min_amount and pct >= min_pct:
+            findings.append(
+                Finding(
+                    rule_id="price_hike",
+                    severity="medium" if pct < Decimal("25.0") else "high",
+                    title=f"Subscription price hike: {series.merchant_key}",
+                    detail=(
+                        f"{series.merchant_key} rose from {baseline} to "
+                        f"{series.latest_amount} {series.currency} (+{delta}, +{pct}%)."
+                    ),
+                    account=series.account,
+                    currency=series.currency,
+                    amount=series.latest_amount,
+                    event_date=series.last_date,
+                    tx_id=series.tx_ids[-1],
+                    merchant_key=series.merchant_key,
+                    delta_amount=delta,
+                    delta_pct=pct,
+                )
+            )
+        elif _is_monotonic_creep(series, as_of_date):
+            total_delta = (series.amounts[-1] - series.amounts[0]).quantize(_TWO_PLACES)
+            total_pct = ((total_delta / series.amounts[0]) * Decimal("100")).quantize(_TWO_PLACES)
+            findings.append(
+                Finding(
+                    rule_id="price_creep",
+                    severity="medium",
+                    title=f"Multi-step price creep: {series.merchant_key}",
+                    detail=(
+                        f"{series.merchant_key} stepped up repeatedly over 12 months "
+                        f"from {series.amounts[0]} to {series.amounts[-1]} {series.currency} "
+                        f"(+{total_delta}, +{total_pct}%)."
+                    ),
+                    account=series.account,
+                    currency=series.currency,
+                    amount=series.latest_amount,
+                    event_date=series.last_date,
+                    tx_id=series.tx_ids[-1],
+                    merchant_key=series.merchant_key,
+                    delta_amount=total_delta,
+                    delta_pct=total_pct,
+                )
+            )
+    return findings

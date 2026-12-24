@@ -42,3 +42,16 @@ def test_meta_file_fallback(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "80"]) == 0
+
+
+def test_mutmut3_stats_json_falls_back_to_meta(tmp_path: Path) -> None:
+    (tmp_path / "mutmut-stats.json").write_text(
+        json.dumps({"tests_by_mangled_function_name": {}, "duration_by_test": {}}),
+        encoding="utf-8",
+    )
+    meta = tmp_path / "ring0.meta"
+    meta.write_text(
+        json.dumps({"exit_code_by_key": {"k1": 1, "k2": 1, "k3": 1, "k4": 0, "k5": None}}),
+        encoding="utf-8",
+    )
+    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "75"]) == 0

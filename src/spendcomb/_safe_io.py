@@ -1,0 +1,416 @@
+"""Safe file I/O, bounded readers, and SSRF-resistant HTTP helpers for SpendComb."""
+
+from __future__ import annotations
+
+import base64
+import errno
+import io
+import ipaddress
+import os
+import socket
+import stat
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import IO, Any
+
+import yaml
+
+from spendcomb.exceptions import InputLimitError, UnsafeEndpointError
+
+MAX_LINE_BYTES_ENV = "SPENDCOMB_MAX_LINE_BYTES"
+MAX_DOCUMENT_BYTES_ENV = "SPENDCOMB_MAX_DOCUMENT_BYTES"
+MAX_ARCHIVE_BYTES_ENV = "SPENDCOMB_MAX_ARCHIVE_BYTES"
+
+DEFAULT_MAX_LINE_BYTES = 1 << 20  # 1 MiB
+DEFAULT_MAX_DOCUMENT_BYTES = 128 << 20  # 128 MiB
+DEFAULT_MAX_ARCHIVE_BYTES = 256 << 20  # 256 MiB
+
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_O_DIR_SEARCH = getattr(os, "O_PATH", 0) or getattr(os, "O_SEARCH", 0) or os.O_RDONLY
+
+DIR_FD_SUPPORTED = (
+    bool(_O_NOFOLLOW and _O_DIRECTORY)
+    and all(fn in os.supports_dir_fd for fn in (os.open, os.mkdir, os.rename, os.unlink, os.stat))
+    and os.listdir in os.supports_fd
+)
+
+_SYMLINK_ERRNOS = frozenset({errno.ELOOP, errno.EMLINK, errno.ENOTDIR})
+
+
+def _env_limit(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}") from exc
+    if value <= 0:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def max_line_bytes() -> int:
+    """Return configured maximum byte length for a single line."""
+    return _env_limit(MAX_LINE_BYTES_ENV, DEFAULT_MAX_LINE_BYTES)
+
+
+def max_document_bytes() -> int:
+    """Return configured maximum byte length for a document."""
+    return _env_limit(MAX_DOCUMENT_BYTES_ENV, DEFAULT_MAX_DOCUMENT_BYTES)
+
+
+def max_archive_bytes() -> int:
+    """Return configured maximum uncompressed byte length for an archive."""
+    return _env_limit(MAX_ARCHIVE_BYTES_ENV, DEFAULT_MAX_ARCHIVE_BYTES)
+
+
+def read_bounded_bytes(path: Path, limit: int | None = None) -> bytes:
+    """Read a regular file up to limit bytes without exceeding memory cap."""
+    cap = max_document_bytes() if limit is None else limit
+    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+    fd = os.open(str(path), flags)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise InputLimitError(f"Refusing non-regular file: {path}")
+        if _O_NONBLOCK:
+            os.set_blocking(fd, True)
+        if st.st_size > cap:
+            raise InputLimitError(f"{path} exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(65536, cap - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > cap:
+                raise InputLimitError(f"{path} exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_bounded_lines(
+    stream: io.BufferedIOBase | IO[bytes],
+    limit: int | None = None,
+) -> Iterator[bytes]:
+    """Yield lines from a binary stream, raising InputLimitError if any line exceeds limit."""
+    cap = max_line_bytes() if limit is None else limit
+    while True:
+        line = stream.readline(cap + 1)
+        if not line:
+            break
+        if len(line) > cap:
+            raise InputLimitError(f"Input line exceeds {cap} bytes ({MAX_LINE_BYTES_ENV})")
+        yield line
+
+
+def load_bounded_yaml(source: Path | str | bytes, limit: int | None = None) -> Any:
+    """Parse YAML via safe_load after enforcing a strict byte-size cap."""
+    cap = max_document_bytes() if limit is None else limit
+    if isinstance(source, Path):
+        raw = read_bounded_bytes(source, limit=cap)
+        text = raw.decode("utf-8")
+    elif isinstance(source, bytes):
+        if len(source) > cap:
+            raise InputLimitError(f"YAML payload exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
+        text = source.decode("utf-8")
+    else:
+        if len(source.encode("utf-8")) > cap:
+            raise InputLimitError(f"YAML payload exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
+        text = source
+    return yaml.safe_load(text)
+
+
+def _check_name(name: str) -> None:
+    if not name or name in (".", "..") or "/" in name or os.sep in name or "\x00" in name:
+        raise ValueError(f"Invalid path component: {name!r}")
+
+
+def _open_dir_at(parent_fd: int, name: str, create: bool, display: Path) -> int:
+    flags = _O_DIR_SEARCH | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except FileNotFoundError:
+        if not create:
+            raise
+    except OSError as exc:
+        if exc.errno in _SYMLINK_ERRNOS:
+            raise ValueError(f"Refusing symlink or non-directory component: {display}") from exc
+        raise
+    os.mkdir(name, 0o700, dir_fd=parent_fd)
+    try:
+        return os.open(name, flags, dir_fd=parent_fd)
+    except OSError as exc:
+        if exc.errno in _SYMLINK_ERRNOS:
+            raise ValueError(f"Refusing symlink or non-directory component: {display}") from exc
+        raise
+
+
+def _open_pinned_fd(path: Path, create: bool) -> int:
+    abs_path = Path(os.path.abspath(str(path)))
+    parts = abs_path.parts
+    if not parts:
+        raise ValueError(f"Empty path: {path}")
+    fd = os.open(parts[0], _O_DIR_SEARCH | _O_DIRECTORY | _O_CLOEXEC)
+    cur = Path(parts[0])
+    try:
+        for part in parts[1:]:
+            cur = cur / part
+            nxt = _open_dir_at(fd, part, create, cur)
+            os.close(fd)
+            fd = nxt
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+class PinnedDir:
+    """Directory handle anchored via dir_fd/O_NOFOLLOW to prevent path-swap TOCTOU races."""
+
+    def __init__(self, path: Path, *, create: bool = False) -> None:
+        self.path = Path(os.path.abspath(str(path)))
+        if DIR_FD_SUPPORTED:
+            self.fd: int | None = _open_pinned_fd(self.path, create)
+            self._identity: tuple[int, int] | None = None
+        else:
+            self.fd = None
+            if create:
+                self.path.mkdir(parents=True, exist_ok=True)
+            st = os.lstat(self.path)
+            if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+                raise ValueError(f"Refusing symlink or non-directory: {self.path}")
+            self._identity = (st.st_dev, st.st_ino)
+
+    def __enter__(self) -> PinnedDir:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        """Close the underlying directory descriptor."""
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+
+    def _target(self, name: str) -> str:
+        if self.fd is not None:
+            return name
+        st = os.lstat(self.path)
+        if stat.S_ISLNK(st.st_mode) or (st.st_dev, st.st_ino) != self._identity:
+            raise ValueError(f"Directory identity changed: {self.path}")
+        return str(self.path / name)
+
+    def _dir_kw(self) -> dict[str, int]:
+        return {"dir_fd": self.fd} if self.fd is not None else {}
+
+    def open_bytes(self, name: str, *, limit: int | None = None) -> bytes:
+        """Read name inside this pinned directory up to limit bytes."""
+        _check_name(name)
+        cap = max_document_bytes() if limit is None else limit
+        flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
+        fd = os.open(self._target(name), flags, **self._dir_kw())
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise InputLimitError(f"Refusing non-regular file: {self.path / name}")
+            if _O_NONBLOCK:
+                os.set_blocking(fd, True)
+            if st.st_size > cap:
+                raise InputLimitError(f"{self.path / name} exceeds {cap} bytes")
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                chunk = os.read(fd, min(65536, cap - total + 1))
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > cap:
+                    raise InputLimitError(f"{self.path / name} exceeds {cap} bytes")
+                chunks.append(chunk)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    def _discard(self, name: str) -> None:
+        try:
+            os.unlink(self._target(name), **self._dir_kw())
+        except (OSError, ValueError):
+            return
+
+    def write_atomic(
+        self,
+        name: str,
+        write_body: Callable[[IO[str]], Any],
+        *,
+        mode: int = 0o600,
+    ) -> Path:
+        """Atomically write name via sibling temp file + fsync + os.replace."""
+        _check_name(name)
+        tmp_name = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
+        fd = os.open(self._target(tmp_name), flags, mode, **self._dir_kw())
+        try:
+            try:
+                if hasattr(os, "fchmod"):
+                    os.fchmod(fd, mode)
+                with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
+                    write_body(handle)
+                    handle.flush()
+                    os.fsync(fd)
+            finally:
+                os.close(fd)
+            if self.fd is not None:
+                os.replace(tmp_name, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
+            else:
+                os.replace(self._target(tmp_name), self._target(name))
+        except BaseException:
+            self._discard(tmp_name)
+            raise
+        return self.path / name
+
+
+def redact_url(raw_url: str) -> str:
+    """Return URL with any embedded userinfo replaced for safe logging/errors."""
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.username is None and parsed.password is None:
+        return raw_url
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"***:***@{host}:{parsed.port}" if parsed.port else f"***:***@{host}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+
+
+def extract_basic_auth_from_url(raw_url: str) -> tuple[str, str | None]:
+    """Strip user:pass from a URL (e.g. SimpleFIN Access URL) into an Authorization header."""
+    parsed = urllib.parse.urlsplit(raw_url)
+    if parsed.username is None and parsed.password is None:
+        return raw_url, None
+    user = urllib.parse.unquote(parsed.username or "")
+    password = urllib.parse.unquote(parsed.password or "")
+    token = base64.b64encode(f"{user}:{password}".encode()).decode("ascii")
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port else host
+    clean = urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+    return clean, f"Basic {token}"
+
+
+def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None:
+        return _is_disallowed_ip(ip_obj.ipv4_mapped)
+    return bool(
+        ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_unspecified
+        or ip_obj.is_reserved
+        or not ip_obj.is_global
+    )
+
+
+def _check_resolved_host(hostname: str, port: int, *, allow_local_targets: bool) -> None:
+    if allow_local_targets:
+        return
+    try:
+        ip_literal = ipaddress.ip_address(hostname)
+    except ValueError:
+        ip_literal = None
+    if ip_literal is not None:
+        if _is_disallowed_ip(ip_literal):
+            raise UnsafeEndpointError(f"Blocked non-public IP target: {hostname}")
+        return
+    try:
+        infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    except socket.gaierror as exc:
+        raise UnsafeEndpointError(f"Cannot resolve host: {hostname}") from exc
+    for info in infos:
+        sockaddr = info[4]
+        addr_str = str(sockaddr[0])
+        if "%" in addr_str:
+            addr_str = addr_str.split("%", 1)[0]
+        resolved = ipaddress.ip_address(addr_str)
+        if _is_disallowed_ip(resolved):
+            raise UnsafeEndpointError(
+                f"Blocked non-public resolved address for host {hostname}: {resolved}"
+            )
+
+
+def validate_endpoint_url(
+    raw_url: str,
+    *,
+    allow_local_targets: bool = False,
+    allow_credentials_in_url: bool = False,
+    resolve_dns: bool = True,
+) -> str:
+    """Validate scheme, credentials policy, and IP safety for remote endpoints."""
+    parsed = urllib.parse.urlsplit(raw_url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise UnsafeEndpointError(f"Unsupported URL scheme: {scheme!r}")
+    if scheme == "http" and not allow_local_targets:
+        raise UnsafeEndpointError("Plaintext HTTP requires allow_local_targets=True")
+    if (parsed.username is not None or parsed.password is not None) and not (
+        allow_credentials_in_url
+    ):
+        raise UnsafeEndpointError(f"Credentials in URL are rejected for {redact_url(raw_url)}")
+    hostname = parsed.hostname
+    if not hostname:
+        raise UnsafeEndpointError(f"Missing hostname in URL: {redact_url(raw_url)}")
+    port = parsed.port or (443 if scheme == "https" else 80)
+    if resolve_dns:
+        _check_resolved_host(hostname, port, allow_local_targets=allow_local_targets)
+    return raw_url
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Block POST/PUT redirects and re-validate GET redirect targets."""
+
+    def __init__(self, *, allow_local_targets: bool) -> None:
+        self._allow_local_targets = allow_local_targets
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request:
+        method = req.get_method().upper()
+        if method in ("POST", "PUT", "PATCH", "DELETE"):
+            raise UnsafeEndpointError(
+                f"Refusing HTTP {code} redirect for mutating request ({method})"
+            )
+        validate_endpoint_url(newurl, allow_local_targets=self._allow_local_targets)
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected is None:
+            raise UnsafeEndpointError(f"Disallowed redirect to {redact_url(newurl)}")
+        old_host = urllib.parse.urlsplit(req.full_url).hostname
+        new_host = urllib.parse.urlsplit(newurl).hostname
+        if old_host != new_host:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+def build_safe_opener(*, allow_local_targets: bool = False) -> urllib.request.OpenerDirector:
+    """Create a urllib opener enforcing safe redirect and SSRF validation."""
+    return urllib.request.build_opener(
+        _SafeRedirectHandler(allow_local_targets=allow_local_targets)
+    )
