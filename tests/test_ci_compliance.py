@@ -76,3 +76,10 @@ def test_no_duplicate_markdown_headings() -> None:
                 duplicates.append(f"{path.relative_to(ROOT)}:{lineno}: {heading}")
             seen.add(heading)
     assert duplicates == [], "\n".join(duplicates)
+
+
+def test_all_workflow_yaml_files_parse() -> None:
+    workflows_dir = ROOT / ".github" / "workflows"
+    for path in sorted(workflows_dir.glob("*.yml")):
+        parsed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        assert isinstance(parsed, dict), f"{path.name} did not parse to a YAML mapping"
