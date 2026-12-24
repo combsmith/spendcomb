@@ -126,19 +126,27 @@ def parse_hledger_json(payload: Any) -> list[Transaction]:
 
 def load_hledger_transactions(path: Path) -> list[Transaction]:
     """Load hledger transactions from JSON export or via `hledger` CLI if installed."""
-    if path.suffix.lower() == ".json":
-        return parse_hledger_json(json.loads(read_bounded_text(path)))
+    if "\x00" in str(path) or ".." in path.parts:
+        raise ConfigurationError(f"Unsafe hledger path: {path!r}")
+    resolved = path.resolve()
+    if resolved.suffix.lower() == ".json":
+        return parse_hledger_json(json.loads(read_bounded_text(resolved)))
+    if resolved.suffix.lower() not in (".journal", ".hledger"):
+        raise ConfigurationError(f"Unsupported hledger file extension: {resolved.suffix!r}")
+    if not resolved.is_file() or not str(resolved).startswith("/"):
+        raise ConfigurationError(f"hledger journal must be an existing regular file: {resolved}")
     binary = shutil.which("hledger")
     if binary is None:
         raise ConfigurationError(
             "hledger binary not found; export JSON with `hledger print -O json` first"
         )
     res = subprocess.run(  # noqa: S603
-        [binary, "-f", str(path), "print", "-O", "json"],
+        [binary, f"--file={resolved}", "print", "-O", "json"],
         capture_output=True,
         text=True,
         timeout=30,
         check=True,
+        shell=False,
     )
     return parse_hledger_json(json.loads(res.stdout))
 

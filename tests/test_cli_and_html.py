@@ -181,3 +181,8 @@ def test_cli_write_gating_verdict_and_refund(
     )
     assert cli.main(["scan"]) == 1
     assert "Provide a target" in capsys.readouterr().err
+
+
+def test_cli_rejects_path_traversal(capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["scan", "../etc/passwd.csv"]) == 1
+    assert "traversal" in capsys.readouterr().err.lower()

@@ -155,6 +155,10 @@ def _apply_sgml_token(tag: str, val: str, state: dict[str, Any]) -> None:
         state["account"] = f"OFX:{val}"
         return
     if tag == "STMTTRN":
+        if state["current"] is not None:
+            _flush_sgml_trn(
+                state["current"], state["account"], state["currency"], state["seen"], state["out"]
+            )
         state["current"] = {}
         return
     current = state["current"]
@@ -178,6 +182,10 @@ def _parse_ofx_sgml(text: str, default_account: str, default_currency: str) -> l
     }
     for tag, val in _iter_sgml_tokens(text):
         _apply_sgml_token(tag, val, state)
+    if state["current"] is not None:
+        _flush_sgml_trn(
+            state["current"], state["account"], state["currency"], state["seen"], state["out"]
+        )
     out: list[Transaction] = state["out"]
     return out
 

@@ -546,3 +546,93 @@ def test_adapters_dispatch_and_error_coverage(tmp_path: Path) -> None:
     with patch("spendcomb.adapters.hledger_adapter.shutil.which", return_value=None):
         with pytest.raises(ConfigurationError, match="hledger binary not found"):
             load_hledger_transactions(journal)
+
+
+def test_pr3_review_fixes_pagination_sgml_eof_query_and_hledger_args(tmp_path: Path) -> None:
+    # 1. Firefly pagination fetches page 1 and page 2.
+    pages = {
+        "/api/v1/transactions?limit=500&page=1": {
+            "data": [
+                {
+                    "id": "1",
+                    "attributes": {
+                        "transactions": [
+                            {
+                                "transaction_journal_id": "P1",
+                                "type": "withdrawal",
+                                "date": "2026-12-01",
+                                "amount": "10.00",
+                                "source_name": "CardA",
+                                "destination_name": "One",
+                            }
+                        ]
+                    },
+                }
+            ],
+            "meta": {"pagination": {"total_pages": 2}},
+        },
+        "/api/v1/transactions?limit=500&page=2": {
+            "data": [
+                {
+                    "id": "2",
+                    "attributes": {
+                        "transactions": [
+                            {
+                                "transaction_journal_id": "P2",
+                                "type": "withdrawal",
+                                "date": "2026-12-02",
+                                "amount": "20.00",
+                                "source_name": "CardA",
+                                "destination_name": "Two",
+                            }
+                        ]
+                    },
+                }
+            ],
+            "meta": {"pagination": {"total_pages": 2}},
+        },
+    }
+    ff = FireflyAdapter(
+        base_url="https://firefly.example",
+        api_token="placeholder-tok",  # noqa: S106
+    )
+    with patch.object(ff, "_api_request", side_effect=lambda m, ep, p=None: pages[ep]):
+        paged = ff.load_transactions()
+    assert [t.tx_id for t in paged] == ["P1", "P2"]
+
+    # 2. OFX SGML flushes consecutive and EOF-unclosed STMTTRN records.
+    unclosed = tmp_path / "unclosed.ofx"
+    unclosed.write_text(
+        "<OFX><CURDEF>USD"
+        "<STMTTRN><DTPOSTED>20261201<TRNAMT>-5.00<FITID>U1<NAME>First"
+        "<STMTTRN><DTPOSTED>20261202<TRNAMT>-6.00<FITID>U2<NAME>Second",
+        encoding="utf-8",
+    )
+    sgml_txs = load_ofx_transactions(unclosed)
+    assert [t.payee for t in sgml_txs] == ["First", "Second"]
+
+    # 3. SimpleFIN preserves query string on /accounts URL.
+    from spendcomb.adapters.simplefin import _ensure_accounts_path
+
+    assert (
+        _ensure_accounts_path("https://bridge.example/simplefin/accounts?start-date=123")
+        == "https://bridge.example/simplefin/accounts?start-date=123"
+    )
+    assert (
+        _ensure_accounts_path("https://bridge.example/simplefin?start-date=123")
+        == "https://bridge.example/simplefin/accounts?start-date=123"
+    )
+
+    # 4. hledger rejects traversal and passes --file=<resolved>.
+    with pytest.raises(ConfigurationError, match="Unsafe hledger path"):
+        load_hledger_transactions(Path("../escape.journal"))
+    journal = tmp_path / "ok.journal"
+    journal.write_text("", encoding="utf-8")
+    with (
+        patch("spendcomb.adapters.hledger_adapter.shutil.which", return_value="/usr/bin/hledger"),
+        patch("spendcomb.adapters.hledger_adapter.subprocess.run") as run_mock,
+    ):
+        run_mock.return_value.stdout = "[]"
+        assert load_hledger_transactions(journal) == []
+        called_args = run_mock.call_args.args[0]
+        assert called_args[1] == f"--file={journal.resolve()}"

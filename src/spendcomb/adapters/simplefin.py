@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import os
+import urllib.parse
 import urllib.request
 from decimal import Decimal
 from pathlib import Path
@@ -72,6 +73,14 @@ def parse_simplefin_payload(payload: dict[str, Any]) -> list[Transaction]:
     return out
 
 
+def _ensure_accounts_path(clean_url: str) -> str:
+    parsed = urllib.parse.urlsplit(clean_url)
+    path = parsed.path.rstrip("/")
+    if not path.endswith("/accounts"):
+        path = f"{path}/accounts"
+    return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+
+
 def fetch_simplefin_payload(
     access_url: str,
     *,
@@ -79,9 +88,8 @@ def fetch_simplefin_payload(
     timeout: int = 30,
 ) -> dict[str, Any]:
     """Fetch SimpleFIN /accounts JSON stripping user:pass@ into an Authorization header."""
-    clean_url, auth_header = extract_basic_auth_from_url(access_url.rstrip("/"))
-    if not clean_url.endswith("/accounts"):
-        clean_url = f"{clean_url}/accounts"
+    stripped_url, auth_header = extract_basic_auth_from_url(access_url)
+    clean_url = _ensure_accounts_path(stripped_url)
     validate_endpoint_url(clean_url, allow_local_targets=allow_local_targets)
     headers = {"Accept": "application/json"}
     if auth_header:

@@ -150,13 +150,26 @@ class FireflyAdapter:
             raise ConfigurationError("Firefly API response must be a JSON object")
         return data
 
+    def _fetch_all_pages(self) -> list[Transaction]:
+        txs: list[Transaction] = []
+        page = 1
+        max_pages = 200
+        while page <= max_pages:
+            payload = self._api_request("GET", f"/api/v1/transactions?limit=500&page={page}")
+            txs.extend(parse_firefly_payload(payload))
+            pagination = ((payload.get("meta") or {}).get("pagination")) or {}
+            total_pages = int(pagination.get("total_pages") or 1)
+            if page >= total_pages:
+                break
+            page += 1
+        return txs
+
     def load_transactions(self) -> list[Transaction]:
-        """Load transactions from local JSON file or Firefly III REST API."""
+        """Load transactions from local JSON file or paginated Firefly III REST API."""
         if self.source is not None:
-            payload = json.loads(read_bounded_text(self.source))
+            txs = parse_firefly_payload(json.loads(read_bounded_text(self.source)))
         else:
-            payload = self._api_request("GET", "/api/v1/transactions")
-        txs = parse_firefly_payload(payload)
+            txs = self._fetch_all_pages()
         for tx in txs:
             for key, val in tx.external_refs:
                 if key == "firefly_group_id":

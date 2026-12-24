@@ -16,7 +16,7 @@ from spendcomb import __version__
 from spendcomb.adapters import load_transactions_auto
 from spendcomb.config import load_config
 from spendcomb.engine import run_scan
-from spendcomb.exceptions import SpendCombError
+from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule, VerdictType
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import markdown_safe_text, terminal_safe_text, validate_iso_date
@@ -106,6 +106,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _sanitize_cli_path(raw: str | Path) -> Path:
+    text = str(raw)
+    if not text or "\x00" in text:
+        raise ConfigurationError(f"Invalid path: {raw!r}")
+    candidate = Path(text)
+    if ".." in candidate.parts:
+        raise ConfigurationError(f"Path traversal ('..') is forbidden: {raw!r}")
+    resolved = candidate.resolve()
+    if not candidate.is_absolute() and not resolved.is_relative_to(Path.cwd().resolve()):
+        raise ConfigurationError(f"Relative path escapes working directory: {raw!r}")
+    return resolved
+
+
 def _parse_iso_or_today(raw: str | None) -> datetime.date:
     if raw is None:
         return datetime.date.today()
@@ -113,17 +126,24 @@ def _parse_iso_or_today(raw: str | None) -> datetime.date:
 
 
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
-    cfg = load_config(args.config)
+    cfg_path = _sanitize_cli_path(args.config) if args.config is not None else None
+    state_path = _sanitize_cli_path(args.state) if args.state is not None else None
+    cfg = load_config(cfg_path)
     if args.sandbox:
         txs, store, default_as_of = sandbox_dataset()
-        if args.state is not None:
-            store = StateStore.load(args.state)
+        if state_path is not None:
+            store = StateStore.load(state_path)
         as_of = _parse_iso_or_today(args.as_of) if args.as_of else default_as_of
         return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
     if not args.target:
         raise SpendCombError("Provide a target path/URL or pass --sandbox")
-    _, txs = load_transactions_auto(args.target, fmt=args.fmt, config=cfg)
-    store = StateStore.load(args.state) if args.state is not None else StateStore()
+    target: str | Path = (
+        args.target
+        if str(args.target).startswith(("https://", "http://"))
+        else _sanitize_cli_path(args.target)
+    )
+    _, txs = load_transactions_auto(target, fmt=args.fmt, config=cfg)
+    store = StateStore.load(state_path) if state_path is not None else StateStore()
     as_of = _parse_iso_or_today(args.as_of)
     return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
 
@@ -249,7 +269,7 @@ def _write_text_output(
 
 def _emit_scan_command(args: argparse.Namespace, result: ScanResult) -> int:
     if args.html is not None:
-        write_html_report(result, args.html)
+        write_html_report(result, _sanitize_cli_path(args.html))
     findings = _filter_findings(args, result)
     if args.as_json:
         payload = scan_result_to_dict(result)
@@ -275,7 +295,8 @@ def _handle_verdict(args: argparse.Namespace) -> int:
             f"(would set {args.tx_id} -> {args.verdict}).\n"
         )
         return 1
-    store = StateStore.load(args.state)
+    state_path = _sanitize_cli_path(args.state)
+    store = StateStore.load(state_path)
     reviewed_at = _parse_iso_or_today(args.reviewed_at)
     fp = args.fingerprint or tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), args.tx_id)
     store.record_verdict(
@@ -287,7 +308,7 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         subscription_slug=args.subscription_slug,
         note=args.note,
     )
-    store.save(args.state)
+    store.save(state_path)
     sys.stdout.write(f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}.\n")
     return 0
 
@@ -298,7 +319,8 @@ def _handle_refund(args: argparse.Namespace) -> int:
             f"Refusing to mutate state without --write (refund {args.refund_cmd} {args.slug}).\n"
         )
         return 1
-    store = StateStore.load(args.state)
+    state_path = _sanitize_cli_path(args.state)
+    store = StateStore.load(state_path)
     if args.refund_cmd == "set":
         expected = Decimal(str(args.expected_amount))
         due_by = datetime.date.fromisoformat(validate_iso_date(args.due_by))
@@ -315,13 +337,13 @@ def _handle_refund(args: argparse.Namespace) -> int:
         updated = store.set_refund(args.slug, expected_refund=expected, refund_due_by=due_by)
         if args.merchant_match:
             store.subscriptions[args.slug] = replace(updated, merchant_match=args.merchant_match)
-        store.save(args.state)
+        store.save(state_path)
         sys.stdout.write(f"Set expected refund {expected} due {due_by} for {args.slug}.\n")
         return 0
 
     cleared_at = _parse_iso_or_today(args.cleared_at)
     store.clear_refund(args.slug, cleared_at=cleared_at)
-    store.save(args.state)
+    store.save(state_path)
     sys.stdout.write(f"Cleared expected refund for {args.slug} as of {cleared_at}.\n")
     return 0
 
