@@ -230,6 +230,19 @@ def _persist_verdict(
         as_of=None,
     )
     fp, resolved_mkey, matched_tx = _resolve_tx_context(txs, tx_id, cfg, reviewed_at, merchant_key)
+    is_beancount = (
+        not sandbox
+        and target_path is not None
+        and target_path.suffix.lower() in (".bean", ".beancount")
+    )
+    if is_beancount and matched_tx is None:
+        # Beancount tx IDs are line-derived and shift after annotation; never persist a
+        # successful-but-ineffective verdict under an invented fingerprint.
+        return {
+            "ok": False,
+            "error": "Unknown or stale tx_id; re-run list_anomalies to refresh IDs",
+            "disclaimer": DISCLAIMER,
+        }
     with _state_lock(state_path):
         prior_state_bytes: bytes | None = state_path.read_bytes() if state_path.exists() else None
         store = StateStore.load(state_path)

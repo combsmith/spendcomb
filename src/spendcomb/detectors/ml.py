@@ -89,19 +89,13 @@ def _fit_default_ecod(
     return labels, scores
 
 
-def detect_ml_outliers(
+def _detect_for_currency(
     transactions: Sequence[Transaction],
-    *,
-    min_samples: int = 12,
-    contamination: float = 0.05,
-    merchant_aliases: dict[str, str] | None = None,
-    model_factory: Callable[[float], Any] | None = None,
+    min_samples: int,
+    contamination: float,
+    merchant_aliases: dict[str, str] | None,
+    model_factory: Callable[[float], Any] | None,
 ) -> list[Finding]:
-    """Flag upward multivariate spend outliers using optional PyOD ECOD."""
-    if min_samples < 2:
-        raise ConfigurationError("min_samples must be >= 2")
-    if not (0.0 < contamination <= 0.5):
-        raise ConfigurationError("contamination must be in (0, 0.5]")
     eligible, mkeys, medians, rows = _build_feature_rows(transactions, merchant_aliases)
     if len(rows) < min_samples:
         return []
@@ -134,6 +128,32 @@ def detect_ml_outliers(
                 tx_id=tx.tx_id,
                 merchant_key=mkey,
                 score=score_dec,
+            )
+        )
+    return findings
+
+
+def detect_ml_outliers(
+    transactions: Sequence[Transaction],
+    *,
+    min_samples: int = 12,
+    contamination: float = 0.05,
+    merchant_aliases: dict[str, str] | None = None,
+    model_factory: Callable[[float], Any] | None = None,
+) -> list[Finding]:
+    """Flag upward multivariate spend outliers using optional PyOD ECOD."""
+    if min_samples < 2:
+        raise ConfigurationError("min_samples must be >= 2")
+    if not (0.0 < contamination <= 0.5):
+        raise ConfigurationError("contamination must be in (0, 0.5]")
+    by_currency: dict[str, list[Transaction]] = defaultdict(list)
+    for tx in transactions:
+        by_currency[tx.currency].append(tx)
+    findings: list[Finding] = []
+    for currency in sorted(by_currency):
+        findings.extend(
+            _detect_for_currency(
+                by_currency[currency], min_samples, contamination, merchant_aliases, model_factory
             )
         )
     return findings

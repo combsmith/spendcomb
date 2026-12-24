@@ -134,3 +134,30 @@ def test_ml_detector_real_pyod_ecod() -> None:
 
     res = run_scan(txs, config=SpendCombConfig(enable_ml=True, ml_min_samples=12))
     assert any(f.tx_id == "tx-spike" and f.rule_id == "ml_ecod_outlier" for f in res.findings)
+
+
+def test_ml_fits_each_currency_separately() -> None:
+    usd = _make_txs(8)
+    jpy = [
+        Transaction(
+            tx_id=f"jpy-{i}",
+            posted_date=datetime.date(2026, 1, 1) + datetime.timedelta(days=i),
+            account="Liabilities:Card",
+            payee="Ramen",
+            narration="Lunch",
+            amount=Decimal("1000"),
+            currency="JPY",
+        )
+        for i in range(8)
+    ]
+    # Neither currency alone reaches min_samples=12, so the combined 16 rows must not fit.
+    assert detect_ml_outliers(usd + jpy, min_samples=12, model_factory=_FakeECOD) == []
+    seen: list[set[str]] = []
+
+    class _Recorder(_FakeECOD):
+        def fit(self, rows: list[list[float]]) -> _FakeECOD:
+            seen.append({str(len(rows))})
+            return super().fit(rows)
+
+    detect_ml_outliers(usd + jpy, min_samples=8, model_factory=_Recorder)
+    assert seen == [{"8"}, {"8"}]

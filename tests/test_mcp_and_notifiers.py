@@ -347,3 +347,20 @@ def test_mcp_server_beancount_target_writeback(tmp_path: Path) -> None:
     asyncio.run(_run())
     assert "#anomaly" in bean.read_text(encoding="utf-8")
     assert StateStore.load(state_file).verdicts
+
+
+def test_mcp_beancount_rejects_unknown_tx_id(tmp_path: Path) -> None:
+    src_bean = Path(__file__).resolve().parent.parent / "examples" / "household.bean"
+    bean = tmp_path / "household.bean"
+    bean.write_text(src_bean.read_text(encoding="utf-8"), encoding="utf-8")
+    state_file = tmp_path / "bc-state.yaml"
+    server = mcp_server.create_mcp_server(target_path=bean, state_path=state_file, allow_write=True)
+
+    async def _run() -> None:
+        res = await server.call_tool(
+            "record_verdict", {"tx_id": "stale-id-999", "verdict": "legit"}
+        )
+        assert "stale" in str(res).lower()
+
+    asyncio.run(_run())
+    assert not state_file.exists() or not StateStore.load(state_file).verdicts
