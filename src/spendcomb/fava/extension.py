@@ -159,19 +159,17 @@ def _load_or_create_csrf_token(state_path: Path, *, read_only: bool) -> str:
                 if tok and tok.isascii():
                     return tok
         return secrets.token_urlsafe(32)
-    try:
-        with _state_lock(state_path), PinnedDir(state_path.parent, create=True) as pdir:
-            candidate = state_path.parent / csrf_name
-            if candidate.is_file():
-                tok = pdir.open_bytes(csrf_name, limit=256).decode("utf-8", errors="ignore").strip()
-                if tok and tok.isascii():
-                    return tok
-            tok = secrets.token_urlsafe(32)
-            pdir.write_atomic(csrf_name, lambda h: h.write(tok), mode=0o600)
-            return tok
-    except OSError:
-        logger.warning("SpendComb CSRF secret dir is not writable; using ephemeral token")
-        return secrets.token_urlsafe(32)
+    # Fail fast if the secret cannot be persisted: per-worker ephemeral tokens
+    # would make workers sharing state_path reject each other's CSRF tokens.
+    with _state_lock(state_path), PinnedDir(state_path.parent, create=True) as pdir:
+        candidate = state_path.parent / csrf_name
+        if candidate.is_file():
+            tok = pdir.open_bytes(csrf_name, limit=256).decode("utf-8", errors="ignore").strip()
+            if tok and tok.isascii():
+                return tok
+        tok = secrets.token_urlsafe(32)
+        pdir.write_atomic(csrf_name, lambda h: h.write(tok), mode=0o600)
+        return tok
 
 
 def _env_read_only() -> bool:
