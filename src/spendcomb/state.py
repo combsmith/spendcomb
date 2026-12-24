@@ -1,0 +1,209 @@
+"""Portable state.yaml store preserving expected_refund across cancel verdicts."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+from dataclasses import replace
+from decimal import Decimal
+from pathlib import Path
+from typing import Any, cast
+
+import yaml
+
+from spendcomb._safe_io import PinnedDir, load_bounded_yaml
+from spendcomb.exceptions import ConfigurationError
+from spendcomb.models import CadenceType, SubscriptionRule, SubStatus, VerdictRecord, VerdictType
+from spendcomb.sanitizers import validate_iso_date
+
+
+def tx_fingerprint(
+    account: str,
+    currency: str,
+    posted_date: datetime.date,
+    amount: Decimal,
+    merchant_key: str,
+) -> str:
+    """Build deterministic SHA-256 fallback fingerprint for verdict matching."""
+    raw = f"{account}|{currency.upper()}|{posted_date.isoformat()}|{amount}|{merchant_key}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _parse_date(val: Any) -> datetime.date | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, datetime.date):
+        return val
+    return datetime.date.fromisoformat(validate_iso_date(str(val)))
+
+
+def _parse_subscription(item: dict[str, Any]) -> SubscriptionRule:
+    expected_refund = (
+        Decimal(str(item["expected_refund"])) if item.get("expected_refund") is not None else None
+    )
+    return SubscriptionRule(
+        slug=str(item["slug"]),
+        merchant_match=str(item["merchant_match"]),
+        account=str(item["account"]),
+        currency=str(item["currency"]),
+        cadence=cast(CadenceType, str(item["cadence"])),
+        expected_amount=Decimal(str(item["expected_amount"])),
+        status=cast(SubStatus, str(item.get("status", "active"))),
+        canceled_at=_parse_date(item.get("canceled_at")),
+        expected_refund=expected_refund,
+        refund_due_by=_parse_date(item.get("refund_due_by")),
+        refund_cleared_at=_parse_date(item.get("refund_cleared_at")),
+    )
+
+
+def _dump_subscription(sub: SubscriptionRule) -> dict[str, Any]:
+    return {
+        "slug": sub.slug,
+        "merchant_match": sub.merchant_match,
+        "account": sub.account,
+        "currency": sub.currency,
+        "cadence": sub.cadence,
+        "expected_amount": str(sub.expected_amount),
+        "status": sub.status,
+        "canceled_at": sub.canceled_at.isoformat() if sub.canceled_at else None,
+        "expected_refund": str(sub.expected_refund) if sub.expected_refund is not None else None,
+        "refund_due_by": sub.refund_due_by.isoformat() if sub.refund_due_by else None,
+        "refund_cleared_at": sub.refund_cleared_at.isoformat() if sub.refund_cleared_at else None,
+    }
+
+
+class StateStore:
+    """In-memory and atomic 0600 YAML persistence for subscriptions and verdicts."""
+
+    def __init__(
+        self,
+        subscriptions: dict[str, SubscriptionRule] | None = None,
+        verdicts: dict[str, VerdictRecord] | None = None,
+    ) -> None:
+        self.subscriptions: dict[str, SubscriptionRule] = dict(subscriptions or {})
+        self.verdicts: dict[str, VerdictRecord] = dict(verdicts or {})
+
+    @classmethod
+    def load(cls, path: Path) -> StateStore:
+        """Load state from path; return empty store when the file does not exist."""
+        if not path.exists():
+            return cls()
+        data = load_bounded_yaml(path)
+        if data is None:
+            return cls()
+        if not isinstance(data, dict):
+            raise ConfigurationError(f"Expected mapping in state file {path}")
+        subs: dict[str, SubscriptionRule] = {}
+        for item in data.get("subscriptions", []):
+            sub = _parse_subscription(item)
+            subs[sub.slug] = sub
+        verdicts: dict[str, VerdictRecord] = {}
+        for item in data.get("verdicts", []):
+            rec = VerdictRecord(
+                tx_id=str(item["tx_id"]),
+                fingerprint=str(item["fingerprint"]),
+                verdict=cast(VerdictType, str(item["verdict"])),
+                reviewed_at=datetime.date.fromisoformat(
+                    validate_iso_date(str(item["reviewed_at"]))
+                ),
+                merchant_key=str(item["merchant_key"]) if item.get("merchant_key") else None,
+                note=str(item.get("note", "")),
+            )
+            verdicts[rec.tx_id] = rec
+        return cls(subscriptions=subs, verdicts=verdicts)
+
+    def save(self, path: Path) -> Path:
+        """Persist state atomically via PinnedDir with mode 0600."""
+        payload = {
+            "version": 1,
+            "subscriptions": [_dump_subscription(s) for s in self.subscriptions.values()],
+            "verdicts": [
+                {
+                    "tx_id": v.tx_id,
+                    "fingerprint": v.fingerprint,
+                    "verdict": v.verdict,
+                    "reviewed_at": v.reviewed_at.isoformat(),
+                    "merchant_key": v.merchant_key,
+                    "note": v.note,
+                }
+                for v in self.verdicts.values()
+            ],
+        }
+        serialized = yaml.safe_dump(payload, sort_keys=False)
+        with PinnedDir(path.parent, create=True) as pdir:
+            return pdir.write_atomic(path.name, lambda h: h.write(serialized), mode=0o600)
+
+    def lookup_verdict(self, tx_id: str, fingerprint: str) -> VerdictRecord | None:
+        """Find a verdict by exact tx_id or fallback fingerprint."""
+        if tx_id in self.verdicts:
+            return self.verdicts[tx_id]
+        for rec in self.verdicts.values():
+            if rec.fingerprint == fingerprint:
+                return rec
+        return None
+
+    def record_verdict(
+        self,
+        *,
+        tx_id: str,
+        fingerprint: str,
+        verdict: VerdictType,
+        reviewed_at: datetime.date,
+        merchant_key: str | None = None,
+        subscription_slug: str | None = None,
+        canceled_at: datetime.date | None = None,
+        note: str = "",
+    ) -> VerdictRecord:
+        """Record a triage verdict.
+
+        CRITICAL FR-7 / FR-11 invariant: recording a 'cancel' verdict updates
+        status='canceled' and canceled_at while permanently preserving any
+        expected_refund, refund_due_by, and refund_cleared_at fields unchanged.
+        """
+        rec = VerdictRecord(
+            tx_id=tx_id,
+            fingerprint=fingerprint,
+            verdict=verdict,
+            reviewed_at=reviewed_at,
+            merchant_key=merchant_key,
+            note=note,
+        )
+        self.verdicts[tx_id] = rec
+        if verdict == "cancel" and subscription_slug is not None:
+            existing = self.subscriptions.get(subscription_slug)
+            if existing is not None:
+                self.subscriptions[subscription_slug] = replace(
+                    existing,
+                    status="canceled",
+                    canceled_at=canceled_at or reviewed_at,
+                )
+        return rec
+
+    def set_refund(
+        self,
+        slug: str,
+        *,
+        expected_refund: Decimal,
+        refund_due_by: datetime.date,
+    ) -> SubscriptionRule:
+        """Set or update expected_refund and refund_due_by on a tracked subscription."""
+        if slug not in self.subscriptions:
+            raise ConfigurationError(f"Unknown subscription slug: {slug}")
+        existing = self.subscriptions[slug]
+        updated = replace(
+            existing,
+            expected_refund=expected_refund,
+            refund_due_by=refund_due_by,
+            refund_cleared_at=None,
+        )
+        self.subscriptions[slug] = updated
+        return updated
+
+    def clear_refund(self, slug: str, *, cleared_at: datetime.date) -> SubscriptionRule:
+        """Explicitly clear an expected refund after receipt or user waiver."""
+        if slug not in self.subscriptions:
+            raise ConfigurationError(f"Unknown subscription slug: {slug}")
+        existing = self.subscriptions[slug]
+        updated = replace(existing, refund_cleared_at=cleared_at)
+        self.subscriptions[slug] = updated
+        return updated

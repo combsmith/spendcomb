@@ -1,0 +1,313 @@
+"""Tests for models, config, 3-stage reconciliation, and FR-7/FR-11 refund preservation."""
+
+from __future__ import annotations
+
+import datetime
+import os
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+
+from spendcomb.config import load_config
+from spendcomb.exceptions import ConfigurationError
+from spendcomb.models import SubscriptionRule, Transaction
+from spendcomb.normalize import normalize_merchant, reconcile_transactions
+from spendcomb.state import StateStore, tx_fingerprint
+
+
+def test_transaction_rejects_float_and_non_finite() -> None:
+    with pytest.raises(TypeError):
+        Transaction(
+            tx_id="1",
+            posted_date=datetime.date(2026, 12, 1),
+            account="Assets:Checking",
+            payee="Cafe",
+            narration="Latte",
+            amount=5.00,  # type: ignore[arg-type]
+            currency="usd",
+        )
+    with pytest.raises(ValueError):
+        Transaction(
+            tx_id="2",
+            posted_date=datetime.date(2026, 12, 1),
+            account="Assets:Checking",
+            payee="Cafe",
+            narration="Latte",
+            amount=Decimal("NaN"),
+            currency="USD",
+        )
+
+
+def test_merchant_normalization_and_config(tmp_path: Path) -> None:
+    assert normalize_merchant("SQ *CORNER CAFE #1234") == "corner-cafe"
+    assert normalize_merchant("NETFLIX.COM", aliases={"NETFLIX": "streamflix"}) == "streamflix"
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        'price_hike_min_amount: "2.50"\ndormant_accounts:\n  - "Liabilities:Old"\n',
+        encoding="utf-8",
+    )
+    cfg = load_config(cfg_path)
+    assert cfg.price_hike_min_amount == Decimal("2.50")
+    assert cfg.dormant_accounts == ("Liabilities:Old",)
+    assert load_config(None).flag_transactions is False
+
+
+def test_three_stage_reconciliation() -> None:
+    txs = [
+        # Removed pending ID (must drop even though posted tx has pending_tx_id=rem-1)
+        Transaction(
+            "rem-1",
+            datetime.date(2026, 12, 1),
+            "Liabilities:CardA",
+            "Gas",
+            "Gas",
+            Decimal("1.00"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "post-gas",
+            datetime.date(2026, 12, 2),
+            "Liabilities:CardA",
+            "Gas",
+            "Gas",
+            Decimal("42.00"),
+            "USD",
+            pending_tx_id="rem-1",
+        ),
+        # Explicit tip-shift link ($50 pending -> $60 posted)
+        Transaction(
+            "pend-tip",
+            datetime.date(2026, 12, 3),
+            "Liabilities:CardA",
+            "Bistro",
+            "Dinner",
+            Decimal("50.00"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "post-tip",
+            datetime.date(2026, 12, 4),
+            "Liabilities:CardA",
+            "Bistro",
+            "Dinner",
+            Decimal("60.00"),
+            "USD",
+            pending_tx_id="pend-tip",
+        ),
+        # Unambiguous 1:1 fuzzy match
+        Transaction(
+            "pend-fuz",
+            datetime.date(2026, 12, 5),
+            "Liabilities:CardA",
+            "BookShop",
+            "Book",
+            Decimal("20.00"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "post-fuz",
+            datetime.date(2026, 12, 6),
+            "Liabilities:CardA",
+            "BookShop",
+            "Book",
+            Decimal("20.00"),
+            "USD",
+        ),
+        # Ambiguous 1:2 fuzzy match (must retain all & emit ambiguity)
+        Transaction(
+            "pend-amb",
+            datetime.date(2026, 12, 7),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("4.50"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "post-amb-1",
+            datetime.date(2026, 12, 7),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("4.50"),
+            "USD",
+        ),
+        Transaction(
+            "post-amb-2",
+            datetime.date(2026, 12, 8),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("4.50"),
+            "USD",
+        ),
+    ]
+    res = reconcile_transactions(txs, removed_ids=frozenset({"rem-1"}))
+    ids = {t.tx_id for t in res.transactions}
+    assert "rem-1" not in ids
+    assert "post-gas" in ids
+    assert "pend-tip" not in ids and "post-tip" in ids
+    assert "pend-fuz" not in ids and "post-fuz" in ids
+    assert {"pend-amb", "post-amb-1", "post-amb-2"}.issubset(ids)
+    assert res.dropped_removed == 1
+    assert res.linked_pairs == 1
+    assert res.fuzzy_pairs == 1
+    assert len(res.ambiguities) == 1
+
+
+def test_cancel_verdict_permanently_preserves_refund_fields(tmp_path: Path) -> None:
+    sub = SubscriptionRule(
+        slug="cloud-app",
+        merchant_match="cloud-app",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("29.99"),
+        status="cancel_pending",
+        expected_refund=Decimal("89.97"),
+        refund_due_by=datetime.date(2026, 12, 20),
+    )
+    store = StateStore(subscriptions={"cloud-app": sub})
+    fp = tx_fingerprint(
+        "Liabilities:CardA",
+        "USD",
+        datetime.date(2026, 12, 1),
+        Decimal("29.99"),
+        "cloud-app",
+    )
+    store.record_verdict(
+        tx_id="TX-CANCEL",
+        fingerprint=fp,
+        verdict="cancel",
+        reviewed_at=datetime.date(2026, 12, 10),
+        merchant_key="cloud-app",
+        subscription_slug="cloud-app",
+    )
+    saved = store.subscriptions["cloud-app"]
+    assert saved.status == "canceled"
+    assert saved.canceled_at == datetime.date(2026, 12, 10)
+    assert saved.expected_refund == Decimal("89.97")
+    assert saved.refund_due_by == datetime.date(2026, 12, 20)
+    assert saved.refund_cleared_at is None
+
+    state_file = tmp_path / "state.yaml"
+    store.save(state_file)
+    assert (os.stat(state_file).st_mode & 0o777) == 0o600
+    reloaded = StateStore.load(state_file)
+    assert reloaded.subscriptions["cloud-app"].expected_refund == Decimal("89.97")
+    assert reloaded.lookup_verdict("UNKNOWN", fp) is not None
+    reloaded.clear_refund("cloud-app", cleared_at=datetime.date(2026, 12, 22))
+    assert reloaded.subscriptions["cloud-app"].refund_cleared_at == datetime.date(2026, 12, 22)
+    with pytest.raises(ConfigurationError):
+        reloaded.set_refund(
+            "missing", expected_refund=Decimal("10.00"), refund_due_by=datetime.date(2026, 12, 30)
+        )
+
+
+def test_normalize_and_state_exact_boundaries(tmp_path: Path) -> None:
+    assert normalize_merchant("", "Backup Payee") == "backup-payee"
+    assert normalize_merchant("!!!") == "unknown"
+    assert normalize_merchant("ACME #9999 USA") == "acme"
+    assert normalize_merchant("NETFLIX", aliases={"^netflix$": "Stream-Alias"}) == "stream-alias"
+
+    # Fuzzy boundary: exact window_days=4 matches; 5 days does NOT match.
+    p4 = Transaction(
+        "p4",
+        datetime.date(2026, 12, 1),
+        "Liabilities:CardA",
+        "Gym",
+        "Fee",
+        Decimal("30.00"),
+        "USD",
+        status="pending",
+    )
+    q4 = Transaction(
+        "q4",
+        datetime.date(2026, 12, 5),
+        "Liabilities:CardA",
+        "Gym",
+        "Fee",
+        Decimal("30.00"),
+        "USD",
+    )
+    res4 = reconcile_transactions([p4, q4], pending_window_days=4)
+    assert res4.fuzzy_pairs == 1
+    assert res4.transactions[0].reconciled_from_pending_id == "p4"
+
+    q5 = Transaction(
+        "q5",
+        datetime.date(2026, 12, 6),
+        "Liabilities:CardA",
+        "Gym",
+        "Fee",
+        Decimal("30.00"),
+        "USD",
+    )
+    res5 = reconcile_transactions([p4, q5], pending_window_days=4)
+    assert res5.fuzzy_pairs == 0 and len(res5.transactions) == 2
+
+    # Account alias + explicit link metadata + state set_refund happy path.
+    res_alias = reconcile_transactions(
+        [p4, q4],
+        account_aliases={"Liabilities:CardA": "Liabilities:Renamed"},
+    )
+    assert res_alias.transactions[0].account == "Liabilities:Renamed"
+
+    sub = SubscriptionRule(
+        slug="news",
+        merchant_match="news",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("10.00"),
+        status="cancel_pending",
+    )
+    store = StateStore(subscriptions={"news": sub})
+    updated = store.set_refund(
+        "news", expected_refund=Decimal("10.00"), refund_due_by=datetime.date(2026, 12, 31)
+    )
+    assert updated.expected_refund == Decimal("10.00")
+    assert updated.refund_due_by == datetime.date(2026, 12, 31)
+    assert updated.refund_cleared_at is None
+    path = tmp_path / "roundtrip.yaml"
+    store.save(path)
+    loaded = StateStore.load(path)
+    assert loaded.subscriptions["news"] == updated
+
+
+def test_state_full_field_roundtrip_and_ambiguous_fuzzy_detail(tmp_path: Path) -> None:
+    sub = SubscriptionRule(
+        slug="suite",
+        merchant_match="suite.*",
+        account="Liabilities:CardX",
+        currency="EUR",
+        cadence="annual",
+        expected_amount=Decimal("99.00"),
+        status="canceled",
+        canceled_at=datetime.date(2026, 11, 2),
+        expected_refund=Decimal("49.50"),
+        refund_due_by=datetime.date(2026, 11, 20),
+        refund_cleared_at=datetime.date(2026, 11, 18),
+    )
+    store = StateStore(subscriptions={"suite": sub})
+    rec = store.record_verdict(
+        tx_id="TX-9",
+        fingerprint="fp-9",
+        verdict="legit",
+        reviewed_at=datetime.date(2026, 11, 21),
+        merchant_key="suite",
+        note="approved",
+    )
+    path = tmp_path / "full.yaml"
+    store.save(path)
+    loaded = StateStore.load(path)
+    assert loaded.subscriptions["suite"] == sub
+    assert loaded.verdicts["TX-9"] == rec
+    assert loaded.lookup_verdict("TX-9", "other") == rec
+    assert loaded.lookup_verdict("missing", "missing") is None
+    assert "version: 1" in path.read_text(encoding="utf-8")

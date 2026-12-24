@@ -147,5 +147,20 @@ strict = true
 files = ["src/spendcomb"]
 
 [tool.mutmut]
-paths_to_mutate = ["src/spendcomb/"]
-tests_dir = ["tests/"]
+source_paths = ["src/spendcomb/"]
+only_mutate = [
+    "src/spendcomb/normalize.py",
+    "src/spendcomb/state.py",
+    "src/spendcomb/detectors/*.py",
+]
+also_copy = ["examples", "scripts"]
+pytest_add_cli_args = [
+    "--ignore=tests/test_agent_pointers.py",
+    "--ignore=tests/test_ci_compliance.py",
+    "--ignore=tests/test_no_pii.py",
+    "--ignore=tests/test_nosonar_markers.py",
+    "--ignore=tests/test_packaging.py",
+    "--ignore=tests/test_pinned_dependencies.py",
+    "--ignore=tests/test_mutation_thresholds.py",
+]
+pytest_add_cli_args_test_selection = ["tests/"]

@@ -15,11 +15,12 @@ def load_stats(mutants_dir: Path) -> tuple[int, int, int]:
     stats_file = mutants_dir / "mutmut-stats.json"
     if stats_file.is_file():
         data = json.loads(stats_file.read_text(encoding="utf-8"))
-        return (
-            int(data.get("killed", 0)),
-            int(data.get("survived", 0)),
-            int(data.get("timeout", 0)),
-        )
+        if any(k in data for k in ("killed", "survived", "timeout")):
+            return (
+                int(data.get("killed", 0)),
+                int(data.get("survived", 0)),
+                int(data.get("timeout", 0)),
+            )
     killed = 0
     survived = 0
     timeout = 0
@@ -27,6 +28,8 @@ def load_stats(mutants_dir: Path) -> tuple[int, int, int]:
         payload = json.loads(meta.read_text(encoding="utf-8"))
         exit_codes = payload.get("exit_code_by_key", {})
         for code in exit_codes.values():
+            if code is None:
+                continue
             if code == 0:
                 survived += 1
             elif code == 33:

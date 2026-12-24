@@ -1,0 +1,24 @@
+# Example SpendComb configuration (100% synthetic)
+price_hike_min_amount: "1.00"
+price_hike_min_pct: "5.0"
+mad_z_threshold: "3.5"
+mad_epsilon: "0.15"
+mad_min_history: 5
+duplicate_window_days: 7
+pending_match_window_days: 4
+first_time_high_amount: "250.00"
+dormant_days: 90
+trial_max_amount: "5.00"
+flag_transactions: false
+allow_local_targets: false
+
+account_aliases:
+  "Card Ending 1111": "Liabilities:CardA"
+  "Card Ending 2222": "Liabilities:CardB"
+
+merchant_aliases:
+  "NETFLIX": "streamflix"
+  "AMZN.*DIGITAL": "audiobooks-plus"
+
+dormant_accounts:
+  - "Liabilities:DormantCard"
