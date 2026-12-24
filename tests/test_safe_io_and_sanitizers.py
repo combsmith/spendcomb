@@ -4,16 +4,21 @@ from __future__ import annotations
 
 import io
 import os
+import socket
 import urllib.request
 from collections.abc import Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
 from spendcomb._safe_io import (
     PinnedDir,
+    _PinnedHTTPConnection,
+    _PinnedHTTPHandler,
+    _PinnedHTTPSConnection,
+    _PinnedHTTPSHandler,
     _SafeRedirectHandler,
     build_safe_opener,
     extract_basic_auth_from_url,
@@ -24,6 +29,7 @@ from spendcomb._safe_io import (
     read_bounded_bytes,
     read_bounded_lines,
     redact_url,
+    resolve_pinned_address,
     validate_endpoint_url,
 )
 from spendcomb.exceptions import InputLimitError, UnsafeEndpointError
@@ -238,3 +244,59 @@ def test_safe_io_env_limits_and_extra_branches(
         with pytest.raises(RuntimeError, match="boom"):
             pdir.write_atomic("broken.yaml", _boom)
         assert list((tmp_path / "cleanup").iterdir()) == []
+
+
+def test_resolve_pinned_address_and_pinned_handlers() -> None:
+    assert resolve_pinned_address("https://1.1.1.1/hook") == "1.1.1.1"
+    assert (
+        resolve_pinned_address("http://127.0.0.1:8123/api", allow_local_targets=True) == "127.0.0.1"
+    )
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+        assert resolve_pinned_address("https://example.com/hook") == "93.184.216.34"
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 80))]):
+        with pytest.raises(UnsafeEndpointError, match="Plaintext HTTP"):
+            resolve_pinned_address("http://example.com/hook", allow_local_targets=True)
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+        with pytest.raises(UnsafeEndpointError):
+            resolve_pinned_address("https://rebind.example/hook", allow_local_targets=False)
+    with patch("socket.getaddrinfo", return_value=[]):
+        with pytest.raises(UnsafeEndpointError):
+            resolve_pinned_address("https://empty.example/hook")
+    with patch("socket.getaddrinfo", side_effect=socket.gaierror("nxdomain")):
+        with pytest.raises(UnsafeEndpointError):
+            resolve_pinned_address("https://missing.example/hook")
+
+    opener = build_safe_opener(allow_local_targets=True, pinned_address="127.0.0.1")
+    assert any(isinstance(h, _PinnedHTTPHandler) for h in opener.handlers)
+    assert any(isinstance(h, _PinnedHTTPSHandler) for h in opener.handlers)
+
+    raw_sock = MagicMock()
+    http_conn = _PinnedHTTPConnection("example.com", port=8080, timeout=5)
+    http_conn.pinned_address = "127.0.0.1"
+    with patch("socket.create_connection", return_value=raw_sock) as mock_conn:
+        http_conn.connect()
+        mock_conn.assert_called_once_with(("127.0.0.1", 8080), 5, None)
+        assert http_conn.sock is raw_sock
+
+    wrapped_sock = MagicMock()
+    mock_ctx = MagicMock()
+    mock_ctx.wrap_socket.return_value = wrapped_sock
+    https_conn = _PinnedHTTPSConnection("example.com", port=443, timeout=5, context=mock_ctx)
+    https_conn.pinned_address = "93.184.216.34"
+    with patch("socket.create_connection", return_value=raw_sock) as mock_conn:
+        https_conn.connect()
+        mock_conn.assert_called_once_with(("93.184.216.34", 443), 5, None)
+        mock_ctx.wrap_socket.assert_called_once_with(raw_sock, server_hostname="example.com")
+        assert https_conn.sock is wrapped_sock
+
+    http_handler = _PinnedHTTPHandler("127.0.0.1")
+    with patch.object(http_handler, "do_open") as mock_open:
+        http_handler.http_open(urllib.request.Request("http://example.local/api"))
+        conn_cls = mock_open.call_args.args[0]
+        assert conn_cls.pinned_address == "127.0.0.1"
+
+    https_handler = _PinnedHTTPSHandler("93.184.216.34")
+    with patch.object(https_handler, "do_open") as mock_open:
+        https_handler.https_open(urllib.request.Request("https://example.com/hook"))
+        conn_cls = mock_open.call_args.args[0]
+        assert conn_cls.pinned_address == "93.184.216.34"
