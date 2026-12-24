@@ -113,6 +113,9 @@ Repository = "https://github.com/combsmith/spendcomb.git"
 where = ["src"]
 include = ["spendcomb*"]
 
+[tool.setuptools.package-data]
+spendcomb = ["py.typed", "fava/templates/*.html"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
@@ -163,5 +166,6 @@ pytest_add_cli_args = [
     "--ignore=tests/test_pinned_dependencies.py",
     "--ignore=tests/test_mutation_thresholds.py",
     "--ignore=tests/test_beancount_atomic_property.py",
+    "--ignore=tests/test_fava_extension.py",
 ]
 pytest_add_cli_args_test_selection = ["tests/"]
