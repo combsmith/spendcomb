@@ -24,6 +24,12 @@ from spendcomb.sanitizers import clean_text
 _MARKER_RE = re.compile(r"\[spendcomb\].*?\[/spendcomb\]", re.DOTALL)
 
 
+def _is_refund_split(split: dict[str, Any], tx_type: str) -> bool:
+    if tx_type == "refund":
+        return True
+    return tx_type == "deposit" and str(split.get("source_type") or "").lower() == "expense account"
+
+
 def _split_to_transaction(
     split: dict[str, Any],
     *,
@@ -31,16 +37,12 @@ def _split_to_transaction(
     split_index: int,
 ) -> Transaction | None:
     tx_type = str(split.get("type") or "").lower()
-    if tx_type == "transfer":
-        return None
     raw_amt = Decimal(str(split["amount"]))
     if tx_type == "withdrawal":
         amount = abs(raw_amt)
         account = clean_text(str(split.get("source_name") or "Firefly:Asset"))
         payee = clean_text(str(split.get("destination_name") or split.get("description") or ""))
-    elif tx_type in ("deposit", "refund"):
-        # Skip non-refund asset inflows only when destination isn't an expense account;
-        # negative amounts match SpendComb's credit/refund convention.
+    elif _is_refund_split(split, tx_type):
         amount = -abs(raw_amt)
         account = clean_text(str(split.get("destination_name") or "Firefly:Asset"))
         payee = clean_text(str(split.get("source_name") or split.get("description") or ""))
@@ -188,9 +190,10 @@ class FireflyAdapter:
         splits = list(((current.get("data") or {}).get("attributes") or {}).get("transactions", []))
         matched = False
         updated_splits: list[dict[str, Any]] = []
-        for split in splits:
+        for idx, split in enumerate(splits):
             copy = dict(split)
-            if str(copy.get("transaction_journal_id")) == verdict.tx_id:
+            split_id = str(copy.get("transaction_journal_id") or f"{group_id}-{idx}")
+            if split_id == verdict.tx_id:
                 existing_tags = list(copy.get("tags") or [])
                 tag = f"spendcomb:{verdict.verdict}"
                 if tag not in existing_tags:

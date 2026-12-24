@@ -91,21 +91,93 @@ def _extract_xml_account(
     return account, currency
 
 
+_STMT_WRAPPERS = frozenset({"STMTRS", "CCSTMTRS", "INVSTMTRS"})
+
+
+def _nested_payee_name(payee_elem: ET.Element) -> str:
+    for sub in payee_elem:
+        text = (sub.text or "").strip()
+        if _strip_ns(sub.tag) == "NAME" and text:
+            return text
+    return ""
+
+
+def _extract_stmttrn_fields(elem: ET.Element) -> dict[str, str]:
+    fields: dict[str, str] = {}
+    for child in elem:
+        tag = _strip_ns(child.tag)
+        if tag == "PAYEE":
+            nested = _nested_payee_name(child)
+            if nested:
+                fields["PAYEE"] = nested
+        text_val = (child.text or "").strip()
+        if text_val:
+            fields[tag] = text_val
+    return fields
+
+
+def _find_acctid(container: ET.Element) -> str | None:
+    for leaf in container:
+        text = (leaf.text or "").strip()
+        if _strip_ns(leaf.tag) == "ACCTID" and text:
+            return f"OFX:{text}"
+    return None
+
+
+def _extract_direct_account(
+    elem: ET.Element, fallback_acct: str, fallback_cur: str
+) -> tuple[str, str]:
+    account = fallback_acct
+    currency = fallback_cur
+    for sub in elem:
+        name = _strip_ns(sub.tag)
+        val = (sub.text or "").strip()
+        if name == "CURDEF" and val:
+            currency = val.upper()
+        elif name in ("BANKACCTFROM", "CCACCTFROM", "INVACCTFROM"):
+            found = _find_acctid(sub)
+            if found:
+                account = found
+    return account, currency
+
+
+def _collect_stmttrns(
+    scope: ET.Element,
+    account: str,
+    currency: str,
+    seen_ids: dict[str, int],
+) -> list[Transaction]:
+    out: list[Transaction] = []
+    for elem in scope.iter():
+        if _strip_ns(elem.tag) != "STMTTRN":
+            continue
+        tx = _build_ofx_tx(
+            _extract_stmttrn_fields(elem),
+            account=account,
+            currency=currency,
+            seen_ids=seen_ids,
+        )
+        if tx is not None:
+            out.append(tx)
+    return out
+
+
 def _parse_ofx_xml(text: str, default_account: str, default_currency: str) -> list[Transaction]:
     xml_start = text.find("<OFX")
     if xml_start < 0:
         xml_start = text.find("<ofx")
     root = ET.fromstring(text[xml_start:] if xml_start >= 0 else text)  # noqa: S314
-    account, currency = _extract_xml_account(root, default_account, default_currency)
     seen_ids: dict[str, int] = {}
+    wrappers = [e for e in root.iter() if _strip_ns(e.tag) in _STMT_WRAPPERS]
+    if not wrappers:
+        account, currency = _extract_xml_account(root, default_account, default_currency)
+        return _collect_stmttrns(root, account, currency, seen_ids)
     out: list[Transaction] = []
-    for elem in root.iter():
-        if _strip_ns(elem.tag) != "STMTTRN":
-            continue
-        fields = {_strip_ns(child.tag): (child.text or "").strip() for child in elem}
-        tx = _build_ofx_tx(fields, account=account, currency=currency, seen_ids=seen_ids)
-        if tx is not None:
-            out.append(tx)
+    for wrapper in wrappers:
+        account, currency = _extract_direct_account(
+            wrapper, default_account, default_currency.upper()
+        )
+        out.extend(_collect_stmttrns(wrapper, account, currency, seen_ids))
     return out
 
 

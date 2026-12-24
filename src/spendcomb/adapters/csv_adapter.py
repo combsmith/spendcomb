@@ -126,7 +126,7 @@ def load_csv_transactions(
     default_currency: str = "USD",
 ) -> list[Transaction]:
     """Parse transactions from a bounded CSV export file."""
-    text = read_bounded_text(path)
+    text = read_bounded_text(path).lstrip("\ufeff")
     reader = csv.DictReader(io.StringIO(text))
     if not reader.fieldnames:
         return []
@@ -134,7 +134,7 @@ def load_csv_transactions(
     out: list[Transaction] = []
     for raw_row in reader:
         normalized = {
-            k.strip().lower().replace(" ", "_"): (v if v is not None else "")
+            k.lstrip("\ufeff").strip().lower().replace(" ", "_"): (v if v is not None else "")
             for k, v in raw_row.items()
             if k is not None
         }

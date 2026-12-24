@@ -62,14 +62,14 @@ def _posting_to_transactions(
     if not _is_payment_account(account):
         return []
     out: list[Transaction] = []
-    for amt_entry in posting.get("pamount", []):
+    for a_idx, amt_entry in enumerate(posting.get("pamount", [])):
         if not isinstance(amt_entry, dict):
             continue
         qty, currency = _amount_from_hledger(amt_entry)
         # Negative posting on Assets:/Liabilities: is an outflow debit.
         amount = -qty
         digest = hashlib.sha256(
-            f"{idx}|{p_idx}|{posted_date.isoformat()}|{account}|{amount}|{desc}".encode()
+            f"{idx}|{p_idx}|{a_idx}|{posted_date.isoformat()}|{account}|{currency}|{amount}|{desc}".encode()
         ).hexdigest()[:16]
         out.append(
             Transaction(

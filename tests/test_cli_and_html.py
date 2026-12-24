@@ -48,17 +48,20 @@ def test_html_report_escapes_script_breakout_and_has_no_innerhtml(tmp_path: Path
         ),
         annualized_burn_by_currency=(("USD", Decimal("120.00")),),
     )
-    html = render_html_report(result)
+    custom_state = tmp_path / "my review.yaml"
+    html = render_html_report(result, state_path=custom_state)
     assert "innerHTML" not in html
     assert "outerHTML" not in html
     assert "insertAdjacentHTML" not in html
     assert "Content-Security-Policy" in html
     assert "</script><script>alert(1)</script>" not in html
     assert "\\u003c/script\\u003e" in html
+    assert "shQuote" in html
+    assert json.dumps(str(custom_state)) in html
     assert DISCLAIMER in html
 
     out_path = tmp_path / "report.html"
-    written = write_html_report(result, out_path)
+    written = write_html_report(result, out_path, state_path=custom_state)
     assert written.is_file() and written.read_text(encoding="utf-8") == html
 
 
@@ -129,6 +132,7 @@ def test_cli_write_gating_verdict_and_refund(
     )
     assert state_file.is_file()
 
+    before_refund = state_file.read_bytes()
     assert (
         cli.main(
             [
@@ -145,6 +149,7 @@ def test_cli_write_gating_verdict_and_refund(
         )
         == 1
     )
+    assert state_file.read_bytes() == before_refund
     assert (
         cli.main(
             [

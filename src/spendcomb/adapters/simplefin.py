@@ -28,7 +28,7 @@ def _parse_simplefin_date(item: dict[str, Any]) -> tuple[datetime.date, TxStatus
     posted_ts = int(item.get("posted") or 0)
     if posted_ts > 0:
         return datetime.datetime.fromtimestamp(posted_ts, tz=datetime.UTC).date(), "posted"
-    transacted_ts = int(item.get("transacted_date") or 0)
+    transacted_ts = int(item.get("transacted") or item.get("transacted_date") or 0)
     if transacted_ts > 0:
         return datetime.datetime.fromtimestamp(transacted_ts, tz=datetime.UTC).date(), "pending"
     raise ConfigurationError(f"SimpleFIN transaction missing posted/transacted_date: {item!r}")

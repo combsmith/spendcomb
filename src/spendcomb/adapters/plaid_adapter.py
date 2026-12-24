@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 import json
 from decimal import Decimal
 from pathlib import Path
@@ -28,8 +29,11 @@ def _build_account_map(payload: dict[str, Any]) -> dict[str, str]:
     return mapping
 
 
-def _item_to_transaction(item: dict[str, Any], account_map: dict[str, str]) -> Transaction:
-    tx_id = str(item.get("transaction_id") or item.get("id") or "")
+def _item_to_transaction(
+    item: dict[str, Any],
+    account_map: dict[str, str],
+    seen_fallbacks: dict[str, int],
+) -> Transaction:
     raw_date = str(item.get("date") or item.get("posted_date") or "")
     posted_date = datetime.date.fromisoformat(raw_date[:10])
     acct_id = str(item.get("account_id") or item.get("account") or "Plaid:Default")
@@ -41,6 +45,17 @@ def _item_to_transaction(item: dict[str, Any], account_map: dict[str, str]) -> T
     # Plaid convention: positive amount is outflow/debit; negative is inflow/refund.
     amount = Decimal(str(item["amount"]))
     currency = str(item.get("iso_currency_code") or item.get("currency") or "USD").upper()
+    raw_id = str(item.get("transaction_id") or item.get("id") or "").strip()
+    if raw_id:
+        tx_id = raw_id
+    else:
+        digest = hashlib.sha256(
+            f"{posted_date.isoformat()}|{account}|{currency}|{amount}|{payee}|{narration}".encode()
+        ).hexdigest()[:16]
+        base_id = f"plaid-{digest}"
+        count = seen_fallbacks.get(base_id, 0)
+        seen_fallbacks[base_id] = count + 1
+        tx_id = base_id if count == 0 else f"{base_id}-{count}"
     status: TxStatus = "pending" if item.get("pending") is True else "posted"
     pending_id_raw = item.get("pending_transaction_id")
     pending_tx_id = str(pending_id_raw) if pending_id_raw else None
@@ -86,17 +101,32 @@ def parse_plaid_payload(payload: dict[str, Any]) -> tuple[list[Transaction], fro
 
     # Apply modified overrides over added records sharing transaction_id.
     dedup: dict[str, Transaction] = {}
+    seen_fallbacks: dict[str, int] = {}
     for item in raw_items:
-        tx = _item_to_transaction(item, account_map)
+        tx = _item_to_transaction(item, account_map, seen_fallbacks)
         dedup[tx.tx_id] = tx
     return list(dedup.values()), removed_ids
 
 
-def load_plaid_transactions(path: Path) -> list[Transaction]:
+def load_plaid_transactions(
+    path: Path,
+    *,
+    pending_window_days: int = 4,
+    account_aliases: dict[str, str] | None = None,
+    merchant_aliases: dict[str, str] | None = None,
+) -> list[Transaction]:
     """Load and reconcile transactions from a Plaid JSON file."""
     payload = json.loads(read_bounded_text(path))
     txs, removed = parse_plaid_payload(payload)
-    return list(reconcile_transactions(txs, removed_ids=removed).transactions)
+    return list(
+        reconcile_transactions(
+            txs,
+            removed_ids=removed,
+            pending_window_days=pending_window_days,
+            account_aliases=account_aliases,
+            merchant_aliases=merchant_aliases,
+        ).transactions
+    )
 
 
 class PlaidAdapter:

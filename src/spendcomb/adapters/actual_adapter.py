@@ -80,7 +80,7 @@ def _parse_actual_date(raw: int | str) -> datetime.date:
 
 
 def _read_sqlite(db_path: Path, currency: str) -> list[Transaction]:
-    uri = f"file:{db_path.resolve().as_posix()}?mode=ro&immutable=1"
+    uri = f"{db_path.resolve().as_uri()}?mode=ro"
     conn = sqlite3.connect(uri, uri=True)
     try:
         conn.execute("PRAGMA trusted_schema = OFF")

@@ -458,8 +458,13 @@ def test_actual_sqlite_and_zip_guards(tmp_path: Path) -> None:
 def test_adapters_dispatch_and_error_coverage(tmp_path: Path) -> None:
     # Auto-detect URL -> simplefin, .json dispatch for all formats.
     assert detect_format("https://beta-bridge.simplefin.org/simplefin") == "simplefin"
-    assert detect_format(tmp_path / "x.bean") == "beancount"
     assert detect_format(tmp_path / "x.journal") == "hledger"
+    with pytest.raises(ConfigurationError):
+        detect_format(tmp_path / "x.bean")
+    bad_arr = tmp_path / "bad_arr.json"
+    bad_arr.write_text(json.dumps([{"not": "hledger"}]), encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        detect_format(bad_arr)
     bad_json = tmp_path / "weird.json"
     bad_json.write_text(json.dumps({"unrelated": 1}), encoding="utf-8")
     with pytest.raises(ConfigurationError):
@@ -636,3 +641,121 @@ def test_pr3_review_fixes_pagination_sgml_eof_query_and_hledger_args(tmp_path: P
         assert load_hledger_transactions(journal) == []
         called_args = run_mock.call_args.args[0]
         assert called_args[1] == f"--file={journal.resolve()}"
+
+
+def test_cubic_regressions_across_adapters(tmp_path: Path) -> None:
+    # 1. BOM-prefixed CSV loads cleanly.
+    bom_csv = tmp_path / "bom.csv"
+    bom_csv.write_bytes("\ufeffdate,payee,amount\n2026-12-01,Bakery,7.50\n".encode())
+    assert load_csv_transactions(bom_csv)[0].payee == "Bakery"
+
+    # 2. Multi-account OFX XML keeps CURDEF/ACCTID scoped per statement + nested PAYEE/NAME.
+    multi_ofx = tmp_path / "multi.qfx"
+    multi_ofx.write_text(
+        "<OFX><BANKMSGSRSV1>"
+        "<STMTTRNRS><STMTRS><CURDEF>USD<BANKACCTFROM><ACCTID>101</ACCTID></BANKACCTFROM>"
+        "<BANKTRANLIST><STMTTRN><DTPOSTED>20261201</DTPOSTED><TRNAMT>-10.00</TRNAMT>"
+        "<PAYEE><NAME>NestedCorp</NAME></PAYEE></STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS>"
+        "<STMTTRNRS><STMTRS><CURDEF>EUR<BANKACCTFROM><ACCTID>202</ACCTID></BANKACCTFROM>"
+        "<BANKTRANLIST><STMTTRN><DTPOSTED>20261202</DTPOSTED><TRNAMT>-20.00</TRNAMT>"
+        "<NAME>EuroShop</NAME></STMTTRN></BANKTRANLIST></STMTRS></STMTTRNRS>"
+        "</BANKMSGSRSV1></OFX>".replace("<CURDEF>USD", "<CURDEF>USD</CURDEF>").replace(
+            "<CURDEF>EUR", "<CURDEF>EUR</CURDEF>"
+        ),
+        encoding="utf-8",
+    )
+    multi_txs = load_ofx_transactions(multi_ofx)
+    assert [(t.account, t.currency, t.payee) for t in multi_txs] == [
+        ("OFX:101", "USD", "NestedCorp"),
+        ("OFX:202", "EUR", "EuroShop"),
+    ]
+
+    # 3. Plaid missing IDs get distinct collision-safe IDs & respect window=0.
+    p_missing = tmp_path / "plaid_noid.json"
+    p_missing.write_text(
+        json.dumps(
+            {
+                "transactions": [
+                    {"account_id": "a", "date": "2026-12-01", "name": "Cafe", "amount": 5.0},
+                    {"account_id": "a", "date": "2026-12-01", "name": "Cafe", "amount": 5.0},
+                    {
+                        "transaction_id": "p_pend",
+                        "account_id": "a",
+                        "date": "2026-12-01",
+                        "name": "Gym",
+                        "amount": 25.0,
+                        "pending": True,
+                    },
+                    {
+                        "transaction_id": "p_post",
+                        "account_id": "a",
+                        "date": "2026-12-03",
+                        "name": "Gym",
+                        "amount": 25.0,
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_plaid_transactions(p_missing, pending_window_days=0)
+    assert len(loaded) == 4
+    assert len({t.tx_id for t in loaded}) == 4
+
+    # 4. SimpleFIN reads `transacted` when `posted` is 0.
+    from spendcomb.adapters.simplefin import parse_simplefin_payload
+
+    sf_txs = parse_simplefin_payload(
+        {
+            "accounts": [
+                {
+                    "name": "Card",
+                    "currency": "USD",
+                    "transactions": [
+                        {
+                            "id": "t1",
+                            "posted": 0,
+                            "transacted": 1733097600,
+                            "amount": "-3.50",
+                            "payee": "Bus",
+                        }
+                    ],
+                }
+            ]
+        }
+    )
+    assert sf_txs[0].status == "pending" and sf_txs[0].amount == Decimal("3.50")
+
+    # 5. Firefly skips ordinary income deposits while keeping expense-account deposits/refunds.
+    from spendcomb.adapters.firefly_adapter import parse_firefly_payload
+
+    ff_txs = parse_firefly_payload(
+        {
+            "data": [
+                {
+                    "id": "g9",
+                    "attributes": {
+                        "transactions": [
+                            {
+                                "transaction_journal_id": "inc1",
+                                "type": "deposit",
+                                "source_type": "Revenue account",
+                                "date": "2026-12-01",
+                                "amount": "1000.00",
+                            },
+                            {
+                                "transaction_journal_id": "ref1",
+                                "type": "deposit",
+                                "source_type": "Expense account",
+                                "date": "2026-12-02",
+                                "amount": "12.00",
+                                "source_name": "Shop",
+                                "destination_name": "CardA",
+                            },
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+    assert [t.tx_id for t in ff_txs] == ["ref1"]

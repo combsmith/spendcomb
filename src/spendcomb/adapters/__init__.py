@@ -21,9 +21,9 @@ from spendcomb.models import Transaction
 
 def _sniff_json_format(payload: Any) -> str:
     if isinstance(payload, list):
-        if payload and isinstance(payload[0], dict) and "tpostings" in payload[0]:
+        if len(payload) == 0 or (isinstance(payload[0], dict) and "tpostings" in payload[0]):
             return "hledger"
-        return "hledger"
+        raise ConfigurationError("Unrecognized JSON array format")
     if not isinstance(payload, dict):
         raise ConfigurationError("Cannot detect JSON adapter format")
     if "data" in payload and isinstance(payload["data"], list):
@@ -55,8 +55,6 @@ def detect_format(target: Path | str) -> str:
         ".sqlite": "actual",
         ".db": "actual",
         ".zip": "actual",
-        ".bean": "beancount",
-        ".beancount": "beancount",
         ".journal": "hledger",
         ".hledger": "hledger",
     }
@@ -68,7 +66,7 @@ def detect_format(target: Path | str) -> str:
 
 
 def load_transactions_auto(
-    target: Path | str,
+    target: Path,
     *,
     fmt: str = "auto",
     config: SpendCombConfig | None = None,
@@ -76,23 +74,27 @@ def load_transactions_auto(
     """Load normalized transactions using explicit or auto-detected adapter format."""
     cfg = config or SpendCombConfig()
     resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
-    path = Path(target)
     if resolved_fmt == "csv":
-        return resolved_fmt, load_csv_transactions(path)
+        return resolved_fmt, load_csv_transactions(target)
     if resolved_fmt == "ofx":
-        return resolved_fmt, load_ofx_transactions(path)
+        return resolved_fmt, load_ofx_transactions(target)
     if resolved_fmt == "plaid":
-        return resolved_fmt, load_plaid_transactions(path)
+        return resolved_fmt, load_plaid_transactions(
+            target,
+            pending_window_days=cfg.pending_match_window_days,
+            account_aliases=cfg.account_aliases or None,
+            merchant_aliases=cfg.merchant_aliases or None,
+        )
     if resolved_fmt == "simplefin":
         return resolved_fmt, load_simplefin_transactions(
             target, allow_local_targets=cfg.allow_local_targets
         )
     if resolved_fmt == "hledger":
-        return resolved_fmt, load_hledger_transactions(path)
+        return resolved_fmt, load_hledger_transactions(target)
     if resolved_fmt == "firefly":
-        return resolved_fmt, load_firefly_transactions(path)
+        return resolved_fmt, load_firefly_transactions(target)
     if resolved_fmt == "actual":
-        return resolved_fmt, load_actual_transactions(path)
+        return resolved_fmt, load_actual_transactions(target)
     raise ConfigurationError(f"Unsupported adapter format: {resolved_fmt!r}")
 
 

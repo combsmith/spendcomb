@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import cast
 
 from spendcomb import __version__
-from spendcomb.adapters import load_transactions_auto
+from spendcomb.adapters import load_simplefin_transactions, load_transactions_auto
 from spendcomb.config import load_config
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
@@ -137,12 +137,14 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
         return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
     if not args.target:
         raise SpendCombError("Provide a target path/URL or pass --sandbox")
-    target: str | Path = (
-        args.target
-        if str(args.target).startswith(("https://", "http://"))
-        else _sanitize_cli_path(args.target)
-    )
-    _, txs = load_transactions_auto(target, fmt=args.fmt, config=cfg)
+    raw_target = str(args.target)
+    if raw_target.startswith(("https://", "http://")):
+        if args.fmt not in ("auto", "simplefin"):
+            raise ConfigurationError("URL targets are only supported for --format simplefin")
+        txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
+    else:
+        safe_target = _sanitize_cli_path(raw_target)
+        _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
     store = StateStore.load(state_path) if state_path is not None else StateStore()
     as_of = _parse_iso_or_today(args.as_of)
     return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
@@ -268,8 +270,9 @@ def _write_text_output(
 
 
 def _emit_scan_command(args: argparse.Namespace, result: ScanResult) -> int:
+    state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     if args.html is not None:
-        write_html_report(result, _sanitize_cli_path(args.html))
+        write_html_report(result, _sanitize_cli_path(args.html), state_path=state_path)
     findings = _filter_findings(args, result)
     if args.as_json:
         payload = scan_result_to_dict(result)

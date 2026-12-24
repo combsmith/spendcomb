@@ -167,6 +167,10 @@ _HTML_TEMPLATE = """<!doctype html>
     kpiGrid.appendChild(card);
   });
 
+  function shQuote(val) {
+    return "'" + String(val).replace(/'/g, "'\\''") + "'";
+  }
+
   function renderFindings() {
     const tbody = document.getElementById("findings-body");
     tbody.replaceChildren();
@@ -200,7 +204,10 @@ _HTML_TEMPLATE = """<!doctype html>
       tr.appendChild(el("td", "", f.detail));
       const tdCmd = el("td");
       if (f.tx_id) {
-        tdCmd.appendChild(el("code", "", "spendcomb verdict set " + f.tx_id + " legit --write"));
+        const stateArg = data.state_path ? " --state " + shQuote(data.state_path) : "";
+        const cmd =
+          "spendcomb verdict set --write" + stateArg + " -- " + shQuote(f.tx_id) + " legit";
+        tdCmd.appendChild(el("code", "", cmd));
       } else {
         tdCmd.appendChild(el("span", "muted", "—"));
       }
@@ -247,10 +254,15 @@ def _safe_json_for_script(payload: dict[str, Any]) -> str:
     )
 
 
-def scan_result_to_dict(result: ScanResult) -> dict[str, Any]:
+def scan_result_to_dict(
+    result: ScanResult,
+    *,
+    state_path: Path | None = None,
+) -> dict[str, Any]:
     """Convert a ScanResult dataclass into a JSON-serializable Decimal-string dict."""
     return {
         "disclaimer": DISCLAIMER,
+        "state_path": str(state_path) if state_path is not None else None,
         "as_of_date": result.as_of_date.isoformat(),
         "transactions_scanned": result.transactions_scanned,
         "annualized_burn_by_currency": [
@@ -295,14 +307,19 @@ def scan_result_to_dict(result: ScanResult) -> dict[str, Any]:
     }
 
 
-def render_html_report(result: ScanResult) -> str:
+def render_html_report(result: ScanResult, *, state_path: Path | None = None) -> str:
     """Render a standalone read-only HTML report string for result."""
-    embedded = _safe_json_for_script(scan_result_to_dict(result))
-    return _HTML_TEMPLATE.replace("__DATA_JSON__", embedded).replace("__DISCLAIMER__", DISCLAIMER)
+    embedded = _safe_json_for_script(scan_result_to_dict(result, state_path=state_path))
+    return _HTML_TEMPLATE.replace("__DISCLAIMER__", DISCLAIMER).replace("__DATA_JSON__", embedded)
 
 
-def write_html_report(result: ScanResult, output_path: Path) -> Path:
+def write_html_report(
+    result: ScanResult,
+    output_path: Path,
+    *,
+    state_path: Path | None = None,
+) -> Path:
     """Write a standalone read-only HTML report atomically via PinnedDir."""
-    html = render_html_report(result)
+    html = render_html_report(result, state_path=state_path)
     with PinnedDir(output_path.parent, create=True) as pdir:
         return pdir.write_atomic(output_path.name, lambda h: h.write(html), mode=0o600)

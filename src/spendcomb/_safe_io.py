@@ -73,31 +73,17 @@ def max_archive_bytes() -> int:
 
 
 def read_bounded_bytes(path: Path, limit: int | None = None) -> bytes:
-    """Read a regular file up to limit bytes without exceeding memory cap."""
-    cap = max_document_bytes() if limit is None else limit
-    flags = os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK
-    fd = os.open(str(path), flags)
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise InputLimitError(f"Refusing non-regular file: {path}")
-        if _O_NONBLOCK:
-            os.set_blocking(fd, True)
-        if st.st_size > cap:
-            raise InputLimitError(f"{path} exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
-        chunks: list[bytes] = []
-        total = 0
-        while True:
-            chunk = os.read(fd, min(65536, cap - total + 1))
-            if not chunk:
-                break
-            total += len(chunk)
-            if total > cap:
-                raise InputLimitError(f"{path} exceeds {cap} bytes ({MAX_DOCUMENT_BYTES_ENV})")
-            chunks.append(chunk)
-        return b"".join(chunks)
-    finally:
-        os.close(fd)
+    """Read a regular file up to limit bytes via PinnedDir parent-FD confinement."""
+    raw = str(path)
+    if not raw or "\x00" in raw or ".." in path.parts:
+        raise InputLimitError(f"Unsafe file path: {path!r}")
+    abs_path = Path(os.path.abspath(raw))
+    if os.path.islink(abs_path):
+        raise InputLimitError(f"Refusing symlink file: {path}")
+    if not abs_path.name:
+        raise InputLimitError(f"Refusing directory root: {path}")
+    with PinnedDir(abs_path.parent) as pdir:
+        return pdir.open_bytes(abs_path.name, limit=limit)
 
 
 def read_bounded_text(path: Path, limit: int | None = None) -> str:
