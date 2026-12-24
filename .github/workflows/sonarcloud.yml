@@ -1,30 +1,5 @@
-# ─────────────────────────────────────────────────────────────────────────────
-# SOURCE OF TRUTH: combsmith/.github/standards/workflows/sonarcloud.yml
-# Standard:        combsmith/.github/standards/ci-standards.md#3-sonarcloud-analysis
-#
-# ADOPTING THIS WORKFLOW:
-#   1. This ships verbatim into repos created from combsmith/repo-template.
-#   2. The project key and organization are derived from the repo at run time
-#      (<owner>_<name> / <owner>) via `args:` on both scan steps, so a new repo
-#      needs no per-repo edit — add the SONAR_TOKEN repo secret and it scans into
-#      its own SonarCloud project (auto-provisioned on the first scan).
-#      sonar-project.properties carries only stack-agnostic sources/exclusions.
-#      If the repo is renamed, update the key on the existing SonarCloud project
-#      (Administration → Update Key) so its history follows the new name.
-#   3. The job name `SonarCloud` is the required status check — keep it.
-#   4. The scan is guarded on SONAR_TOKEN, so the job is a green no-op until the
-#      secret is set — a fresh repo is not blocked on day 0.
-#
-# CONVENTIONS (enforced by the standard):
-#   • permissions: {} at top, least-privilege per job (contents + pull-requests: read)
-#   • triggers: push + pull_request to main; checkout with fetch-depth: 0
-#   • first scan is continue-on-error with a single retry (SonarCloud's analysis
-#     endpoint is occasionally flaky)
-#   • SHA-pin every third-party action (never a tag/branch)
-#   • both scan steps pass the derived -Dsonar.projectKey / -Dsonar.organization
-#     (a hard-coded key would make every repo cut from the template scan into
-#     the template's project and fail PR analysis with an unknown PR key)
-# ─────────────────────────────────────────────────────────────────────────────
+# SonarCloud Analysis — two-job secret-isolated pattern (#1392)
+# Standard: https://github.com/combsmith/.github/blob/main/standards/ci-standards.md#3-sonarcloud-analysis-sonarcloudyml
 name: SonarCloud Analysis
 
 on:
@@ -32,30 +7,97 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  merge_group:
 
 permissions: {}
 
 jobs:
+  # Runs repository Python tests with NO secrets so SONAR_TOKEN never shares a
+  # job with code from the revision under test (#1392).
+  coverage:
+    name: SonarCloud coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install hash-locked CI dependencies (with retry)
+        run: |
+          for attempt in 1 2 3; do
+            if python -m pip install --require-hashes --only-binary :all: -r requirements/ci/requirements.txt; then
+              python -m pip install --no-deps --no-build-isolation -e . && exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep $(( attempt * 15 ))
+          done
+          echo "::error::pip install failed after 3 attempts" >&2
+          exit 1
+
+      - name: Generate coverage.xml
+        env:
+          COVERAGE_XML: ${{ runner.temp }}/sonar-coverage/coverage.xml
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "${COVERAGE_XML}")"
+          python -m pytest -q --cov --cov-report="xml:${COVERAGE_XML}"
+
+      - name: Upload coverage report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonar-coverage
+          path: ${{ runner.temp }}/sonar-coverage/coverage.xml
+          if-no-files-found: error
+          retention-days: 1
+
   sonarcloud:
     name: SonarCloud
+    needs: coverage
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read
     env:
       SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
     steps:
+      - name: Require a successful coverage job
+        if: ${{ needs.coverage.result != 'success' }}
+        env:
+          COVERAGE_RESULT: ${{ needs.coverage.result }}
+        run: |
+          echo "::error::Coverage job finished with '${COVERAGE_RESULT}'."
+          exit 1
+
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Download coverage report
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: sonar-coverage
+          path: .
+
       - name: Set up JDK 21
         id: setup_java
+        if: env.SONAR_TOKEN != ''
         uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: "21"
+
       - name: SonarCloud Scan
         id: sonar
         if: env.SONAR_TOKEN != ''
@@ -65,9 +107,11 @@ jobs:
             -Dsonar.projectKey=${{ github.repository_owner }}_${{ github.event.repository.name }}
             -Dsonar.organization=${{ github.repository_owner }}
         continue-on-error: true
+
       - name: Wait before SonarCloud retry
         if: env.SONAR_TOKEN != '' && steps.sonar.outcome == 'failure'
         run: sleep 30
+
       - name: SonarCloud Scan (retry)
         if: env.SONAR_TOKEN != '' && steps.sonar.outcome == 'failure'
         uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0

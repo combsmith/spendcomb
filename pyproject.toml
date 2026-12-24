@@ -1,0 +1,151 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spendcomb"
+version = "0.0.1"
+description = "Offline-first, ledger-agnostic subscription-creep, price-hike, zombie-renewal, and anomaly watchdog for Beancount/Fava, hledger, Firefly III, Actual Budget, Plaid, SimpleFIN, and CSV/OFX exports."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+    { name = "Don Petry" },
+]
+keywords = [
+    "spendcomb",
+    "personal-finance",
+    "subscriptions",
+    "anomaly-detection",
+    "beancount",
+    "fava",
+    "hledger",
+    "firefly-iii",
+    "actual-budget",
+    "plaid",
+    "simplefin",
+    "mcp",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: End Users/Desktop",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.optional-dependencies]
+actual = []
+beancount = [
+    "beancount>=3.0.0",
+]
+fava = [
+    "beancount>=3.0.0",
+    "fava>=1.28",
+]
+mcp = [
+    "mcp>=1.23.0",
+]
+ml = [
+    "pyod>=2.0.0; python_version < '3.14'",
+]
+test = [
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "coverage>=7.0",
+    "hypothesis>=6.100",
+    "packaging>=23.0",
+    "ruff>=0.8.0",
+    "mypy>=1.11.0",
+    "types-PyYAML>=6.0",
+]
+build = [
+    "build>=1.0",
+    "twine>=5.0",
+]
+mutation = [
+    "mutmut==3.8.1",
+    "pytest>=8.0,<10",
+]
+dev = [
+    "beancount>=3.0.0",
+    "fava>=1.28",
+    "mcp>=1.23.0",
+    "pytest>=8.0",
+    "pytest-cov>=5.0",
+    "coverage>=7.0",
+    "hypothesis>=6.100",
+    "packaging>=23.0",
+    "ruff>=0.8.0",
+    "mypy>=1.11.0",
+    "types-PyYAML>=6.0",
+    "build>=1.0",
+    "twine>=5.0",
+]
+all = [
+    "beancount>=3.0.0",
+    "fava>=1.28",
+    "mcp>=1.23.0",
+    "pyod>=2.0.0; python_version < '3.14'",
+]
+
+[project.scripts]
+spendcomb = "spendcomb.cli:main"
+spendcomb-mcp = "spendcomb.mcp_server:main"
+
+[project.urls]
+Homepage = "https://spendcomb.combsmith.com"
+"Commercial Support" = "https://combsmith.com"
+Documentation = "https://github.com/combsmith/spendcomb#readme"
+Changelog = "https://github.com/combsmith/spendcomb/blob/main/CHANGELOG.md"
+Issues = "https://github.com/combsmith/spendcomb/issues"
+Discussions = "https://github.com/combsmith/spendcomb/discussions"
+Repository = "https://github.com/combsmith/spendcomb.git"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["spendcomb*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-v -ra"
+
+[tool.coverage.run]
+branch = true
+source = ["src/spendcomb"]
+relative_files = true
+omit = ["tests/*", "scripts/*"]
+
+[tool.coverage.report]
+precision = 2
+show_missing = true
+skip_covered = false
+exclude_also = [
+    "if __name__ == .__main__.:",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+extend-exclude = [".github/instructions", "_bmad-output"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "S"]
+ignore = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src/spendcomb"]
+
+[tool.mutmut]
+paths_to_mutate = ["src/spendcomb/"]
+tests_dir = ["tests/"]

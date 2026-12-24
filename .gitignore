@@ -419,3 +419,25 @@ coverage/
 
 # Logs
 *.log
+
+# Python / SpendComb (L2)
+__pycache__/
+*.py[cod]
+*$py.class
+build/
+dist/
+*.egg-info/
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+mutants/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+# Runtime local state & lock files (never commit personal finance state)
+state.yaml
+spendcomb-state.yaml
+.spendcomb.lock
