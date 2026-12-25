@@ -6,6 +6,7 @@ import argparse
 import datetime
 import json
 import os
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
@@ -16,7 +17,6 @@ from typing import cast
 import yaml
 
 from spendcomb import __version__
-from spendcomb._safe_io import PinnedDir
 from spendcomb.adapters import (
     BeancountAdapter,
     load_simplefin_transactions,
@@ -200,9 +200,11 @@ def _sanitize_cli_path(raw: str | Path) -> Path:
         for part in parts[1:]:
             cur = cur / part
             if _is_darwin_system_symlink(cur):
+                cur = Path(os.path.realpath(cur))
                 continue
             if os.path.islink(cur):
                 raise ConfigurationError(f"Refusing symlink path: {raw!r}")
+        return cur
     return abs_candidate
 
 
@@ -439,11 +441,21 @@ def _ensure_canceled_rule(
         matched_tx.account if matched_tx is not None else "Liabilities:Default"
     )
     currency = (args.currency or (matched_tx.currency if matched_tx is not None else "USD")).upper()
-    merchant_match = args.merchant_key or (
-        normalize_merchant(matched_tx.payee, matched_tx.narration, cfg.merchant_aliases)
-        if matched_tx is not None
-        else slug
-    )
+    if args.merchant_key:
+        try:
+            re.compile(args.merchant_key, re.IGNORECASE)
+        except re.error as exc:
+            raise ConfigurationError(
+                f"--merchant-key is not a valid regex: {args.merchant_key!r}"
+            ) from exc
+        merchant_match = args.merchant_key
+    else:
+        derived_key = (
+            normalize_merchant(matched_tx.payee, matched_tx.narration, cfg.merchant_aliases)
+            if matched_tx is not None
+            else slug
+        )
+        merchant_match = re.escape(derived_key)
     store.subscriptions[slug] = SubscriptionRule(
         slug=slug,
         merchant_match=merchant_match,
@@ -488,18 +500,18 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         canceled_at=canceled_at if args.verdict == "cancel" else None,
         note=args.note,
     )
-    # Pre-validate state directory before mutating the Beancount ledger.
-    with PinnedDir(state_path.parent, create=True):
-        pass
-    bean_note = ""
-    if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
-        annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
-        bean_note = (
-            " (beancount updated)"
-            if annotated
-            else " (beancount unchanged; stored in state.yaml only)"
-        )
-    store.save(state_path)
+    # Stage and fsync state.yaml before mutating the Beancount ledger so an
+    # unwritable state directory cannot leave the ledger updated without state.
+    with store.staged_save(state_path) as commit_state:
+        bean_note = ""
+        if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
+            annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
+            bean_note = (
+                " (beancount updated)"
+                if annotated
+                else " (beancount unchanged; stored in state.yaml only)"
+            )
+        commit_state()
     sys.stdout.write(
         f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}{bean_note}.\n"
     )

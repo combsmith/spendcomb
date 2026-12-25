@@ -493,3 +493,155 @@ def test_cli_filtered_html_and_clean_error_exits(
 
     assert cli.main(["scan", "--sandbox", "--lookback-days", "0"]) == 1
     assert "Error:" in capsys.readouterr().err
+
+
+def test_sanitize_cli_path_expands_darwin_system_symlink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate macOS top-level alias pointing to /private/<name> without touching /tmp literal.
+    import os
+
+    alias = Path(os.sep) / "aliasdir"
+    orig_realpath = os.path.realpath
+    orig_islink = os.path.islink
+
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        os.path,
+        "islink",
+        lambda p: True if Path(p) == alias else orig_islink(p),
+    )
+    monkeypatch.setattr(
+        os.path,
+        "realpath",
+        lambda p: f"{os.sep}private{os.sep}aliasdir" if Path(p) == alias else orig_realpath(p),
+    )
+    resolved = cli._sanitize_cli_path(alias / "input.csv")
+    assert resolved == Path(os.sep) / "private" / "aliasdir" / "input.csv"
+
+
+def test_cli_verdict_cancel_validates_merchant_key_and_escapes_derived(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from spendcomb.state import StateStore
+
+    # Invalid regex in --merchant-key must fail cleanly with exit 1.
+    state_bad = tmp_path / "bad_re.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-RE",
+                "cancel",
+                "--subscription-slug",
+                "bad-re",
+                "--expected-amount",
+                "10.00",
+                "--merchant-key",
+                "[unclosed",
+                "--state",
+                str(state_bad),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert "regex" in capsys.readouterr().err.lower()
+    assert not state_bad.exists()
+
+    # Derived slug containing regex metacharacters must be escaped via re.escape.
+    state_esc = tmp_path / "esc.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-ESC",
+                "cancel",
+                "--subscription-slug",
+                "app[plus]+",
+                "--expected-amount",
+                "12.00",
+                "--state",
+                str(state_esc),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    rule = StateStore.load(state_esc).subscriptions["app[plus]+"]
+    assert rule.merchant_match == r"app\[plus\]\+"
+
+
+def test_cli_verdict_does_not_mutate_beancount_if_state_dir_unwritable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses 0o555 directory permissions")
+    from spendcomb.adapters import BeancountAdapter
+
+    bean = tmp_path / "ledger.bean"
+    bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:Card USD\n"
+        "2026-01-01 open Expenses:Shop USD\n"
+        '2026-11-01 * "Shop" "Purchase"\n'
+        "  Expenses:Shop  25.00 USD\n"
+        "  Liabilities:Card  -25.00 USD\n",
+        encoding="utf-8",
+    )
+    orig_bean = bean.read_text(encoding="utf-8")
+    tx_id = BeancountAdapter(bean).load_transactions()[0].tx_id
+
+    ro_dir = tmp_path / "ro_state"
+    ro_dir.mkdir(mode=0o555)
+    try:
+        rc = cli.main(
+            [
+                "verdict",
+                "set",
+                tx_id,
+                "fraud",
+                "--target",
+                str(bean),
+                "--state",
+                str(ro_dir / "state.yaml"),
+                "--write",
+            ]
+        )
+        assert rc == 1
+        assert "Error:" in capsys.readouterr().err
+        assert bean.read_text(encoding="utf-8") == orig_bean
+    finally:
+        ro_dir.chmod(0o700)
+
+
+def test_html_report_rejects_control_chars_in_state_path() -> None:
+    from spendcomb.exceptions import ConfigurationError
+
+    result = ScanResult(as_of_date=datetime.date(2026, 12, 23), transactions_scanned=0)
+    with pytest.raises(ConfigurationError, match="control"):
+        render_html_report(result, state_path=Path("review\nstate.yaml"))
+
+
+def test_legacy_state_empty_currency_raises_configuration_error(tmp_path: Path) -> None:
+    from spendcomb.exceptions import ConfigurationError
+    from spendcomb.state import StateStore
+
+    legacy = tmp_path / "legacy.yaml"
+    legacy.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: broken-sub\n"
+        "    merchant_match: broken\n"
+        "    account: Liabilities:Card\n"
+        '    currency: ""\n'
+        "    cadence: monthly\n"
+        '    expected_amount: "9.99"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="broken-sub"):
+        StateStore.load(legacy)

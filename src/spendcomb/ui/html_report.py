@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 from spendcomb._safe_io import PinnedDir
+from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import ScanResult
 
 DISCLAIMER = "Software Utility Only — Not Financial, Tax, Accounting, or Legal Advice"
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029\u202a-\u202e\u2066-\u2069]")
 
 _HTML_TEMPLATE = r"""<!doctype html>
 <html lang="en">
@@ -167,6 +170,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
     kpiGrid.appendChild(card);
   });
 
+  const controlCharRe = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+  const unsafeStatePath = Boolean(data.state_path && controlCharRe.test(String(data.state_path)));
+
   function shQuote(val) {
     return (
       "'" +
@@ -209,7 +215,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
       tr.appendChild(el("td", "", f.amount + " " + f.currency));
       tr.appendChild(el("td", "", f.detail));
       const tdCmd = el("td");
-      if (f.tx_id) {
+      if (f.tx_id && unsafeStatePath) {
+        tdCmd.appendChild(
+          el("span", "muted", "— (state path contains control characters)")
+        );
+      } else if (f.tx_id) {
         const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
         const fpArg = f.fingerprint ? " --fingerprint=" + shQuote(f.fingerprint) : "";
         const cmd =
@@ -322,6 +332,10 @@ def scan_result_to_dict(
 
 def render_html_report(result: ScanResult, *, state_path: Path | None = None) -> str:
     """Render a standalone read-only HTML report string for result."""
+    if state_path is not None and _CONTROL_CHAR_RE.search(str(state_path)):
+        raise ConfigurationError(
+            "state_path contains control characters and cannot be safely rendered in shell commands"
+        )
     embedded = _safe_json_for_script(scan_result_to_dict(result, state_path=state_path))
     return _HTML_TEMPLATE.replace("__DISCLAIMER__", DISCLAIMER).replace("__DATA_JSON__", embedded)
 
