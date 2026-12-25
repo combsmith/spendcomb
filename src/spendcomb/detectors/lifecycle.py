@@ -3,12 +3,26 @@
 from __future__ import annotations
 
 import datetime
-import re
 from collections.abc import Sequence
 from decimal import Decimal
 
-from spendcomb.models import Finding, SubscriptionRule, SubscriptionSeries, Transaction
-from spendcomb.normalize import normalize_merchant
+from spendcomb.models import (
+    CADENCE_MAX_AGE_DAYS,
+    Finding,
+    SubscriptionRule,
+    SubscriptionSeries,
+    Transaction,
+)
+from spendcomb.normalize import merchant_pattern_matches, normalize_merchant
+
+_CADENCE_PERIOD_DAYS: dict[str, int] = {
+    "weekly": 7,
+    "biweekly": 14,
+    "monthly": 31,
+    "quarterly": 92,
+    "semiannual": 183,
+    "annual": 366,
+}
 
 
 def _rule_matches_tx(
@@ -19,7 +33,7 @@ def _rule_matches_tx(
     if tx.account != rule.account or tx.currency != rule.currency:
         return False
     mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
-    return bool(re.search(rule.merchant_match, mkey, re.IGNORECASE))
+    return merchant_pattern_matches(rule.merchant_match, mkey)
 
 
 def detect_zombie_renewals(
@@ -66,7 +80,15 @@ def _matching_refund_received(
     if rule.expected_refund is None:
         return True
     total_credit = Decimal("0.00")
-    start = rule.canceled_at or datetime.date.min
+    start = (
+        rule.refund_requested_at
+        or rule.canceled_at
+        or (
+            rule.refund_due_by - datetime.timedelta(days=90)
+            if rule.refund_due_by is not None
+            else datetime.date.min
+        )
+    )
     for tx in transactions:
         if tx.amount >= Decimal("0") or tx.posted_date < start:
             continue
@@ -160,41 +182,82 @@ def detect_trial_conversions(
     return findings
 
 
+def _pair_overlaps(a: SubscriptionSeries, b: SubscriptionSeries) -> bool:
+    if a.account == b.account:
+        return False
+    if not a.dates and not b.dates and a.cadence == b.cadence:
+        return abs((a.last_date - b.last_date).days) <= _CADENCE_PERIOD_DAYS.get(a.cadence, 366)
+    span_a = CADENCE_MAX_AGE_DAYS.get(a.cadence, 380)
+    span_b = CADENCE_MAX_AGE_DAYS.get(b.cadence, 380)
+    start_a = a.dates[0] if a.dates else (a.last_date - datetime.timedelta(days=span_a))
+    start_b = b.dates[0] if b.dates else (b.last_date - datetime.timedelta(days=span_b))
+    if a.cadence == b.cadence:
+        end_a, end_b = a.last_date, b.last_date
+    else:
+        end_a = a.last_date + datetime.timedelta(days=_CADENCE_PERIOD_DAYS.get(a.cadence, 31))
+        end_b = b.last_date + datetime.timedelta(days=_CADENCE_PERIOD_DAYS.get(b.cadence, 31))
+    return start_a <= end_b and start_b <= end_a
+
+
+def _overlapping_cliques(items: Sequence[SubscriptionSeries]) -> list[list[SubscriptionSeries]]:
+    ordered = sorted(items, key=lambda s: (s.last_date, s.account), reverse=True)
+    seen: set[tuple[tuple[str, datetime.date], ...]] = set()
+    cliques: list[list[SubscriptionSeries]] = []
+    for anchor in ordered:
+        clique = [anchor]
+        accounts = {anchor.account}
+        for cand in ordered:
+            if cand.account in accounts:
+                continue
+            if all(_pair_overlaps(cand, member) for member in clique):
+                clique.append(cand)
+                accounts.add(cand.account)
+        if len(clique) < 2:
+            continue
+        key = tuple(sorted((s.account, s.last_date) for s in clique))
+        if key not in seen:
+            seen.add(key)
+            cliques.append(clique)
+    return cliques
+
+
 def detect_duplicate_subscriptions(
     series_list: Sequence[SubscriptionSeries],
     rules: Sequence[SubscriptionRule],
 ) -> list[Finding]:
     """Flag identical (merchant, currency) active subscriptions across distinct accounts."""
-    canceled_keys = {
-        (r.account, r.currency, r.slug.lower()) for r in rules if r.status == "canceled"
-    }
+    canceled_rules = [r for r in rules if r.status == "canceled"]
     by_merchant: dict[tuple[str, str], list[SubscriptionSeries]] = {}
     for series in series_list:
-        if (series.account, series.currency, series.merchant_key.lower()) in canceled_keys:
+        if any(
+            r.account == series.account
+            and r.currency == series.currency
+            and merchant_pattern_matches(r.merchant_match, series.merchant_key)
+            for r in canceled_rules
+        ):
             continue
         by_merchant.setdefault((series.merchant_key, series.currency), []).append(series)
 
     findings: list[Finding] = []
     for (mkey, currency), items in sorted(by_merchant.items()):
-        accounts = sorted({item.account for item in items})
-        if len(accounts) < 2:
-            continue
-        latest = max(items, key=lambda s: s.last_date)
-        total = sum((item.annualized_run_rate for item in items), Decimal("0.00"))
-        findings.append(
-            Finding(
-                rule_id="duplicate_subscription",
-                severity="medium",
-                title=f"Overlapping subscription across accounts: {mkey}",
-                detail=(
-                    f"{mkey} ({currency}) appears active on {len(accounts)} accounts "
-                    f"({', '.join(accounts)}); combined annualized burn {total} {currency}."
-                ),
-                account=latest.account,
-                currency=currency,
-                amount=total,
-                event_date=latest.last_date,
-                merchant_key=mkey,
+        for clique in _overlapping_cliques(items):
+            accounts = sorted({item.account for item in clique})
+            latest = max(clique, key=lambda s: s.last_date)
+            total = sum((item.annualized_run_rate for item in clique), Decimal("0.00"))
+            findings.append(
+                Finding(
+                    rule_id="duplicate_subscription",
+                    severity="medium",
+                    title=f"Overlapping subscription across accounts: {mkey}",
+                    detail=(
+                        f"{mkey} ({currency}) appears active on {len(accounts)} accounts "
+                        f"({', '.join(accounts)}); combined annualized burn {total} {currency}."
+                    ),
+                    account=latest.account,
+                    currency=currency,
+                    amount=total,
+                    event_date=latest.last_date,
+                    merchant_key=mkey,
+                )
             )
-        )
     return findings

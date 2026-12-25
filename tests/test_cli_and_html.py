@@ -645,3 +645,29 @@ def test_legacy_state_empty_currency_raises_configuration_error(tmp_path: Path) 
     )
     with pytest.raises(ConfigurationError, match="broken-sub"):
         StateStore.load(legacy)
+
+
+def test_cli_refund_set_passes_requested_at(tmp_path: Path) -> None:
+    from spendcomb.state import StateStore
+
+    sf = tmp_path / "refund_req.yaml"
+    rc = cli.main(
+        [
+            "refund",
+            "set",
+            "old-app",
+            "--expected-amount",
+            "25.00",
+            "--due-by",
+            "2026-12-30",
+            "--requested-at",
+            "2026-12-05",
+            "--state",
+            str(sf),
+            "--write",
+        ]
+    )
+    assert rc == 0
+    assert StateStore.load(sf).subscriptions["old-app"].refund_requested_at == datetime.date(
+        2026, 12, 5
+    )

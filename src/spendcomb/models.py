@@ -13,6 +13,15 @@ VerdictType = Literal["legit", "cancel", "fraud", "ignore"]
 CadenceType = Literal["weekly", "biweekly", "monthly", "quarterly", "semiannual", "annual"]
 SeverityType = Literal["low", "medium", "high"]
 
+CADENCE_MAX_AGE_DAYS: dict[str, int] = {
+    "weekly": 21,
+    "biweekly": 35,
+    "monthly": 65,
+    "quarterly": 190,
+    "semiannual": 380,
+    "annual": 740,
+}
+
 
 def _require_decimal(value: Decimal, field_name: str) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, Decimal):
@@ -67,6 +76,7 @@ class SubscriptionRule:
     expected_refund: Decimal | None = None
     refund_due_by: datetime.date | None = None
     refund_cleared_at: datetime.date | None = None
+    refund_requested_at: datetime.date | None = None
 
     def __post_init__(self) -> None:
         _require_decimal(self.expected_amount, "expected_amount")

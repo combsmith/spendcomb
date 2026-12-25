@@ -7,7 +7,7 @@ import hashlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 
@@ -34,17 +34,26 @@ def tx_fingerprint(
 def _parse_date(val: Any) -> datetime.date | None:
     if val is None or val == "":
         return None
+    if isinstance(val, (datetime.datetime, bool)):
+        raise ConfigurationError(f"Expected ISO date, got {type(val).__name__}: {val!r}")
     if isinstance(val, datetime.date):
         return val
-    return datetime.date.fromisoformat(validate_iso_date(str(val)))
-
-
-def _parse_subscription(item: dict[str, Any]) -> SubscriptionRule:
-    slug = str(item["slug"])
-    expected_refund = (
-        Decimal(str(item["expected_refund"])) if item.get("expected_refund") is not None else None
-    )
     try:
+        return datetime.date.fromisoformat(validate_iso_date(str(val)))
+    except ValueError as exc:
+        raise ConfigurationError(f"Invalid ISO date in state file: {val!r}") from exc
+
+
+def _parse_subscription(item: Any) -> SubscriptionRule:
+    if not isinstance(item, dict):
+        raise ConfigurationError("Subscription entry in state file must be a mapping")
+    slug = str(item["slug"])
+    try:
+        expected_refund = (
+            Decimal(str(item["expected_refund"]))
+            if item.get("expected_refund") is not None
+            else None
+        )
         return SubscriptionRule(
             slug=slug,
             merchant_match=str(item["merchant_match"]),
@@ -57,8 +66,9 @@ def _parse_subscription(item: dict[str, Any]) -> SubscriptionRule:
             expected_refund=expected_refund,
             refund_due_by=_parse_date(item.get("refund_due_by")),
             refund_cleared_at=_parse_date(item.get("refund_cleared_at")),
+            refund_requested_at=_parse_date(item.get("refund_requested_at")),
         )
-    except (ValueError, TypeError) as exc:
+    except (InvalidOperation, ValueError, TypeError) as exc:
         raise ConfigurationError(
             f"Invalid subscription rule {slug!r} in state file: {exc}"
         ) from exc
@@ -77,6 +87,9 @@ def _dump_subscription(sub: SubscriptionRule) -> dict[str, Any]:
         "expected_refund": str(sub.expected_refund) if sub.expected_refund is not None else None,
         "refund_due_by": sub.refund_due_by.isoformat() if sub.refund_due_by else None,
         "refund_cleared_at": sub.refund_cleared_at.isoformat() if sub.refund_cleared_at else None,
+        "refund_requested_at": (
+            sub.refund_requested_at.isoformat() if sub.refund_requested_at else None
+        ),
     }
 
 
@@ -96,28 +109,49 @@ class StateStore:
         """Load state from path; return empty store when the file does not exist."""
         if not path.exists():
             return cls()
-        data = load_bounded_yaml(path)
+        try:
+            data = load_bounded_yaml(path)
+        except (yaml.YAMLError, UnicodeDecodeError) as exc:
+            raise ConfigurationError(f"Malformed YAML in state file {path}: {exc}") from exc
         if data is None:
             return cls()
         if not isinstance(data, dict):
             raise ConfigurationError(f"Expected mapping in state file {path}")
-        subs: dict[str, SubscriptionRule] = {}
-        for item in data.get("subscriptions", []):
-            sub = _parse_subscription(item)
-            subs[sub.slug] = sub
-        verdicts: dict[str, VerdictRecord] = {}
-        for item in data.get("verdicts", []):
-            rec = VerdictRecord(
-                tx_id=str(item["tx_id"]),
-                fingerprint=str(item["fingerprint"]),
-                verdict=cast(VerdictType, str(item["verdict"])),
-                reviewed_at=datetime.date.fromisoformat(
-                    validate_iso_date(str(item["reviewed_at"]))
-                ),
-                merchant_key=str(item["merchant_key"]) if item.get("merchant_key") else None,
-                note=str(item.get("note", "")),
+        raw_subs = data.get("subscriptions")
+        raw_verdicts = data.get("verdicts")
+        if raw_subs is None:
+            raw_subs = []
+        if raw_verdicts is None:
+            raw_verdicts = []
+        if not isinstance(raw_subs, list) or not isinstance(raw_verdicts, list):
+            raise ConfigurationError(
+                f"Expected lists for subscriptions/verdicts in state file {path}"
             )
-            verdicts[rec.tx_id] = rec
+        subs: dict[str, SubscriptionRule] = {}
+        verdicts: dict[str, VerdictRecord] = {}
+        try:
+            for item in raw_subs:
+                sub = _parse_subscription(item)
+                subs[sub.slug] = sub
+            for item in raw_verdicts:
+                if not isinstance(item, dict):
+                    raise ConfigurationError("Verdict entry in state file must be a mapping")
+                reviewed_at = _parse_date(item["reviewed_at"])
+                if reviewed_at is None:
+                    raise ConfigurationError("Verdict entry missing reviewed_at")
+                rec = VerdictRecord(
+                    tx_id=str(item["tx_id"]),
+                    fingerprint=str(item["fingerprint"]),
+                    verdict=cast(VerdictType, str(item["verdict"])),
+                    reviewed_at=reviewed_at,
+                    merchant_key=str(item["merchant_key"]) if item.get("merchant_key") else None,
+                    note=str(item.get("note", "")),
+                )
+                verdicts[rec.tx_id] = rec
+        except ConfigurationError:
+            raise
+        except (InvalidOperation, KeyError, ValueError, TypeError) as exc:
+            raise ConfigurationError(f"Invalid entry in state file {path}: {exc}") from exc
         return cls(subscriptions=subs, verdicts=verdicts)
 
     def _serialize(self) -> str:
@@ -216,16 +250,21 @@ class StateStore:
         *,
         expected_refund: Decimal,
         refund_due_by: datetime.date,
+        requested_at: datetime.date | None = None,
     ) -> SubscriptionRule:
         """Set or update expected_refund and refund_due_by on a tracked subscription."""
         if slug not in self.subscriptions:
             raise ConfigurationError(f"Unknown subscription slug: {slug}")
         existing = self.subscriptions[slug]
+        req_date = (
+            requested_at.date() if isinstance(requested_at, datetime.datetime) else requested_at
+        )
         updated = replace(
             existing,
             expected_refund=expected_refund,
             refund_due_by=refund_due_by,
             refund_cleared_at=None,
+            refund_requested_at=(req_date or existing.refund_requested_at or existing.canceled_at),
         )
         self.subscriptions[slug] = updated
         return updated

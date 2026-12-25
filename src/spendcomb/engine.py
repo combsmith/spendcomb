@@ -21,19 +21,17 @@ from spendcomb.detectors import (
     detect_trial_conversions,
     detect_zombie_renewals,
 )
-from spendcomb.models import Finding, ScanResult, SubscriptionSeries, Transaction
+from spendcomb.models import (
+    CADENCE_MAX_AGE_DAYS,
+    Finding,
+    ScanResult,
+    SubscriptionSeries,
+    Transaction,
+)
 from spendcomb.normalize import normalize_merchant, reconcile_transactions
 from spendcomb.state import StateStore, tx_fingerprint
 
 _TWO_PLACES = Decimal("0.01")
-_ACTIVE_MAX_AGE_DAYS: dict[str, int] = {
-    "weekly": 21,
-    "biweekly": 35,
-    "monthly": 65,
-    "quarterly": 190,
-    "semiannual": 380,
-    "annual": 740,
-}
 
 
 def _filter_active_series(
@@ -43,7 +41,7 @@ def _filter_active_series(
     return [
         s
         for s in series_list
-        if (as_of_date - s.last_date).days <= _ACTIVE_MAX_AGE_DAYS.get(s.cadence, 380)
+        if (as_of_date - s.last_date).days <= CADENCE_MAX_AGE_DAYS.get(s.cadence, 380)
     ]
 
 
@@ -128,9 +126,14 @@ def run_scan(
     effective_date = as_of_date or (
         max((t.posted_date for t in transactions), default=datetime.date.today())
     )
+    scoped_txs = (
+        [t for t in transactions if t.posted_date <= effective_date]
+        if as_of_date is not None
+        else transactions
+    )
 
     reconciled = reconcile_transactions(
-        transactions,
+        scoped_txs,
         removed_ids=removed_ids,
         pending_window_days=cfg.pending_match_window_days,
         account_aliases=cfg.account_aliases,
@@ -139,13 +142,14 @@ def run_scan(
     hydrated = _hydrate_verdicts(reconciled.transactions, store, cfg)
     rules = list(store.subscriptions.values())
 
-    series_list = detect_subscriptions(
+    all_series = detect_subscriptions(
         hydrated,
         as_of_date=effective_date,
         merchant_aliases=cfg.merchant_aliases,
     )
-    if cfg.active_only:
-        series_list = _filter_active_series(series_list, effective_date)
+    series_list = (
+        _filter_active_series(all_series, effective_date) if cfg.active_only else all_series
+    )
     raw_findings: list[Finding] = [
         *reconciled.ambiguities,
         *detect_price_creep(
@@ -179,7 +183,7 @@ def run_scan(
         ),
         *detect_duplicate_charges(
             hydrated,
-            series_list,
+            all_series,
             window_days=cfg.duplicate_window_days,
             merchant_aliases=cfg.merchant_aliases,
         ),

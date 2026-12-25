@@ -291,11 +291,22 @@ def _apply_refund_action(
         if not due_raw:
             raise ConfigurationError("due_by (YYYY-MM-DD) is required")
         due_by = _parse_iso_or_today(due_raw)
+        req_raw = payload.get("requested_at")
+        requested_at = (
+            _parse_iso_or_today(req_raw)
+            if req_raw is not None and str(req_raw).strip() != ""
+            else None
+        )
         if slug not in store.subscriptions:
             store.subscriptions[slug] = _build_new_refund_rule(
                 slug, payload, expected, account_aliases
             )
-        store.set_refund(slug, expected_refund=expected, refund_due_by=due_by)
+        store.set_refund(
+            slug,
+            expected_refund=expected,
+            refund_due_by=due_by,
+            requested_at=requested_at,
+        )
         return action, slug
     if action == "clear":
         cleared_at = _parse_iso_or_today(payload.get("cleared_at"))

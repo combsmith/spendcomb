@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -15,8 +16,48 @@ _PREFIX_RE = re.compile(
     r"ACH\s+(?:DEBIT|WEB)\s+|STRIPE\s*\*)\s*",
     re.IGNORECASE,
 )
-_STORE_SUFFIX_RE = re.compile(r"(?:\s+#?\d{3,}|\s+\*?[A-Z0-9]{6,}|\s+USA?|\s+\d{2}/\d{2})+$")
+_STORE_NUM_RE = re.compile(r"^#?\d{3,}$")
+_SHORT_DATE_RE = re.compile(r"^\d{2}/\d{2}$")
+_STAR_CODE_RE = re.compile(r"^\*(?=[A-Za-z0-9]{4,}$)[A-Za-z0-9]*[0-9][A-Za-z0-9]*$")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+def merchant_pattern_matches(pattern: str, text: str) -> bool:
+    """Match pattern against text case-insensitively; fall back to literal on invalid regex."""
+    try:
+        return re.search(pattern, text, re.IGNORECASE) is not None
+    except re.error:
+        return pattern.lower() in text.lower()
+
+
+def _is_store_suffix_token(token: str) -> bool:
+    cleaned = token.rstrip(",.!?;:")
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return True
+    upper = cleaned.upper()
+    if upper in ("US", "USA"):
+        return True
+    if cleaned.isascii() and (
+        _STORE_NUM_RE.fullmatch(cleaned) or _SHORT_DATE_RE.fullmatch(cleaned)
+    ):
+        return True
+    if _STAR_CODE_RE.fullmatch(cleaned):
+        return True
+    return (
+        len(cleaned) >= 6
+        and cleaned.isascii()
+        and cleaned.isalnum()
+        and any(ch.isdigit() for ch in cleaned)
+        and any(ch.isalpha() for ch in cleaned)
+    )
+
+
+def _strip_store_suffixes(text: str) -> str:
+    """Linear-time right-to-left suffix stripper preserving merchant words and >=1 token."""
+    tokens = text.split()
+    while len(tokens) > 1 and _is_store_suffix_token(tokens[-1]):
+        tokens.pop()
+    return " ".join(tokens)
 
 
 def normalize_merchant(
@@ -28,10 +69,14 @@ def normalize_merchant(
     candidate = clean_text(payee) or clean_text(narration)
     if aliases:
         for pattern, canonical in aliases.items():
-            if re.search(pattern, candidate, re.IGNORECASE):
-                return canonical.strip().lower()
+            if not pattern:
+                continue
+            if merchant_pattern_matches(pattern, candidate):
+                mapped = canonical.strip().lower()
+                if mapped:
+                    return mapped
     stripped = _PREFIX_RE.sub("", candidate).strip()
-    stripped = _STORE_SUFFIX_RE.sub("", stripped).strip()
+    stripped = _strip_store_suffixes(stripped)
     slug = _NON_ALNUM_RE.sub("-", stripped.lower()).strip("-")
     return slug or "unknown"
 
@@ -94,6 +139,8 @@ def _fuzzy_match_pending(
     for tx in pending:
         pend_groups.setdefault(key_for(tx), []).append(tx)
     for tx in posted:
+        if tx.reconciled_from_pending_id is not None:
+            continue
         post_groups.setdefault(key_for(tx), []).append(tx)
 
     consumed_pending: set[str] = set()
@@ -113,12 +160,29 @@ def _fuzzy_match_pending(
         ]
         if not in_window:
             continue
-        if len(p_list) == 1 and len(q_list) == 1 and len(in_window) == 1:
-            p_tx, q_tx = in_window[0]
-            consumed_pending.add(p_tx.tx_id)
-            superseded_by_post[q_tx.tx_id] = p_tx.tx_id
-            fuzzy_count += 1
-        else:
+        qs_for_p: dict[str, list[Transaction]] = {}
+        ps_for_q: dict[str, list[Transaction]] = {}
+        for p_tx, q_tx in in_window:
+            qs_for_p.setdefault(p_tx.tx_id, []).append(q_tx)
+            ps_for_q.setdefault(q_tx.tx_id, []).append(p_tx)
+
+        ambiguous_p: set[str] = set()
+        ambiguous_q: set[str] = set()
+        ambiguous_dates: list[datetime.date] = []
+        for p_tx in p_list:
+            cands = qs_for_p.get(p_tx.tx_id, [])
+            if not cands:
+                continue
+            if len(cands) == 1 and len(ps_for_q.get(cands[0].tx_id, [])) == 1:
+                consumed_pending.add(p_tx.tx_id)
+                superseded_by_post[cands[0].tx_id] = p_tx.tx_id
+                fuzzy_count += 1
+            else:
+                ambiguous_p.add(p_tx.tx_id)
+                for q_tx in cands:
+                    ambiguous_q.add(q_tx.tx_id)
+                    ambiguous_dates.append(q_tx.posted_date)
+        if ambiguous_p:
             account, currency, amount, merchant_key = key
             ambiguities.append(
                 Finding(
@@ -126,13 +190,13 @@ def _fuzzy_match_pending(
                     severity="low",
                     title="Ambiguous pending-to-posted match",
                     detail=(
-                        f"{len(p_list)} pending and {len(q_list)} posted records matched "
+                        f"{len(ambiguous_p)} pending and {len(ambiguous_q)} posted records matched "
                         f"{merchant_key} ({amount} {currency}) on {account}; retained all."
                     ),
                     account=account,
                     currency=currency,
                     amount=amount,
-                    event_date=in_window[0][1].posted_date,
+                    event_date=max(ambiguous_dates),
                     merchant_key=merchant_key,
                 )
             )
