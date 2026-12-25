@@ -169,7 +169,10 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-_DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})  # noqa: S108
+def _is_darwin_system_symlink(cur: Path) -> bool:
+    if sys.platform != "darwin" or len(cur.parts) != 2 or not os.path.islink(cur):
+        return False
+    return os.readlink(cur).lstrip("/") == f"private{cur}"
 
 
 def _sanitize_cli_path(raw: str | Path) -> Path:
@@ -194,7 +197,7 @@ def _sanitize_cli_path(raw: str | Path) -> Path:
         cur = Path(parts[0])
         for part in parts[1:]:
             cur = cur / part
-            if sys.platform == "darwin" and str(cur) in _DARWIN_SYSTEM_SYMLINKS:
+            if _is_darwin_system_symlink(cur):
                 continue
             if os.path.islink(cur):
                 raise ConfigurationError(f"Refusing symlink path: {raw!r}")
