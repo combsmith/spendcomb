@@ -115,6 +115,18 @@ def test_publish_workflow_structure_and_hash_locked_build() -> None:
     )
 
 
+def test_publish_workflow_triggers_only_on_main_push_release_dispatch() -> None:
+    # Regression guard for #24: feature-branch pushes must never run the publish pipeline.
+    data = yaml.safe_load(PUBLISH_PATH.read_text(encoding="utf-8"))
+    triggers = data.get("on", data.get(True))
+    assert isinstance(triggers, dict)
+    assert set(triggers) == {"push", "release", "workflow_dispatch"}
+    assert triggers["push"] == {"branches": ["main"]}
+    assert triggers["release"] == {"types": ["published"]}
+    assert triggers["workflow_dispatch"]["inputs"]["dry_run"]["default"] is True
+    assert data["concurrency"]["cancel-in-progress"] is False
+
+
 def test_no_minute_zero_scheduled_workflows() -> None:
     offenders: list[str] = []
     for path in _workflow_paths():
