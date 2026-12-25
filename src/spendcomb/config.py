@@ -157,6 +157,7 @@ def load_config(path: Path | None) -> SpendCombConfig:
         enable_ml=_bool(data, "enable_ml", False),
         ml_min_samples=_int(data, "ml_min_samples", 12, minimum=1),
         csv_amount_sign=_csv_amount_sign(data),
+        csv_amount_sign_overridden=data.get("csv_amount_sign") is not None,
         csv_profiles=_csv_profiles(data),
     )
 

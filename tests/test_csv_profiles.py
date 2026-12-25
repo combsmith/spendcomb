@@ -621,3 +621,20 @@ def test_pr65_review_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[s
             main([subcmd, str(my_csv), "--config", str(cfg_yaml), "--csv-preset", "my-semi"]) == 0
         )
     capsys.readouterr()
+
+
+def test_auto_detect_ignores_delimiter_only_blank_rows(tmp_path: Path) -> None:
+    body = (_FIXTURES / "ing-de.csv").read_text(encoding="utf-8")
+    p = tmp_path / "ing-blank.csv"
+    p.write_bytes((";;;;;;;;\n" * 40 + body).encode("latin-1"))
+    txs = load_csv_transactions(p, preset_name="auto")
+    assert txs
+
+
+def test_yaml_csv_amount_sign_marks_override(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text("csv_amount_sign: outflow_negative\n", encoding="utf-8")
+    cfg = load_config(cfg_path)
+    assert cfg.csv_amount_sign == "outflow_negative"
+    assert cfg.csv_amount_sign_overridden is True
+    assert load_config(None).csv_amount_sign_overridden is False

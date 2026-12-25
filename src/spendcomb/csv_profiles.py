@@ -540,16 +540,17 @@ def find_header_row_index(
 _RAW_LINE_RE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 
 
-def _bounded_sample_bytes(raw_bytes: bytes, encoding: str) -> bytes:
+def _bounded_sample_bytes(raw_bytes: bytes, encoding: str, delimiter: str = ",") -> bytes:
     """Slice a bounded line prefix for ASCII-compatible encodings to avoid full-file decodes."""
     if encoding.lower().replace("_", "-").startswith(("utf-16", "utf-32")):
         return raw_bytes
     kept: list[bytes] = []
     non_empty = 0
+    ignorable = delimiter.encode("ascii", "ignore") + b" \t\r\n\x0b\x0c"
     for match in _RAW_LINE_RE.finditer(raw_bytes):
         line = match.group(0)
         kept.append(line)
-        if line.strip():
+        if line.translate(None, ignorable):
             non_empty += 1
             if non_empty >= MAX_PREAMBLE_ROWS:
                 break
@@ -562,7 +563,7 @@ def detect_csv_preset(raw_bytes: bytes) -> tuple[str, CsvProfile, int]:
     observed_headers: list[str] = []
     observed_multi: list[str] = []
     for name, preset in BUILTIN_CSV_PRESETS.items():
-        sample_bytes = _bounded_sample_bytes(raw_bytes, preset.encoding)
+        sample_bytes = _bounded_sample_bytes(raw_bytes, preset.encoding, preset.delimiter)
         try:
             text = sample_bytes.decode(preset.encoding)
         except (UnicodeDecodeError, LookupError):
