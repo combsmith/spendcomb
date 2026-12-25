@@ -8,12 +8,12 @@ useDefault = true
 
 # gitleaks >= 8.25.0 reads global allowlists from the plural `[[allowlists]]`
 # array; the singular `[allowlist]` table is no longer applied. Scope the _bmad/
-# allowlist strictly to documentation/config extensions so secrets placed under
-# `_bmad/.env` or `*.pem` are still caught.
+# allowlist strictly to Markdown documentation so JSON/YAML/CSV dumps or secrets
+# under `_bmad/` are still scanned.
 [[allowlists]]
-description = "Allowlisted documentation paths"
+description = "Allowlisted Markdown documentation paths"
 paths = [
-  '''^_bmad/.*\.(md|markdown|ya?ml|json|jsonc|txt|csv)$''',
+  '''^_bmad/.*\.(md|markdown)$''',
 ]
 
 [[rules]]
@@ -24,4 +24,8 @@ regex = '''\baccess-(?:production|development)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{
 [[rules]]
 id = "simplefin-access-url"
 description = "SimpleFIN Bridge access URL containing embedded credentials"
-regex = '''https://[A-Za-z0-9._~-]{12,}:[A-Za-z0-9._~-]{12,}@[a-z0-9.-]*simplefin\.org/[^\s"']+'''
+regex = '''https?://[^/\s"':@]+:[^/\s"'@]+@(?:[a-z0-9-]+\.)*simplefin\.org(?:/[^\s"']*)?'''
+  [[rules.allowlists]]
+  description = "Historical synthetic test placeholder"
+  regexTarget = "match"
+  regexes = ['''https?://alice:s3cr3t@''']

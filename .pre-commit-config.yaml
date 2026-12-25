@@ -17,8 +17,18 @@ repos:
         entry: python3 scripts/check_no_pii.py --staged
         language: system
         pass_filenames: false
+        always_run: true
+        stages: [pre-commit]
       - id: no-pii-commit-msg
         name: no-PII check (commit message)
         entry: python3 scripts/check_no_pii.py --commit-msg-file
         language: system
+        always_run: true
         stages: [commit-msg]
+      - id: no-pii-pre-push
+        name: no-PII check (tracked repository)
+        entry: python3 scripts/check_no_pii.py
+        language: system
+        pass_filenames: false
+        always_run: true
+        stages: [pre-push, manual]

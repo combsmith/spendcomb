@@ -28,6 +28,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up Python 3.12
@@ -57,7 +58,28 @@ jobs:
       - name: Zero-PII check
         env:
           PII_CUSTOM_RULES_JSON: ${{ secrets.PII_CUSTOM_RULES_JSON }}
-        run: python scripts/check_no_pii.py --redact
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MG_BASE_SHA: ${{ github.event.merge_group.base_sha }}
+          MG_HEAD_SHA: ${{ github.event.merge_group.head_sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
+        run: |
+          python scripts/check_no_pii.py --redact
+          range=""
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
+            range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          elif [ "${EVENT_NAME}" = "merge_group" ] && [ -n "${MG_BASE_SHA}" ] && [ -n "${MG_HEAD_SHA}" ]; then
+            range="${MG_BASE_SHA}..${MG_HEAD_SHA}"
+          elif [ "${EVENT_NAME}" = "push" ]; then
+            case "${PUSH_BEFORE}" in
+              *[!0]*) range="${PUSH_BEFORE}..${PUSH_SHA}" ;;
+            esac
+          fi
+          if [ -n "${range}" ]; then
+            python scripts/check_no_pii.py --redact --commits "${range}"
+          fi
 
       - name: Run unit and compliance tests
         run: pytest -q
