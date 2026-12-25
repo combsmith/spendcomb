@@ -26,12 +26,17 @@ repos:
         always_run: true
         stages: [commit-msg]
       - id: no-pii-pre-push
-        name: no-PII check (pushed commits and tip tree)
+        name: no-PII check (pushed commits and tree)
         entry: >-
-          sh -c 'set -eu;
-          if [ -n "${PRE_COMMIT_FROM_REF:-}" ] && [ -n "${PRE_COMMIT_TO_REF:-}" ];
-          then python3 scripts/check_no_pii.py --commits "$PRE_COMMIT_FROM_REF..$PRE_COMMIT_TO_REF"; fi;
-          python3 scripts/check_no_pii.py --tree "${PRE_COMMIT_TO_REF:-HEAD}"'
+          sh -c 'if [ -n "${PRE_COMMIT_FROM_REF:-}" ] && [ -n "${PRE_COMMIT_TO_REF:-}" ] &&
+          git cat-file -e "${PRE_COMMIT_FROM_REF}^{commit}" 2>/dev/null; then
+          python3 scripts/check_no_pii.py --commits "${PRE_COMMIT_FROM_REF}..${PRE_COMMIT_TO_REF}" &&
+          python3 scripts/check_no_pii.py --tree "${PRE_COMMIT_TO_REF}";
+          elif [ -n "${PRE_COMMIT_TO_REF:-}" ]; then
+          python3 scripts/check_no_pii.py --tree "${PRE_COMMIT_TO_REF}";
+          else
+          python3 scripts/check_no_pii.py;
+          fi'
         language: system
         pass_filenames: false
         always_run: true

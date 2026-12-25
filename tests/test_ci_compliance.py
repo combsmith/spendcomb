@@ -162,7 +162,15 @@ def test_pii_protection_parity_configs() -> None:
     gitignore_text = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "# >>> BEGIN combsmith secrets baseline" in gitignore_text
     assert "# <<< END combsmith secrets baseline <<<" in gitignore_text
-    for entry in (".pii-rules.json", "notify-state.yaml", "spendcomb.yaml", "*.ofx", "/data/"):
+    for entry in (
+        ".pii-rules.json",
+        "notify-state.yaml",
+        "spendcomb.yaml",
+        "*.ofx",
+        "/data/",
+        "/output/",
+        "/coverage/",
+    ):
         assert entry in gitignore_text
 
     pre_commit_cfg = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))

@@ -94,11 +94,12 @@ def test_base_rules_and_whitelists() -> None:
     assert _rule_names("path=/home/" + "alice/repos/secret") == ["Private local path"]
     assert _rule_names("path=/home/" + "runner-alice") == ["Private local path"]
     assert _rule_names("path=/Users/" + "alice/Documents/ledger.bean") == ["Private local path"]
+    assert _rule_names("path=/users/" + "alice/secret") == ["Private local path"]
     assert _rule_names("path=C:\\Users\\" + "alice\\taxes.pdf") == ["Private local path"]
     assert _rule_names('{"path": "C:\\\\Users\\\\' + 'alice\\\\taxes.pdf"}') == [
         "Private local path"
     ]
-    assert _rule_names("repo=self-" + "private") == ["Private local path"]
+    assert _rule_names("repo=SELF-" + "PRIVATE") == ["Private local path"]
     assert _rule_names("path=/home/" + "runner/work/spendcomb") == []
     assert _rule_names("path=C:\\Users\\" + "runneradmin\\work") == []
 
@@ -118,6 +119,9 @@ def test_pii_ignore_and_self_skip_narrowed() -> None:
     assert scan_text(f"contact {gmail}", ".pii-rules.json") == []
     # tests/test_no_pii.py is NO LONGER exempt from scanning.
     assert is_ignored_path("tests/test_no_pii.py") is False
+    assert is_ignored_path("src/spendcomb/build/leak.py") is False
+    assert is_ignored_path("docs/dist/leak.csv") is False
+    assert is_ignored_path("build/output.txt") is True
     assert scan_text(f"contact {gmail}", "tests/test_no_pii.py") != []
 
 
@@ -242,10 +246,108 @@ def test_cli_staged_commits_blobs_stdin_and_tag_with_git(
     monkeypatch.setattr("sys.stdin", io.StringIO(bad_sha + "\n"))
     assert main(["--root", str(repo), "--stdin-commits", "--redact"]) == 1
 
-    # --tag catches PII inside annotated tag message.
+    # --tag catches PII inside annotated tag message, nested tag chain, and tag-to-blob.
     _git(repo, "tag", "-a", "v0.1.0-leak", "-m", f"tag leak {gmail}")
     tag_sha = _git(repo, "rev-parse", "v0.1.0-leak")
     assert main(["--root", str(repo), "--tag", tag_sha, "--redact"]) == 1
+
+    # Nested annotated tag (outer clean -> inner leaked)
+    _git(repo, "tag", "-a", "v0.1.0-outer", tag_sha, "-m", "clean outer tag")
+    outer_sha = _git(repo, "rev-parse", "v0.1.0-outer")
+    assert main(["--root", str(repo), "--tag", outer_sha, "--redact"]) == 1
+
+    # Typechange (symlink -> regular file with leak -> deleted) caught by --commits.
+    sym = repo / "tc_target"
+    sym.symlink_to("clean.txt")
+    _git(repo, "add", "tc_target")
+    _git(repo, "commit", "-m", "chore: add symlink")
+    sym.unlink()
+    sym.write_text(f"leak={gmail}\n", encoding="utf-8")
+    _git(repo, "add", "tc_target")
+    _git(repo, "commit", "-m", "chore: typechange to regular file")
+    _git(repo, "rm", "tc_target")
+    _git(repo, "commit", "-m", "chore: remove typechanged file")
+    assert main(["--root", str(repo), "--commits", "HEAD~2..HEAD", "--redact"]) == 1
+
+    # Author/committer header PII caught by --commits.
+    subprocess.run(  # noqa: S603
+        ["git", "-C", str(repo), "commit", "--allow-empty", "-m", "clean msg"],  # noqa: S607
+        check=True,
+        capture_output=True,
+        env={
+            "GIT_AUTHOR_NAME": "Test User",
+            "GIT_AUTHOR_EMAIL": gmail,
+            "GIT_COMMITTER_NAME": "Test User",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+            "HOME": str(repo),
+            "PATH": "/usr/local/bin:/usr/bin:/bin",
+        },
+    )
+    assert main(["--root", str(repo), "--commits", "HEAD~1..HEAD", "--redact"]) == 1
+
+    # Mutually exclusive CLI mode flags must fail cleanly.
+    with pytest.raises(SystemExit) as exc_info:
+        main(["--root", str(repo), "--staged", "--tree", "HEAD"])
+    assert exc_info.value.code == 2
+
+
+@pytest.mark.skipif(shutil.which("git") is None, reason="git binary not installed")
+def test_pre_push_hook_delete_only_empty_rev_list_and_nested_tag(tmp_path: Path) -> None:
+    hook = Path(__file__).resolve().parent.parent / ".githooks" / "pre-push"
+    repo = tmp_path / "hook_repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    (repo / "scripts").mkdir()
+    repo_root = Path(__file__).resolve().parent.parent
+    scanner = repo_root / "scripts" / "check_no_pii.py"
+    shutil.copy2(scanner, repo / "scripts" / "check_no_pii.py")
+    shutil.copy2(repo_root / ".gitleaks.toml", repo / ".gitleaks.toml")
+    (repo / "clean.txt").write_text("ok user@example.com\n", encoding="utf-8")
+    _git(repo, "add", "clean.txt", "scripts/check_no_pii.py", ".gitleaks.toml")
+    _git(repo, "commit", "-m", "chore: seed repo")
+    head_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Delete-only push exits 0 cleanly without running scans.
+    zeros = "0" * 40
+    res_del = subprocess.run(  # noqa: S603
+        ["sh", str(hook), "origin"],  # noqa: S607
+        cwd=repo,
+        input=f"(delete) {zeros} refs/heads/old {head_sha}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res_del.returncode == 0
+
+    # Nested annotated tag carrying a leak is blocked by pre-push.
+    gmail = "jane.doe" + "@gmail.com"
+    _git(repo, "tag", "-a", "inner", "-m", f"inner {gmail}")
+    inner_sha = _git(repo, "rev-parse", "inner")
+    _git(repo, "tag", "-a", "outer", inner_sha, "-m", "clean outer")
+    outer_sha = _git(repo, "rev-parse", "outer")
+    res_tag = subprocess.run(  # noqa: S603
+        ["sh", str(hook), "origin"],  # noqa: S607
+        cwd=repo,
+        input=f"refs/tags/outer {outer_sha} refs/tags/outer {zeros}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res_tag.returncode != 0
+
+    # Bad remote_sha triggers rev-list cleanly when falling back on a configured remote.
+    remote = tmp_path / "bare.git"
+    subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)  # noqa: S603, S607
+    _git(repo, "remote", "add", "origin", str(remote))
+    res_ok = subprocess.run(  # noqa: S603
+        ["sh", str(hook), "origin"],  # noqa: S607
+        cwd=repo,
+        input=f"refs/heads/main {head_sha} refs/heads/main {zeros}\n",
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res_ok.returncode == 0
 
 
 def test_repository_contains_no_pii() -> None:

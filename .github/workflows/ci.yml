@@ -69,12 +69,34 @@ jobs:
           python scripts/check_no_pii.py --redact
           range=""
           if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ] && [ -n "${PR_HEAD_SHA}" ]; then
-            range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            if git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${PR_HEAD_SHA}^{commit}" 2>/dev/null; then
+              range="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+            elif git rev-parse --verify --quiet HEAD^2 >/dev/null; then
+              range="HEAD^1..HEAD^2"
+            else
+              echo "::warning::PR base commit unavailable; scanning HEAD commit only."
+              range="HEAD~1..HEAD"
+            fi
           elif [ "${EVENT_NAME}" = "merge_group" ] && [ -n "${MG_BASE_SHA}" ] && [ -n "${MG_HEAD_SHA}" ]; then
-            range="${MG_BASE_SHA}..${MG_HEAD_SHA}"
+            if git cat-file -e "${MG_BASE_SHA}^{commit}" 2>/dev/null && git cat-file -e "${MG_HEAD_SHA}^{commit}" 2>/dev/null; then
+              range="${MG_BASE_SHA}..${MG_HEAD_SHA}"
+            fi
           elif [ "${EVENT_NAME}" = "push" ]; then
             case "${PUSH_BEFORE}" in
-              *[!0]*) range="${PUSH_BEFORE}..${PUSH_SHA}" ;;
+              *[!0]*)
+                if git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+                  range="${PUSH_BEFORE}..${PUSH_SHA}"
+                else
+                  echo "::warning::PUSH_BEFORE commit unavailable; scanning tip commit only."
+                  range="${PUSH_SHA}~1..${PUSH_SHA}"
+                fi
+                ;;
+              *)
+                echo "::warning::Zero PUSH_BEFORE on initial push; scanning tip commit only."
+                if git rev-parse --verify --quiet "${PUSH_SHA}~1" >/dev/null; then
+                  range="${PUSH_SHA}~1..${PUSH_SHA}"
+                fi
+                ;;
             esac
           fi
           if [ -n "${range}" ]; then

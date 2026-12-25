@@ -19,13 +19,18 @@ paths = [
 [[rules]]
 id = "plaid-access-token"
 description = "Plaid production or development access token"
-regex = '''\baccess-(?:production|development)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'''
+regex = '''(?i)\baccess-(?:production|development)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'''
 
 [[rules]]
 id = "simplefin-access-url"
 description = "SimpleFIN Bridge access URL containing embedded credentials"
-regex = '''https?://[^/\s"':@]+:[^/\s"'@]+@(?:[a-z0-9-]+\.)*simplefin\.org(?:/[^\s"']*)?'''
+regex = '''(?i)https?://[^/\s"':@]+:[^/\s"'@]+@(?:[a-z0-9-]+\.)*simplefin\.org(?:/[^\s"']*)?'''
   [[rules.allowlists]]
   description = "Historical synthetic test placeholder"
+  condition = "AND"
+  commits = [
+    "739e18755bb5ed1a078d222740d827af957f8ba4",
+    "98c48a151bd0ecc09b75feb7508bf310621998c2",
+  ]
   regexTarget = "match"
-  regexes = ['''https?://alice:s3cr3t@''']
+  regexes = ['''(?i)https?://alice:s3cr3t@''']

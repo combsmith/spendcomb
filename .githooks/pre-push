@@ -13,7 +13,7 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
   pushed=1
 
   obj_type=$(git -C "$repo_root" cat-file -t "$local_sha")
-  if [ "$obj_type" = "tag" ]; then
+  if [ "$obj_type" = "tag" ] || [ "$obj_type" = "blob" ] || [ "$obj_type" = "tree" ]; then
     python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --tag "$local_sha"
   fi
 
@@ -33,11 +33,14 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
 
   if [ "$has_remote" -eq 1 ]; then
     python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --commits "${remote_sha}..${commit_sha}"
+  elif git -C "$repo_root" remote get-url "$remote_name" >/dev/null 2>&1; then
+    commits=$(git -C "$repo_root" rev-list "$commit_sha" --not --remotes="$remote_name")
+    if [ -n "$commits" ]; then
+      printf '%s\n' "$commits" | python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --stdin-commits
+    fi
   else
-    # Capture rev-list first: a pipeline would mask its failure under `set -e`.
-    new_commits=$(git -C "$repo_root" rev-list "$commit_sha" --not --remotes="$remote_name")
-    printf '%s\n' "$new_commits" \
-      | python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --stdin-commits
+    echo "pre-push: remote '$remote_name' is not a configured remote; scanning tip tree and tip commit only" >&2
+    printf '%s\n' "$commit_sha" | python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --stdin-commits
   fi
   python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --tree "$commit_sha"
 done
