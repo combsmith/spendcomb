@@ -70,7 +70,7 @@ def test_lockfiles_exist_hashed_and_cover_declared_extras() -> None:
 
 
 def test_workflows_only_use_hash_pinned_pip_installs() -> None:
-    for wf in sorted(WORKFLOWS_DIR.glob("*.yml")):
+    for wf in sorted([*WORKFLOWS_DIR.glob("*.yml"), *WORKFLOWS_DIR.glob("*.yaml")]):
         text = wf.read_text(encoding="utf-8")
         for line in text.splitlines():
             stripped = line.strip()

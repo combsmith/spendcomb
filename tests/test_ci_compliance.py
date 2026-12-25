@@ -21,6 +21,8 @@ def test_ci_preserves_required_jobs_and_gitleaks() -> None:
     data = yaml.safe_load(CI_PATH.read_text(encoding="utf-8"))
     assert data["name"] == "CI"
     assert data["permissions"] == {}
+    trigger = data.get("on", data.get(True, {}))
+    assert "merge_group" in trigger
     jobs = data["jobs"]
     assert jobs["build-and-test"]["name"] == "build-and-test"
     assert jobs["secret-scan"]["name"] == "Secret scan (gitleaks)"
@@ -57,27 +59,69 @@ def test_feature_ideation_has_real_project_context() -> None:
     assert "SpendComb" in text
 
 
+_EXCLUDED_MD_DIRS = frozenset(
+    {
+        ".git",
+        "_bmad-output",
+        ".venv",
+        "venv",
+        "mutants",
+        "build",
+        "dist",
+        ".worktrees",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "node_modules",
+    }
+)
+_FENCE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+
+
+def _find_duplicate_headings_in_text(text: str, label: str) -> list[str]:
+    duplicates: list[str] = []
+    seen: set[str] = set()
+    fence_char: str | None = None
+    fence_len = 0
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        fence_match = _FENCE_RE.match(line)
+        if fence_char is None:
+            if fence_match:
+                marker, rest = fence_match.group(1), fence_match.group(2)
+                if marker[0] != "`" or "`" not in rest:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                    continue
+        else:
+            if (
+                fence_match
+                and fence_match.group(1)[0] == fence_char
+                and len(fence_match.group(1)) >= fence_len
+                and fence_match.group(2).strip() == ""
+            ):
+                fence_char = None
+                fence_len = 0
+            continue
+        match = _HEADING_RE.match(line)
+        if not match:
+            continue
+        heading = match.group(2).strip().lower()
+        if heading in seen:
+            duplicates.append(f"{label}:{lineno}: {heading}")
+        seen.add(heading)
+    return duplicates
+
+
 def test_no_duplicate_markdown_headings() -> None:
-    heading_re = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
     duplicates: list[str] = []
     for path in sorted(ROOT.rglob("*.md")):
-        if ".git" in path.parts or "_bmad-output" in path.parts:
+        rel = path.relative_to(ROOT)
+        if any(part in _EXCLUDED_MD_DIRS for part in rel.parts):
             continue
-        seen: set[str] = set()
-        in_fence = False
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-            if line.strip().startswith("```"):
-                in_fence = not in_fence
-                continue
-            if in_fence:
-                continue
-            match = heading_re.match(line)
-            if not match:
-                continue
-            heading = match.group(2).strip().lower()
-            if heading in seen:
-                duplicates.append(f"{path.relative_to(ROOT)}:{lineno}: {heading}")
-            seen.add(heading)
+        duplicates.extend(
+            _find_duplicate_headings_in_text(path.read_text(encoding="utf-8"), str(rel))
+        )
     assert duplicates == [], "\n".join(duplicates)
 
 
@@ -103,7 +147,10 @@ def test_publish_workflow_structure_and_hash_locked_build() -> None:
     data = yaml.safe_load(PUBLISH_PATH.read_text(encoding="utf-8"))
     assert data["permissions"] == {}
     jobs = data["jobs"]
-    assert {"prepare", "build", "publish", "dry-run", "release"} <= set(jobs)
+    expected_jobs = {"prepare", "build", "publish", "dry-run", "release"}
+    assert expected_jobs <= set(jobs)
+    for job_name, job in jobs.items():
+        assert job.get("timeout-minutes") == 10, f"{job_name} missing timeout-minutes"
     assert jobs["publish"]["permissions"] == {"id-token": "write"}
     for job_name, job in jobs.items():
         if job_name != "publish":
@@ -113,6 +160,75 @@ def test_publish_workflow_structure_and_hash_locked_build() -> None:
     assert (
         "--require-hashes --only-binary :all: -r requirements/build/requirements.txt" in build_runs
     )
+    prepare_runs = "\n".join(step.get("run", "") for step in jobs["prepare"]["steps"])
+    assert "$(git tag)" not in prepare_runs
+    assert "git tag |" in prepare_runs
+    assert 'GITHUB_REF}" != "refs/heads/main"' in prepare_runs
+    assert 'if [ "${VERSION}" = "0.0.1" ]; then' in prepare_runs
+    assert "should_publish=false" in prepare_runs.split('echo "should_publish=true"', 1)[0]
+
+
+def test_minute_zero_cron_detector_variants() -> None:
+    for bad in (
+        "0 * * * *",
+        "00 6 * * *",
+        "* * * * *",
+        "*/15 * * * *",
+        "0,30 * * * *",
+        "0-5 * * * *",
+        "0/20 * * * *",
+        "17 6 * *",
+        "² * * * *",
+        "5-0 * * * *",
+        "59-5 * * * *",
+        "60 * * * *",
+    ):
+        assert _cron_fires_at_minute_zero(bad), f"expected minute-0 match for {bad!r}"
+    for good in ("17 6 * * 0", "5-55/10 * * * *", "15,45 * * * *"):
+        assert not _cron_fires_at_minute_zero(good), f"unexpected match for {good!r}"
+
+
+def test_duplicate_heading_detector_handles_nested_fences() -> None:
+    sample = "# Top\n````markdown\n```markdown\n# Example\n```\n# Example\n````\n## Real\n## Real\n"
+    dups = _find_duplicate_headings_in_text(sample, "doc.md")
+    assert dups == ["doc.md:9: real"]
+
+
+def _is_ascii_uint(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
+def _cron_fires_at_minute_zero(cron: str) -> bool:
+    parts = cron.split()
+    if len(parts) != 5:
+        return True
+    minute_field = parts[0]
+    for item in minute_field.split(","):
+        if not item:
+            return True
+        if "/" in item:
+            pieces = item.split("/")
+            if len(pieces) != 2 or not _is_ascii_uint(pieces[1]) or int(pieces[1]) <= 0:
+                return True
+            base = pieces[0]
+        else:
+            base = item
+        if base == "*":
+            return True
+        if "-" in base:
+            bounds = base.split("-")
+            if len(bounds) != 2 or not _is_ascii_uint(bounds[0]) or not _is_ascii_uint(bounds[1]):
+                return True
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if not (0 <= lo <= hi <= 59) or lo == 0:
+                return True
+        elif not _is_ascii_uint(base):
+            return True
+        else:
+            val = int(base)
+            if val == 0 or val > 59:
+                return True
+    return False
 
 
 def test_no_minute_zero_scheduled_workflows() -> None:
@@ -127,8 +243,7 @@ def test_no_minute_zero_scheduled_workflows() -> None:
             if not isinstance(entry, dict):
                 continue
             cron = str(entry.get("cron", "")).strip()
-            parts = cron.split()
-            if parts and parts[0] == "0":
+            if _cron_fires_at_minute_zero(cron):
                 offenders.append(f"{path.name}: {cron}")
     assert offenders == [], "Minute-0 crons violate org timing policy: " + ", ".join(offenders)
 

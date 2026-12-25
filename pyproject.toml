@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68.0", "wheel"]
+requires = ["setuptools>=77.0", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -152,6 +152,8 @@ files = ["src/spendcomb"]
 [tool.mutmut]
 source_paths = ["src/spendcomb/"]
 only_mutate = [
+    "src/spendcomb/models.py",
+    "src/spendcomb/engine.py",
     "src/spendcomb/normalize.py",
     "src/spendcomb/state.py",
     "src/spendcomb/detectors/cadence.py",
