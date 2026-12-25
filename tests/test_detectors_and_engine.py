@@ -762,3 +762,204 @@ def test_mutation_killing_invariants() -> None:
     assert overlaps[0].account == "Liabilities:CardB"
     assert overlaps[0].event_date == datetime.date(2026, 12, 5)
     assert "2 accounts" in overlaps[0].detail
+
+
+def test_price_creep_uses_recent_window_and_rounds_half_up() -> None:
+    # Earlier $30 charge is outside trailing 12m; future charge is after as_of_date.
+    series = SubscriptionSeries(
+        merchant_key="reader-app",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.15"),
+        latest_amount=Decimal("10.30"),
+        trailing_12m_total=Decimal("30.45"),
+        annualized_run_rate=Decimal("123.60"),
+        last_date=datetime.date(2026, 12, 1),
+        charge_count=5,
+        amounts=(
+            Decimal("30.00"),
+            Decimal("10.00"),
+            Decimal("10.15"),
+            Decimal("10.30"),
+            Decimal("9.00"),
+        ),
+        dates=(
+            datetime.date(2025, 1, 1),
+            datetime.date(2026, 10, 1),
+            datetime.date(2026, 11, 1),
+            datetime.date(2026, 12, 1),
+            datetime.date(2027, 1, 1),
+        ),
+        tx_ids=("P0", "P1", "P2", "P3", "P4"),
+    )
+    hits = detect_price_creep([series], [], as_of_date=datetime.date(2026, 12, 20))
+    assert len(hits) == 1
+    assert hits[0].rule_id == "price_creep"
+    assert hits[0].delta_amount == Decimal("0.30")
+    assert hits[0].delta_pct == Decimal("3.00")
+
+
+def test_duplicate_subscriptions_merchant_match_and_card_switch() -> None:
+    from spendcomb.detectors import detect_duplicate_subscriptions
+
+    # Sequential non-overlapping card switch (Jan-Mar on CardA, Apr-Jun on CardB)
+    old_card = SubscriptionSeries(
+        merchant_key="netflix",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("15.99"),
+        latest_amount=Decimal("15.99"),
+        trailing_12m_total=Decimal("47.97"),
+        annualized_run_rate=Decimal("191.88"),
+        last_date=datetime.date(2026, 3, 1),
+        charge_count=3,
+        amounts=(Decimal("15.99"), Decimal("15.99"), Decimal("15.99")),
+        dates=(datetime.date(2026, 1, 1), datetime.date(2026, 2, 1), datetime.date(2026, 3, 1)),
+        tx_ids=("A1", "A2", "A3"),
+    )
+    new_card = SubscriptionSeries(
+        merchant_key="netflix",
+        account="Liabilities:CardB",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("15.99"),
+        latest_amount=Decimal("15.99"),
+        trailing_12m_total=Decimal("47.97"),
+        annualized_run_rate=Decimal("191.88"),
+        last_date=datetime.date(2026, 6, 1),
+        charge_count=3,
+        amounts=(Decimal("15.99"), Decimal("15.99"), Decimal("15.99")),
+        dates=(datetime.date(2026, 4, 1), datetime.date(2026, 5, 1), datetime.date(2026, 6, 1)),
+        tx_ids=("B1", "B2", "B3"),
+    )
+    assert detect_duplicate_subscriptions([old_card, new_card], []) == []
+
+    # Canceled rule whose slug != merchant_key still suppresses the canceled series
+    overlap_a = SubscriptionSeries(
+        merchant_key="netflix",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("15.99"),
+        latest_amount=Decimal("15.99"),
+        trailing_12m_total=Decimal("47.97"),
+        annualized_run_rate=Decimal("191.88"),
+        last_date=datetime.date(2026, 12, 1),
+        charge_count=3,
+    )
+    overlap_b = SubscriptionSeries(
+        merchant_key="netflix",
+        account="Liabilities:CardB",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("15.99"),
+        latest_amount=Decimal("15.99"),
+        trailing_12m_total=Decimal("47.97"),
+        annualized_run_rate=Decimal("191.88"),
+        last_date=datetime.date(2026, 12, 5),
+        charge_count=3,
+    )
+    canceled = SubscriptionRule(
+        slug="netflix-old-card",
+        merchant_match="netflix",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("15.99"),
+        status="canceled",
+        canceled_at=datetime.date(2026, 12, 10),
+    )
+    assert detect_duplicate_subscriptions([overlap_a, overlap_b], [canceled]) == []
+
+    # Invalid regex in merchant_match falls back safely without raising re.error
+    bad_regex_rule = SubscriptionRule(
+        slug="bad-re",
+        merchant_match="[unclosed",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("15.99"),
+        status="canceled",
+        canceled_at=datetime.date(2026, 12, 10),
+    )
+    assert len(detect_duplicate_subscriptions([overlap_a, overlap_b], [bad_regex_rule])) == 1
+
+
+def test_refund_overdue_ignores_stale_credits_and_persists_requested_at(tmp_path: Path) -> None:
+    rule = SubscriptionRule(
+        slug="gym",
+        merchant_match="gym",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("25.00"),
+        status="cancel_pending",
+        expected_refund=Decimal("25.00"),
+        refund_due_by=datetime.date(2026, 11, 15),
+    )
+    stale_credit = Transaction(
+        "OLD-REF",
+        datetime.date(2025, 5, 1),
+        "Liabilities:CardA",
+        "Gym",
+        "Old refund",
+        Decimal("-50.00"),
+        "USD",
+    )
+    # Fallback floor refund_due_by - 90d ignores 2025-05-01 credit
+    hits = detect_refund_overdue([stale_credit], [rule], as_of_date=datetime.date(2026, 11, 20))
+    assert len(hits) == 1 and hits[0].rule_id == "refund_overdue"
+
+    # Explicit refund_requested_at persisted via StateStore.set_refund
+    store = StateStore(subscriptions={"gym": rule})
+    updated = store.set_refund(
+        "gym",
+        expected_refund=Decimal("25.00"),
+        refund_due_by=datetime.date(2026, 11, 15),
+        requested_at=datetime.date(2026, 11, 1),
+    )
+    assert updated.refund_requested_at == datetime.date(2026, 11, 1)
+    p = tmp_path / "req.yaml"
+    store.save(p)
+    reloaded = StateStore.load(p)
+    assert reloaded.subscriptions["gym"].refund_requested_at == datetime.date(2026, 11, 1)
+
+
+def test_run_scan_as_of_cutoff_and_active_only_weekly_duplicates() -> None:
+    txs = [
+        # Historical weekly subscription (inactive as of 2026-12-20)
+        *[
+            Transaction(
+                f"W{i}",
+                datetime.date(2026, 1, 1) + datetime.timedelta(days=i * 7),
+                "Liabilities:CardA",
+                "MealBox",
+                "Weekly",
+                Decimal("50.00"),
+                "USD",
+            )
+            for i in range(6)
+        ],
+        # Future transaction past as_of_date must not enter scan or trigger findings
+        Transaction(
+            "FUTURE-HIGH",
+            datetime.date(2026, 12, 30),
+            "Liabilities:CardA",
+            "FutureShop",
+            "Future",
+            Decimal("999.00"),
+            "USD",
+        ),
+    ]
+    res = run_scan(
+        txs,
+        config=SpendCombConfig(active_only=True),
+        as_of_date=datetime.date(2026, 12, 20),
+    )
+    assert not any(f.tx_id == "FUTURE-HIGH" for f in res.findings)
+    assert not any(
+        f.rule_id == "duplicate_charge" and f.merchant_key == "mealbox" for f in res.findings
+    )
+    assert res.transactions_scanned == 6

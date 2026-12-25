@@ -353,3 +353,149 @@ def test_state_full_field_roundtrip_and_ambiguous_fuzzy_detail(tmp_path: Path) -
     assert loaded.lookup_verdict("TX-9", "other") == rec
     assert loaded.lookup_verdict("missing", "missing") is None
     assert "version: 1" in path.read_text(encoding="utf-8")
+
+
+def test_normalize_merchant_linear_time_and_preserves_allcaps_words() -> None:
+    import time
+
+    evil = "ACME " + "123456 " * 40 + "!"
+    start = time.perf_counter()
+    assert normalize_merchant(evil) == "acme"
+    assert time.perf_counter() - start < 0.05
+
+    assert normalize_merchant("APPLE ICLOUD") == "apple-icloud"
+    assert normalize_merchant("APPLE ARCADE") == "apple-arcade"
+    assert normalize_merchant("THE ATLANTIC MONTHLY") == "the-atlantic-monthly"
+    assert normalize_merchant("THE ECONOMIST NEWSPAPER") == "the-economist-newspaper"
+    assert normalize_merchant("COSTCO WHSE #1042 11/04 US") == "costco-whse"
+    assert normalize_merchant("SQ *COFFEE12") == "coffee12"
+    assert normalize_merchant("AMZN MKTP AB12CD34 USA") == "amzn-mktp"
+    assert normalize_merchant("SHOP *ABCD12") == "shop"
+    assert normalize_merchant("#12345") == "12345"
+
+
+def test_fuzzy_match_pending_handles_recurring_history_and_stage2_exclusion() -> None:
+    txs = [
+        # Three prior historical monthly charges at the same merchant/amount
+        Transaction(
+            "hist-1",
+            datetime.date(2026, 8, 1),
+            "Liabilities:CardA",
+            "MusicApp",
+            "Monthly",
+            Decimal("12.99"),
+            "USD",
+        ),
+        Transaction(
+            "hist-2",
+            datetime.date(2026, 9, 1),
+            "Liabilities:CardA",
+            "MusicApp",
+            "Monthly",
+            Decimal("12.99"),
+            "USD",
+        ),
+        Transaction(
+            "hist-3",
+            datetime.date(2026, 10, 1),
+            "Liabilities:CardA",
+            "MusicApp",
+            "Monthly",
+            Decimal("12.99"),
+            "USD",
+        ),
+        # Current month: 1 pending + 1 unmatched posted inside window_days
+        Transaction(
+            "pend-nov",
+            datetime.date(2026, 11, 1),
+            "Liabilities:CardA",
+            "MusicApp",
+            "Monthly",
+            Decimal("12.99"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "post-nov",
+            datetime.date(2026, 11, 2),
+            "Liabilities:CardA",
+            "MusicApp",
+            "Monthly",
+            Decimal("12.99"),
+            "USD",
+        ),
+        # Stage-2 linked pair on same date/amount must NOT interfere with Stage-3 match
+        Transaction(
+            "p-exp",
+            datetime.date(2026, 11, 10),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("5.00"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "q-exp",
+            datetime.date(2026, 11, 10),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("5.00"),
+            "USD",
+            pending_tx_id="p-exp",
+        ),
+        Transaction(
+            "p-fuz",
+            datetime.date(2026, 11, 10),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("5.00"),
+            "USD",
+            status="pending",
+        ),
+        Transaction(
+            "q-fuz",
+            datetime.date(2026, 11, 11),
+            "Liabilities:CardA",
+            "Cafe",
+            "Coffee",
+            Decimal("5.00"),
+            "USD",
+        ),
+    ]
+    res = reconcile_transactions(txs, pending_window_days=4)
+    assert res.linked_pairs == 1
+    assert res.fuzzy_pairs == 2
+    assert res.ambiguities == ()
+    ids = {t.tx_id for t in res.transactions}
+    assert "pend-nov" not in ids and "post-nov" in ids
+    assert "p-fuz" not in ids and "q-fuz" in ids
+
+
+def test_state_store_strict_dates_null_lists_and_yaml_errors(tmp_path: Path) -> None:
+    from spendcomb.state import _parse_date
+
+    with pytest.raises(ConfigurationError):
+        _parse_date(datetime.datetime(2026, 12, 1, 12, 0))
+    with pytest.raises(ConfigurationError):
+        _parse_date(True)
+
+    nulls = tmp_path / "null_lists.yaml"
+    nulls.write_text("version: 1\nsubscriptions: null\nverdicts: null\n", encoding="utf-8")
+    loaded = StateStore.load(nulls)
+    assert loaded.subscriptions == {} and loaded.verdicts == {}
+
+    for content in (
+        "subscriptions: not-a-list\n",
+        "verdicts: {}\n",
+        "verdicts: [unclosed\n",
+        "verdicts:\n  - tx_id: T1\n",
+        "subscriptions:\n  - slug: s1\n    merchant_match: s1\n"
+        "    account: A\n    currency: USD\n    cadence: monthly\n    expected_amount: bad\n",
+    ):
+        bad = tmp_path / "bad_state.yaml"
+        bad.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            StateStore.load(bad)

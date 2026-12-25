@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import datetime
-import re
 from collections.abc import Sequence
 from decimal import Decimal
 
 from spendcomb.models import Finding, SubscriptionRule, SubscriptionSeries, Transaction
-from spendcomb.normalize import normalize_merchant
+from spendcomb.normalize import merchant_pattern_matches, normalize_merchant
+
+_CADENCE_SPAN_DAYS: dict[str, int] = {
+    "weekly": 21,
+    "biweekly": 35,
+    "monthly": 65,
+    "quarterly": 190,
+    "semiannual": 380,
+    "annual": 740,
+}
 
 
 def _rule_matches_tx(
@@ -19,7 +27,7 @@ def _rule_matches_tx(
     if tx.account != rule.account or tx.currency != rule.currency:
         return False
     mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
-    return bool(re.search(rule.merchant_match, mkey, re.IGNORECASE))
+    return merchant_pattern_matches(rule.merchant_match, mkey)
 
 
 def detect_zombie_renewals(
@@ -66,7 +74,15 @@ def _matching_refund_received(
     if rule.expected_refund is None:
         return True
     total_credit = Decimal("0.00")
-    start = rule.canceled_at or datetime.date.min
+    start = (
+        rule.refund_requested_at
+        or rule.canceled_at
+        or (
+            rule.refund_due_by - datetime.timedelta(days=90)
+            if rule.refund_due_by is not None
+            else datetime.date.min
+        )
+    )
     for tx in transactions:
         if tx.amount >= Decimal("0") or tx.posted_date < start:
             continue
@@ -160,27 +176,59 @@ def detect_trial_conversions(
     return findings
 
 
+def _series_window(series: SubscriptionSeries) -> tuple[datetime.date, datetime.date]:
+    span = _CADENCE_SPAN_DAYS.get(series.cadence, 380)
+    start = series.dates[0] if series.dates else (series.last_date - datetime.timedelta(days=span))
+    return start, series.last_date
+
+
+def _overlapping_accounts(items: Sequence[SubscriptionSeries]) -> list[SubscriptionSeries]:
+    if len(items) < 2:
+        return []
+    latest_date = max(s.last_date for s in items)
+    concurrent = [
+        s
+        for s in items
+        if (latest_date - s.last_date).days <= _CADENCE_SPAN_DAYS.get(s.cadence, 380)
+    ]
+    windows = [_series_window(s) for s in concurrent]
+    overlapping: list[SubscriptionSeries] = []
+    for idx, series in enumerate(concurrent):
+        start_a, end_a = windows[idx]
+        if any(
+            other.account != series.account and start_a <= end_b and start_b <= end_a
+            for j, (other, (start_b, end_b)) in enumerate(zip(concurrent, windows, strict=True))
+            if j != idx
+        ):
+            overlapping.append(series)
+    return overlapping
+
+
 def detect_duplicate_subscriptions(
     series_list: Sequence[SubscriptionSeries],
     rules: Sequence[SubscriptionRule],
 ) -> list[Finding]:
     """Flag identical (merchant, currency) active subscriptions across distinct accounts."""
-    canceled_keys = {
-        (r.account, r.currency, r.slug.lower()) for r in rules if r.status == "canceled"
-    }
+    canceled_rules = [r for r in rules if r.status == "canceled"]
     by_merchant: dict[tuple[str, str], list[SubscriptionSeries]] = {}
     for series in series_list:
-        if (series.account, series.currency, series.merchant_key.lower()) in canceled_keys:
+        if any(
+            r.account == series.account
+            and r.currency == series.currency
+            and merchant_pattern_matches(r.merchant_match, series.merchant_key)
+            for r in canceled_rules
+        ):
             continue
         by_merchant.setdefault((series.merchant_key, series.currency), []).append(series)
 
     findings: list[Finding] = []
     for (mkey, currency), items in sorted(by_merchant.items()):
-        accounts = sorted({item.account for item in items})
+        active_items = _overlapping_accounts(items)
+        accounts = sorted({item.account for item in active_items})
         if len(accounts) < 2:
             continue
-        latest = max(items, key=lambda s: s.last_date)
-        total = sum((item.annualized_run_rate for item in items), Decimal("0.00"))
+        latest = max(active_items, key=lambda s: s.last_date)
+        total = sum((item.annualized_run_rate for item in active_items), Decimal("0.00"))
         findings.append(
             Finding(
                 rule_id="duplicate_subscription",

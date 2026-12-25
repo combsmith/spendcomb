@@ -67,6 +67,7 @@ class SubscriptionRule:
     expected_refund: Decimal | None = None
     refund_due_by: datetime.date | None = None
     refund_cleared_at: datetime.date | None = None
+    refund_requested_at: datetime.date | None = None
 
     def __post_init__(self) -> None:
         _require_decimal(self.expected_amount, "expected_amount")
