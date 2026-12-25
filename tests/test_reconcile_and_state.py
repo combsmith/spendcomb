@@ -63,7 +63,13 @@ def test_load_config_strict_bool_decimal_int_and_null_guards(tmp_path: Path) -> 
         "mad_min_history: true\n",
         "lookback_days: true\n",
         "mad_min_history: 0\n",
+        "mad_epsilon: 0\n",
+        "mad_z_threshold: -1\n",
+        "price_hike_min_amount: -1\n",
+        "trial_convert_min_days: 50\ntrial_convert_max_days: 10\n",
         "account_aliases: [1]\n",
+        "account_aliases:\n  Assets:A: null\n",
+        "dormant_accounts:\n  - 123\n",
     ):
         bad = tmp_path / "bad_cfg.yaml"
         bad.write_text(raw_yaml, encoding="utf-8")

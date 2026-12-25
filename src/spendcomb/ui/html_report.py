@@ -168,7 +168,13 @@ _HTML_TEMPLATE = r"""<!doctype html>
   });
 
   function shQuote(val) {
-    return "'" + String(val).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/'/g, "'\\''") + "'";
+    return (
+      "'" +
+      String(val)
+        .replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")
+        .replace(/'/g, "'\\''") +
+      "'"
+    );
   }
 
   function renderFindings() {
@@ -204,8 +210,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
       tr.appendChild(el("td", "", f.detail));
       const tdCmd = el("td");
       if (f.tx_id) {
-        const stateArg = data.state_path ? " --state " + shQuote(data.state_path) : "";
-        const fpArg = f.fingerprint ? " --fingerprint " + shQuote(f.fingerprint) : "";
+        const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
+        const fpArg = f.fingerprint ? " --fingerprint=" + shQuote(f.fingerprint) : "";
         const cmd =
           "spendcomb verdict set --write" +
           stateArg +

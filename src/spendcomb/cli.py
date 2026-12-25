@@ -16,6 +16,7 @@ from typing import cast
 import yaml
 
 from spendcomb import __version__
+from spendcomb._safe_io import PinnedDir
 from spendcomb.adapters import (
     BeancountAdapter,
     load_simplefin_transactions,
@@ -25,7 +26,7 @@ from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule, VerdictType
-from spendcomb.normalize import normalize_merchant
+from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import markdown_safe_text, terminal_safe_text, validate_iso_date
 from spendcomb.state import StateStore, tx_fingerprint
@@ -121,6 +122,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     vset.add_argument("--note", default="")
     vset.add_argument("--reviewed-at", default=None)
+    vset.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
+    vset.add_argument(
+        "--format",
+        dest="fmt",
+        default="auto",
+        choices=(
+            "auto",
+            "csv",
+            "ofx",
+            "plaid",
+            "simplefin",
+            "hledger",
+            "firefly",
+            "actual",
+            "beancount",
+        ),
+        help="Input adapter format for --target (default: auto).",
+    )
     vset.add_argument("--state", type=Path, default=Path("state.yaml"))
     vset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     vset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
@@ -150,6 +169,9 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+_DARWIN_SYSTEM_SYMLINKS = frozenset({"/var", "/tmp", "/etc"})  # noqa: S108
+
+
 def _sanitize_cli_path(raw: str | Path) -> Path:
     text = str(raw)
     if not text or "\x00" in text:
@@ -168,8 +190,14 @@ def _sanitize_cli_path(raw: str | Path) -> Path:
         if not abs_candidate.is_relative_to(cwd_abs):
             raise ConfigurationError(f"Relative path escapes working directory: {raw!r}")
     else:
-        if os.path.islink(abs_candidate) or os.path.islink(abs_candidate.parent):
-            raise ConfigurationError(f"Refusing symlink path: {raw!r}")
+        parts = abs_candidate.parts
+        cur = Path(parts[0])
+        for part in parts[1:]:
+            cur = cur / part
+            if sys.platform == "darwin" and str(cur) in _DARWIN_SYSTEM_SYMLINKS:
+                continue
+            if os.path.islink(cur):
+                raise ConfigurationError(f"Refusing symlink path: {raw!r}")
     return abs_candidate
 
 
@@ -187,6 +215,8 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
     cfg_path = _sanitize_cli_path(args.config) if args.config is not None else None
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     cfg = load_config(cfg_path)
+    if args.lookback_days is not None and args.lookback_days < 1:
+        raise ConfigurationError(f"--lookback-days must be >= 1, got {args.lookback_days}")
     if args.lookback_days is not None or args.active_only or args.enable_ml:
         cfg = replace(
             cfg,
@@ -346,13 +376,23 @@ def _emit_scan_command(args: argparse.Namespace, result: ScanResult) -> int:
     if args.html is not None:
         write_html_report(filtered_result, _sanitize_cli_path(args.html), state_path=state_path)
     if args.as_json:
-        payload = scan_result_to_dict(filtered_result)
+        payload = scan_result_to_dict(filtered_result, state_path=state_path)
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     else:
         _write_text_output(args, filtered_result, findings)
     if args.fail_on_high and any(f.severity == "high" for f in findings):
         return 2
     return 0
+
+
+def _parse_positive_finite_decimal(raw: object, flag: str) -> Decimal:
+    try:
+        dec = Decimal(str(raw))
+    except InvalidOperation as exc:
+        raise ConfigurationError(f"{flag} must be a valid decimal, got {raw!r}") from exc
+    if not dec.is_finite() or dec <= Decimal("0"):
+        raise ConfigurationError(f"{flag} must be a finite positive decimal, got {raw!r}")
+    return dec
 
 
 def _ensure_canceled_rule(
@@ -363,27 +403,25 @@ def _ensure_canceled_rule(
     canceled_at: datetime.date,
     safe_target: Path | None,
 ) -> None:
-    if slug in store.subscriptions:
-        return
     expected: Decimal | None = None
     if args.expected_amount is not None:
-        expected = Decimal(str(args.expected_amount))
-        if not expected.is_finite() or expected <= Decimal("0"):
-            raise ConfigurationError(
-                f"--expected-amount must be a finite positive decimal, got {args.expected_amount!r}"
-            )
+        expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
+    if slug in store.subscriptions:
+        return
+    cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
     matched_tx = None
     if safe_target is not None:
-        _, txs = load_transactions_auto(safe_target)
+        _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
         for tx in txs:
+            acct = normalize_account(tx.account, cfg.account_aliases)
+            mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
             if tx.tx_id == args.tx_id:
-                matched_tx = tx
+                matched_tx = replace(tx, account=acct)
                 break
             if args.fingerprint:
-                mkey = normalize_merchant(tx.payee, tx.narration)
-                fp = tx_fingerprint(tx.account, tx.currency, tx.posted_date, tx.amount, mkey)
+                fp = tx_fingerprint(acct, tx.currency, tx.posted_date, tx.amount, mkey)
                 if fp == args.fingerprint:
-                    matched_tx = tx
+                    matched_tx = replace(tx, account=acct)
                     break
     if expected is None and matched_tx is not None and abs(matched_tx.amount) > Decimal("0"):
         expected = abs(matched_tx.amount)
@@ -397,7 +435,7 @@ def _ensure_canceled_rule(
     )
     currency = (args.currency or (matched_tx.currency if matched_tx is not None else "USD")).upper()
     merchant_match = args.merchant_key or (
-        normalize_merchant(matched_tx.payee, matched_tx.narration)
+        normalize_merchant(matched_tx.payee, matched_tx.narration, cfg.merchant_aliases)
         if matched_tx is not None
         else slug
     )
@@ -426,7 +464,7 @@ def _handle_verdict(args: argparse.Namespace) -> int:
     reviewed_at = _parse_iso_or_today(args.reviewed_at)
     canceled_at = _parse_optional_iso(args.canceled_at) or reviewed_at
     fp = args.fingerprint or tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), args.tx_id)
-    slug = args.subscription_slug or args.merchant_key
+    slug = args.subscription_slug
     if args.verdict == "cancel" and slug is not None:
         _ensure_canceled_rule(
             store,
@@ -445,6 +483,9 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         canceled_at=canceled_at if args.verdict == "cancel" else None,
         note=args.note,
     )
+    # Pre-validate state directory before mutating the Beancount ledger.
+    with PinnedDir(state_path.parent, create=True):
+        pass
     bean_note = ""
     if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
         annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
@@ -469,7 +510,7 @@ def _handle_refund(args: argparse.Namespace) -> int:
     state_path = _sanitize_cli_path(args.state)
     store = StateStore.load(state_path)
     if args.refund_cmd == "set":
-        expected = Decimal(str(args.expected_amount))
+        expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
         due_by = datetime.date.fromisoformat(validate_iso_date(args.due_by))
         if args.slug not in store.subscriptions:
             store.subscriptions[args.slug] = SubscriptionRule(
@@ -514,6 +555,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _emit_scan_command(args, result)
     except (
         SpendCombError,
+        OSError,
         ValueError,
         InvalidOperation,
         json.JSONDecodeError,

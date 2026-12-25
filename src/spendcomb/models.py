@@ -73,6 +73,8 @@ class SubscriptionRule:
         if self.expected_amount <= Decimal("0"):
             raise ValueError("expected_amount must be > 0")
         object.__setattr__(self, "currency", self.currency.strip().upper())
+        if not self.currency:
+            raise ValueError("currency must be non-empty")
         if self.expected_refund is not None:
             _require_decimal(self.expected_refund, "expected_refund")
             if self.expected_refund <= Decimal("0"):

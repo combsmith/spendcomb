@@ -38,7 +38,14 @@ class SpendCombConfig:
     ml_min_samples: int = 12
 
 
-def _dec(raw: dict[str, Any], key: str, default: Decimal) -> Decimal:
+def _dec(
+    raw: dict[str, Any],
+    key: str,
+    default: Decimal,
+    *,
+    minimum: Decimal = Decimal("0"),
+    exclusive_min: bool = False,
+) -> Decimal:
     if key not in raw or raw[key] is None:
         return default
     val = raw[key]
@@ -50,6 +57,10 @@ def _dec(raw: dict[str, Any], key: str, default: Decimal) -> Decimal:
         raise ConfigurationError(f"{key} must be a valid decimal, got {val!r}") from exc
     if not dec.is_finite():
         raise ConfigurationError(f"{key} must be finite, got {val!r}")
+    if exclusive_min and dec <= minimum:
+        raise ConfigurationError(f"{key} must be > {minimum}, got {dec}")
+    if not exclusive_min and dec < minimum:
+        raise ConfigurationError(f"{key} must be >= {minimum}, got {dec}")
     return dec
 
 
@@ -79,7 +90,12 @@ def _str_dict(raw: dict[str, Any], key: str) -> dict[str, str]:
         return {}
     if not isinstance(val, dict):
         raise ConfigurationError(f"{key} must be a mapping, got {type(val).__name__}")
-    return {str(k): str(v) for k, v in val.items()}
+    out: dict[str, str] = {}
+    for k, v in val.items():
+        if not isinstance(k, str) or not isinstance(v, str):
+            raise ConfigurationError(f"{key} entries must be string-to-string mappings")
+        out[k] = v
+    return out
 
 
 def _str_tuple(raw: dict[str, Any], key: str) -> tuple[str, ...]:
@@ -88,7 +104,10 @@ def _str_tuple(raw: dict[str, Any], key: str) -> tuple[str, ...]:
         return ()
     if not isinstance(val, list):
         raise ConfigurationError(f"{key} must be a list, got {type(val).__name__}")
-    return tuple(str(item) for item in val)
+    for item in val:
+        if not isinstance(item, str):
+            raise ConfigurationError(f"{key} entries must be strings, got {type(item).__name__}")
+    return tuple(val)
 
 
 def load_config(path: Path | None) -> SpendCombConfig:
@@ -102,19 +121,25 @@ def load_config(path: Path | None) -> SpendCombConfig:
         raise ConfigurationError(f"Expected mapping in config {path}, got {type(data).__name__}")
     raw_lookback = data.get("lookback_days")
     lookback = None if raw_lookback is None else _int(data, "lookback_days", 1, minimum=1)
+    trial_min = _int(data, "trial_convert_min_days", 3, minimum=0)
+    trial_max = _int(data, "trial_convert_max_days", 35, minimum=1)
+    if trial_min > trial_max:
+        raise ConfigurationError(
+            f"trial_convert_min_days ({trial_min}) must be <= trial_convert_max_days ({trial_max})"
+        )
     return SpendCombConfig(
         price_hike_min_amount=_dec(data, "price_hike_min_amount", Decimal("1.00")),
         price_hike_min_pct=_dec(data, "price_hike_min_pct", Decimal("5.0")),
-        mad_z_threshold=_dec(data, "mad_z_threshold", Decimal("3.5")),
-        mad_epsilon=_dec(data, "mad_epsilon", Decimal("0.15")),
+        mad_z_threshold=_dec(data, "mad_z_threshold", Decimal("3.5"), exclusive_min=True),
+        mad_epsilon=_dec(data, "mad_epsilon", Decimal("0.15"), exclusive_min=True),
         mad_min_history=_int(data, "mad_min_history", 5, minimum=1),
         duplicate_window_days=_int(data, "duplicate_window_days", 7, minimum=0),
         pending_match_window_days=_int(data, "pending_match_window_days", 4, minimum=0),
         first_time_high_amount=_dec(data, "first_time_high_amount", Decimal("250.00")),
         dormant_days=_int(data, "dormant_days", 90, minimum=1),
         trial_max_amount=_dec(data, "trial_max_amount", Decimal("5.00")),
-        trial_convert_min_days=_int(data, "trial_convert_min_days", 3, minimum=0),
-        trial_convert_max_days=_int(data, "trial_convert_max_days", 35, minimum=1),
+        trial_convert_min_days=trial_min,
+        trial_convert_max_days=trial_max,
         flag_transactions=_bool(data, "flag_transactions", False),
         account_aliases=_str_dict(data, "account_aliases"),
         merchant_aliases=_str_dict(data, "merchant_aliases"),

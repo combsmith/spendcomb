@@ -241,8 +241,12 @@ def test_html_report_shquote_escapes_single_quotes_control_chars_and_includes_fi
     html = render_html_report(result, state_path=tmp_path / "st'ate.yaml")
     # In JS source inside HTML, two backslashes survive into JS string "'\\''" -> literal '\''
     assert r"""replace(/'/g, "'\\''")""" in html
-    assert r"""replace(/[\u0000-\u001f\u007f]/g, " ")""" in html
-    assert '" --fingerprint " + shQuote(f.fingerprint)' in html
+    assert (
+        r"""replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")"""
+        in html
+    )
+    assert '" --state=" + shQuote(data.state_path)' in html
+    assert '" --fingerprint=" + shQuote(f.fingerprint)' in html
 
 
 def test_cli_as_of_determinism_without_flag(
@@ -285,6 +289,14 @@ def test_cli_refuses_symlinks_before_resolve(
     assert cli.main(["scan", "--sandbox", "--config", str(link_cfg)]) == 1
     assert "symlink" in capsys.readouterr().err.lower()
 
+    # Symlinked grandparent directory on absolute path must also be refused.
+    gp_nested = real_dir / "nested"
+    gp_nested.mkdir()
+    gp_csv = gp_nested / "a.csv"
+    gp_csv.write_text("date,payee,amount\n2026-01-01,Shop,5.00\n", encoding="utf-8")
+    assert cli.main(["scan", str(link_dir / "nested" / "a.csv")]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
 
 def test_cli_verdict_cancel_creates_rule_and_orders_bean_before_state(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -311,6 +323,28 @@ def test_cli_verdict_cancel_creates_rule_and_orders_bean_before_state(
     )
     assert "expected-amount" in capsys.readouterr().err.lower()
     assert not state_file.exists()
+
+    # 1b. --merchant-key alone tags verdict without requiring/creating a SubscriptionRule.
+    state_mk = tmp_path / "mk.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-MK",
+                "cancel",
+                "--merchant-key",
+                "streamco",
+                "--state",
+                str(state_mk),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    mk_store = StateStore.load(state_mk)
+    assert mk_store.verdicts["TX-MK"].merchant_key == "streamco"
+    assert mk_store.subscriptions == {}
 
     # 2. Explicit --expected-amount and --canceled-at creates the canceled rule.
     assert (
@@ -452,4 +486,10 @@ def test_cli_filtered_html_and_clean_error_exits(
     bad_yaml = tmp_path / "bad.yaml"
     bad_yaml.write_text("price_hike_min_amount: [unclosed\n", encoding="utf-8")
     assert cli.main(["scan", "--sandbox", "--config", str(bad_yaml)]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    assert cli.main(["scan", "--sandbox", "--config", str(tmp_path / "missing.yaml")]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    assert cli.main(["scan", "--sandbox", "--lookback-days", "0"]) == 1
     assert "Error:" in capsys.readouterr().err
