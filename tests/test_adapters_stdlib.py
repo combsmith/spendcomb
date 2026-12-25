@@ -855,14 +855,18 @@ def test_csv_zero_debit_credit_and_cli_amount_sign_and_url_case(tmp_path: Path) 
 
     dual = tmp_path / "dual.csv"
     dual.write_text(
-        "date,payee,debit,credit\n"
-        "2026-12-01,Store,0.00,25.00\n"
-        "2026-12-02,Store,15.99,0.00\n"
-        "2026-12-03,Store,10.00,2.50\n",
+        "date,payee,debit,credit\n2026-12-01,Store,0.00,25.00\n2026-12-02,Store,15.99,0.00\n",
         encoding="utf-8",
     )
     txs = load_csv_transactions(dual)
-    assert [t.amount for t in txs] == [Decimal("-25.00"), Decimal("15.99"), Decimal("7.50")]
+    assert [t.amount for t in txs] == [Decimal("-25.00"), Decimal("15.99")]
+    dual_conflict = tmp_path / "dual_conflict.csv"
+    dual_conflict.write_text(
+        "date,payee,debit,credit\n2026-12-03,Store,10.00,2.50\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="both debit and credit"):
+        load_csv_transactions(dual_conflict)
 
     neg = tmp_path / "neg.csv"
     neg.write_text("date,payee,amount\n2026-12-01,Shop,-12.50\n", encoding="utf-8")

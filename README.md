@@ -52,6 +52,7 @@ spendcomb scan --sandbox --html /tmp/spendcomb.html --json
 
 # Scan a ledger or export (read-only by default; .bean requires spendcomb[beancount], --enable-ml requires spendcomb[ml])
 spendcomb scan examples/household.csv --active-only --lookback-days 90
+spendcomb scan path/to/export.csv --csv-preset auto --html /tmp/spendcomb.html
 spendcomb scan examples/household.bean --enable-ml --json
 spendcomb anomalies examples/firefly_transactions.json --format firefly --severity high
 spendcomb verify-refunds path/to/main.bean --state state.yaml
@@ -60,6 +61,8 @@ spendcomb verify-refunds path/to/main.bean --state state.yaml
 spendcomb verdict set --write --state state.yaml --target path/to/main.bean -- "<tx_id>" fraud
 spendcomb refund set --write --state state.yaml streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD
 ```
+
+Built-in `--csv-preset` values: `chase`, `amex`, `capital-one`, `ing-de`, `sparkasse-camt`, or `auto` (plus custom entries under `csv_profiles:` in `spendcomb.yaml`). If `>= 5` CSV rows and `> 80%` parse as credits, SpendComb prints a single sign-inversion warning to stderr without changing amounts or exit codes.
 
 ### Fava Extension
 

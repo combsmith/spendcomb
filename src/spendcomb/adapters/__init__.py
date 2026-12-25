@@ -20,6 +20,7 @@ from spendcomb.adapters.plaid_adapter import (
 )
 from spendcomb.adapters.simplefin import SimpleFinAdapter, load_simplefin_transactions
 from spendcomb.config import SpendCombConfig
+from spendcomb.csv_profiles import resolve_csv_profile
 from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Transaction
 
@@ -81,6 +82,10 @@ def load_transactions_bundle(
     """Load transactions plus optional removed_ids for single-pass reconciliation."""
     cfg = config or SpendCombConfig()
     resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
+    if cfg.csv_preset and resolved_fmt != "csv":
+        raise ConfigurationError(
+            f"--csv-preset is only valid for CSV inputs, got format {resolved_fmt!r}"
+        )
     if resolved_fmt == "simplefin":
         return (
             resolved_fmt,
@@ -89,6 +94,25 @@ def load_transactions_bundle(
         )
     path = Path(target)
     if resolved_fmt == "csv":
+        sign_override = cfg.csv_amount_sign if cfg.csv_amount_sign_overridden else None
+        if cfg.csv_preset == "auto":
+            return (
+                resolved_fmt,
+                load_csv_transactions(path, preset_name="auto", amount_sign=sign_override),
+                frozenset(),
+            )
+        if cfg.csv_preset:
+            profile = resolve_csv_profile(cfg.csv_preset, cfg.csv_profiles)
+            return (
+                resolved_fmt,
+                load_csv_transactions(
+                    path,
+                    profile=profile,
+                    preset_name=cfg.csv_preset,
+                    amount_sign=sign_override,
+                ),
+                frozenset(),
+            )
         return (
             resolved_fmt,
             load_csv_transactions(path, amount_sign=cfg.csv_amount_sign),

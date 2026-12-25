@@ -24,6 +24,7 @@ from spendcomb.adapters import (
     load_transactions_bundle,
 )
 from spendcomb.config import SpendCombConfig, load_config
+from spendcomb.csv_profiles import check_csv_sign_inversion
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule, VerdictType
@@ -80,6 +81,11 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
         choices=("outflow_positive", "outflow_negative"),
         default=None,
         help="Override CSV Amount column sign convention.",
+    )
+    parser.add_argument(
+        "--csv-preset",
+        default=None,
+        help="Built-in CSV bank preset, configured csv_profiles name, or 'auto'.",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")
@@ -202,6 +208,7 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
         or args.active_only
         or args.enable_ml
         or args.csv_amount_sign is not None
+        or args.csv_preset is not None
     ):
         cfg = replace(
             cfg,
@@ -211,6 +218,10 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
             active_only=True if args.active_only else cfg.active_only,
             enable_ml=True if args.enable_ml else cfg.enable_ml,
             csv_amount_sign=args.csv_amount_sign or cfg.csv_amount_sign,
+            csv_amount_sign_overridden=(
+                True if args.csv_amount_sign is not None else cfg.csv_amount_sign_overridden
+            ),
+            csv_preset=args.csv_preset if args.csv_preset is not None else cfg.csv_preset,
         )
     return cfg, state_path
 
@@ -218,6 +229,8 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
+        if cfg.csv_preset:
+            raise ConfigurationError("--csv-preset cannot be used with --sandbox")
         txs, store, default_as_of = sandbox_dataset()
         if state_path is not None:
             store = StateStore.load(state_path)
@@ -228,13 +241,19 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     raw_target = str(args.target)
     removed_ids: frozenset[str] = frozenset()
     if raw_target.lower().startswith(("https://", "http://")):
+        if cfg.csv_preset:
+            raise ConfigurationError("--csv-preset is only valid for CSV inputs")
         if args.fmt not in ("auto", "simplefin"):
             raise ConfigurationError("URL targets are only supported for --format simplefin")
         txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
     else:
-        _, txs, removed_ids = load_transactions_bundle(
+        resolved_fmt, txs, removed_ids = load_transactions_bundle(
             _sanitize_cli_path(raw_target), fmt=args.fmt, config=cfg
         )
+        if resolved_fmt == "csv":
+            warning = check_csv_sign_inversion(txs)
+            if warning:
+                sys.stderr.write(warning + "\n")
     store = StateStore.load(state_path) if state_path is not None else StateStore()
     return run_scan(
         txs,

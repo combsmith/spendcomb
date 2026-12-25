@@ -1,0 +1,7 @@
+Umsatzanzeige;Synthetic Export
+Kontonummer;DE00000000000000000000
+Zeitraum;01.11.2026 - 30.11.2026
+
+Buchung;Valuta;Auftraggeber/Empfänger;Buchungstext;Verwendungszweck;Saldo;Währung;Betrag;Währung
+02.11.2026;02.11.2026;Demo Bäckerei;Lastschrift;Brötchen;1.000,00;USD;-12,50;EUR
+10.11.2026;10.11.2026;Demo Bäckerei;Gutschrift;Erstattung;1.012,50;USD;12,50;EUR
