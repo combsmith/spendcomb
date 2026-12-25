@@ -9,32 +9,47 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
+_KILLED_CODES = frozenset({1, 3})
+_SURVIVED_CODES = frozenset({0})
+_TIMEOUT_CODES = frozenset({36, -24, 24, 152, 255})
+_NO_TESTS_CODES = frozenset({5, 33})
 
-def load_stats(mutants_dir: Path) -> tuple[int, int, int]:
-    """Load (killed, survived, timeout) counts from mutmut-stats.json or .meta files."""
+
+def load_stats(mutants_dir: Path) -> tuple[int, int, int, int, int]:
+    """Load (killed, survived, timeout, no_tests, other) counts from stats JSON or .meta files."""
     stats_file = mutants_dir / "mutmut-stats.json"
     if stats_file.is_file():
         data = json.loads(stats_file.read_text(encoding="utf-8"))
-        if any(k in data for k in ("killed", "survived", "timeout")):
+        if any(k in data for k in ("killed", "survived", "timeout", "no_tests")):
             return (
                 int(data.get("killed", 0)),
                 int(data.get("survived", 0)),
                 int(data.get("timeout", 0)),
+                int(data.get("no_tests", 0)),
+                int(data.get("other", 0)),
             )
     killed = 0
     survived = 0
     timeout = 0
+    no_tests = 0
+    other = 0
     for meta in sorted(mutants_dir.rglob("*.meta")):
         payload = json.loads(meta.read_text(encoding="utf-8"))
         exit_codes = payload.get("exit_code_by_key", {})
         for code in exit_codes.values():
-            if code == 0 or code is None:
-                survived += 1
-            elif code == 33:
-                timeout += 1
-            else:
+            if not isinstance(code, int) or isinstance(code, bool):
+                other += 1
+            elif code in _KILLED_CODES:
                 killed += 1
-    return killed, survived, timeout
+            elif code in _TIMEOUT_CODES:
+                timeout += 1
+            elif code in _SURVIVED_CODES:
+                survived += 1
+            elif code in _NO_TESTS_CODES:
+                no_tests += 1
+            else:
+                other += 1
+    return killed, survived, timeout, no_tests, other
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -53,20 +68,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(msg)
         return 1
 
-    killed, survived, timeout = load_stats(args.mutants_dir)
-    total = killed + survived + timeout
-    if total <= 0:
-        msg = f"No mutation results found in {args.mutants_dir}\n"
+    killed, survived, timeout, no_tests, other = load_stats(args.mutants_dir)
+    detected = killed + timeout
+    decided = detected + survived + no_tests
+    if decided <= 0:
+        msg = f"No decided mutation results found in {args.mutants_dir} (other={other})\n"
         if args.report_only:
             sys.stdout.write(msg)
             return 0
         sys.stderr.write(msg)
         return 1
 
-    rate = (killed / total) * 100.0
+    rate = (detected / decided) * 100.0
     summary = (
         f"Mutation kill rate: {rate:.2f}% "
-        f"(killed={killed}, survived={survived}, timeout={timeout}, total={total}, "
+        f"(killed={killed}, timeout={timeout}, survived={survived}, "
+        f"no_tests={no_tests}, other={other}, decided={decided}, "
         f"min={args.min_kill_rate:.2f}%)\n"
     )
     if not args.report_only and rate < args.min_kill_rate:

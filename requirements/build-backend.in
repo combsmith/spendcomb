@@ -1,2 +1,2 @@
-setuptools>=68.0
+setuptools>=77.0
 wheel

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -60,8 +61,8 @@ def check_pypi_status(package_name: str = PACKAGE_NAME) -> tuple[str, str]:
 
 
 def check_build_tools() -> list[str]:
-    """Return missing CLI build tools."""
-    return [tool for tool in ("python3", "pip") if not shutil.which(tool)]
+    """Return missing Python build/verification modules."""
+    return [mod for mod in ("build", "twine") if importlib.util.find_spec(mod) is None]
 
 
 def build_package(root_dir: Path) -> tuple[bool, str]:
@@ -90,12 +91,33 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="PyPI onboarding & release helper for SpendComb.")
     parser.add_argument("--version", action="store_true", help="Print version and exit.")
     parser.add_argument("--dry-run", action="store_true", help="Check build tools & print setup.")
+    parser.add_argument(
+        "--check-pypi",
+        action="store_true",
+        help="Query PyPI JSON API during --dry-run (requires network).",
+    )
     parser.add_argument("--build", action="store_true", help="Build and twine-check artifacts.")
     args = parser.parse_args(argv)
 
     root_dir = Path(__file__).resolve().parent.parent
+    pyproject_path = root_dir / "pyproject.toml"
     if args.version:
-        sys.stdout.write(f"{get_package_version(root_dir / 'pyproject.toml')}\n")
+        sys.stdout.write(f"{get_package_version(pyproject_path)}\n")
+        return 0
+
+    if args.dry_run:
+        version = get_package_version(pyproject_path)
+        missing = check_build_tools()
+        sys.stdout.write(f"Package: {PACKAGE_NAME}\n")
+        sys.stdout.write(f"Version: {version}\n")
+        if missing:
+            sys.stderr.write(f"Missing build tools: {', '.join(missing)}\n")
+            return 1
+        sys.stdout.write("Build tools: ok (build, twine)\n")
+        if args.check_pypi:
+            status, detail = check_pypi_status(PACKAGE_NAME)
+            sys.stdout.write(f"PyPI status: {status} ({detail})\n")
+        sys.stdout.write(f"{PENDING_PUBLISHER_HINT}\n")
         return 0
 
     if args.build:
@@ -114,7 +136,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     sys.stdout.write(f"Package: {PACKAGE_NAME}\n")
-    sys.stdout.write(f"Version: {get_package_version(root_dir / 'pyproject.toml')}\n")
+    sys.stdout.write(f"Version: {get_package_version(pyproject_path)}\n")
     sys.stdout.write(f"{PENDING_PUBLISHER_HINT}\n")
     return 0
 

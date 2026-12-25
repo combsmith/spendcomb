@@ -22,6 +22,7 @@ jobs:
   prepare:
     name: Determine version & release status
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     outputs:
@@ -61,11 +62,29 @@ jobs:
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
-            echo "create_release=false" >> "$GITHUB_OUTPUT"
             if [ "${DRY_RUN_INPUT}" = "false" ]; then
               echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
+              if ! git fetch --tags origin; then
+                echo "::error::Failed to fetch tags from origin."
+                exit 1
+              fi
+              if [ "${VERSION}" = "0.0.1" ]; then
+                echo "create_release=false" >> "$GITHUB_OUTPUT"
+              elif git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+                echo "Tag ${TAG} already exists."
+                echo "create_release=false" >> "$GITHUB_OUTPUT"
+              elif gh release view "${TAG}" >/dev/null 2>/tmp/gh_release_err; then
+                echo "Release ${TAG} already exists."
+                echo "create_release=false" >> "$GITHUB_OUTPUT"
+              elif grep -qi "release not found" /tmp/gh_release_err; then
+                echo "create_release=true" >> "$GITHUB_OUTPUT"
+              else
+                echo "::error::Failed to query GitHub release ${TAG}: $(cat /tmp/gh_release_err)"
+                exit 1
+              fi
             else
               echo "is_dry_run=true" >> "$GITHUB_OUTPUT"
+              echo "create_release=false" >> "$GITHUB_OUTPUT"
             fi
           elif [ "${EVENT_NAME}" = "release" ]; then
             echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
@@ -81,7 +100,7 @@ jobs:
               echo "::error::Failed to fetch tags from origin."
               exit 1
             fi
-            if ! SHOULD_RELEASE=$(python -c 'import sys; from scripts.pypi_onboard import should_release_version; print("true" if should_release_version(sys.argv[1], set(sys.argv[2:])) else "false")' "${VERSION}" $(git tag)); then
+            if ! SHOULD_RELEASE=$(git tag | python -c 'import sys; from scripts.pypi_onboard import should_release_version; tags = {line.strip() for line in sys.stdin if line.strip()}; print("true" if should_release_version(sys.argv[1], tags) else "false")' "${VERSION}"); then
               echo "::error::scripts.pypi_onboard.should_release_version failed."
               exit 1
             fi
@@ -111,6 +130,7 @@ jobs:
     needs: prepare
     if: needs.prepare.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -126,7 +146,14 @@ jobs:
 
       - name: Install hash-locked build tools
         run: |
-          python -m pip install --require-hashes --only-binary :all: -r requirements/build/requirements.txt
+          for attempt in 1 2 3; do
+            if python -m pip install --require-hashes --only-binary :all: -r requirements/build/requirements.txt; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep $(( attempt * 15 ))
+          done
+          echo "::error::pip install failed after 3 attempts" >&2
+          exit 1
 
       - name: Build sdist and wheel
         run: python -m build --no-isolation
@@ -148,6 +175,7 @@ jobs:
       needs.prepare.outputs.should_publish == 'true' &&
       (github.event_name != 'workflow_dispatch' || needs.prepare.outputs.is_dry_run != 'true')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     environment:
       name: pypi
       url: https://pypi.org/p/spendcomb
@@ -174,6 +202,7 @@ jobs:
       needs.prepare.outputs.should_publish == 'true' &&
       github.event_name == 'workflow_dispatch' && needs.prepare.outputs.is_dry_run == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -191,6 +220,7 @@ jobs:
     needs: [prepare, publish]
     if: needs.prepare.outputs.create_release == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

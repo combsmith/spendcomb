@@ -6,16 +6,21 @@ on:
     - cron: "17 6 * * 0"
   pull_request:
     paths:
+      - "pyproject.toml"
+      - "src/spendcomb/models.py"
+      - "src/spendcomb/engine.py"
       - "src/spendcomb/normalize.py"
       - "src/spendcomb/state.py"
       - "src/spendcomb/detectors/**"
+      - "scripts/check_mutation_thresholds.py"
+      - "requirements/mutation/**"
       - "tests/**"
       - ".github/workflows/mutation.yml"
 
 permissions: {}
 
 concurrency:
-  group: mutation-${{ github.ref }}-${{ github.sha }}
+  group: mutation-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:

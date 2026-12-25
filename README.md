@@ -99,8 +99,8 @@ POC validation evidence lives in [`_bmad-output/evidence/`](_bmad-output/evidenc
 ## Contributing & Security
 
 See [`AGENTS.md`](AGENTS.md) for local development commands and org standards,
-and the org-wide [Contributing Guide](https://github.com/combsmith/.github/blob/main/CONTRIBUTING.md)
-and [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md).
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for contributor setup and Zero-PII checks,
+and the org-wide [Security Policy](https://github.com/combsmith/.github/blob/main/SECURITY.md).
 
 ---
 

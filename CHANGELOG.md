@@ -6,7 +6,14 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ## [Unreleased]
 
-_No unreleased changes yet._
+### Security
+- Achieved Zero-PII protection parity with `google-app-scripts` (`scripts/check_no_pii.py` base + custom rules, `--staged`/`--commit-msg-file`/`--commits`/`--tree`/`--redact`, `.githooks/{pre-commit,commit-msg,pre-push}`, `.pre-commit-config.yaml`, `.gitleaks.toml`, L2 `.gitignore`, and step-scoped CI commit-range scanning).
+
+### Fixed
+- Hardened PII scanner, pre-push/pre-commit hooks, `.gitleaks.toml` allowlist scoping (`condition = "AND"`), and CI commit-range verification (`#50`).
+- Corrected `mutmut` 3.8.1 exit-code classification in `scripts/check_mutation_thresholds.py` (`{1,3}` killed, `{36,-24,24,152,255}` timeout, `{0}` survived, `{5,33}` no-tests, other/unrun excluded from denominator).
+- Wired `scripts/pypi_onboard.py --dry-run` (with optional `--check-pypi`) and `importlib.util.find_spec`-based build tool checks.
+- Raised `[build-system] requires` to `setuptools>=77.0`, added `models.py`/`engine.py` to `[tool.mutmut] only_mutate`, added `merge_group:` trigger and retry `exit 1` in `.github/workflows/ci.yml`, added job timeouts and stdin tag parsing in `.github/workflows/publish.yml`, and tightened CI compliance/packaging/pinned-dependency tests.
 
 ## [0.1.0] - 2026-12-24
 
@@ -20,3 +27,6 @@ _No unreleased changes yet._
 - Implemented Ring 2 native `[fava]` extension (`SpendCombExtension`, `SpendCombExtension.js` SPA module, CSRF/Origin/`flock`/read-only guards, refund set/clear controls).
 - Implemented Ring 3 stdlib notifiers (`WebhookNotifier`, `HomeAssistantNotifier`), optional `[ml]` vectorized `scikit-learn`/`scipy` ECOD outlier detector (per-currency partitioned) + hash-locked `ci-ml` job, optional `[mcp]` server (`MCPServer` / `FastMCP` fallback), and Ring 4 portable `skills/spendcomb/SKILL.md`.
 - Fixed `.github/workflows/publish.yml` to route `inputs.dry_run` via a `prepare` job output (`is_dry_run`).
+
+[Unreleased]: https://github.com/combsmith/spendcomb/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/combsmith/spendcomb/releases/tag/v0.1.0
