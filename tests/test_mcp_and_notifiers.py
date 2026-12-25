@@ -110,7 +110,10 @@ def test_webhook_notifier_hmac_filter_dedup_and_ssrf() -> None:
     )
     findings = _sample_findings()
     with (
-        patch("spendcomb.notifiers.webhook.validate_endpoint_url", side_effect=lambda u, **_: u),
+        patch(
+            "spendcomb.notifiers.webhook.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
     ):
         sent = notifier.notify(findings)
@@ -140,7 +143,10 @@ def test_webhook_notifier_hmac_filter_dedup_and_ssrf() -> None:
         seen_fingerprints=seen,
     )
     with (
-        patch("spendcomb.notifiers.webhook.validate_endpoint_url", side_effect=lambda u, **_: u),
+        patch(
+            "spendcomb.notifiers.webhook.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
         patch(
             "spendcomb.notifiers.webhook.build_safe_opener",
             return_value=_FakeOpener(raise_http=True),
@@ -159,6 +165,14 @@ def test_home_assistant_notifier_guards_and_send() -> None:
         HomeAssistantNotifier("http://127.0.0.1:8123", "tok", service="mobile_app\n")
     with pytest.raises(ConfigurationError):
         HomeAssistantNotifier("http://127.0.0.1:8123", "tok\nInjected: 1")
+    with pytest.raises(ConfigurationError):
+        HomeAssistantNotifier("http://127.0.0.1:8123?foo=1", "tok", allow_local_targets=True)
+    with pytest.raises(ConfigurationError):
+        HomeAssistantNotifier("http://127.0.0.1:8123#frag", "tok", allow_local_targets=True)
+    with pytest.raises(ConfigurationError):
+        HomeAssistantNotifier("http://127.0.0.1:8123?", "tok", allow_local_targets=True)
+    with pytest.raises(ConfigurationError):
+        HomeAssistantNotifier("http://127.0.0.1:8123#", "tok", allow_local_targets=True)
 
     opener = _FakeOpener(status=200)
     notifier = HomeAssistantNotifier(
@@ -170,12 +184,17 @@ def test_home_assistant_notifier_guards_and_send() -> None:
     )
     with (
         patch(
-            "spendcomb.notifiers.home_assistant.validate_endpoint_url",
-            side_effect=lambda u, **_: u,
-        ),
-        patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=opener),
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ) as mock_pin,
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=opener,
+        ) as mock_opener,
     ):
         assert notifier.notify(_sample_findings()) == 1
+        mock_pin.assert_called_once()
+        assert mock_opener.call_args.kwargs["pinned_address"] == "127.0.0.1"
         req = opener.requests[0]
         assert req.full_url == "http://127.0.0.1:8123/api/services/notify/mobile_app_phone"
         assert req.get_header("Authorization") == "Bearer ha-token"
@@ -206,8 +225,8 @@ def test_home_assistant_notifier_guards_and_send() -> None:
     pn_opener = _FakeOpener(status=200)
     with (
         patch(
-            "spendcomb.notifiers.home_assistant.validate_endpoint_url",
-            side_effect=lambda u, **_: u,
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
         ),
         patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=pn_opener),
     ):
@@ -232,8 +251,8 @@ def test_home_assistant_notifier_guards_and_send() -> None:
     )
     with (
         patch(
-            "spendcomb.notifiers.home_assistant.validate_endpoint_url",
-            side_effect=lambda u, **_: u,
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
         ),
         patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=err_opener),
     ):

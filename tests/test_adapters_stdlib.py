@@ -239,17 +239,61 @@ def test_simplefin_local_and_mocked_https(tmp_path: Path) -> None:
 
     with (
         patch(
-            "spendcomb.adapters.simplefin.validate_endpoint_url",
-            return_value="https://bridge.example/accounts",
-        ),
-        patch("spendcomb.adapters.simplefin.build_safe_opener", return_value=_FakeOpener()),
+            "spendcomb.adapters.simplefin.resolve_pinned_address",
+            return_value="93.184.216.34",
+        ) as mock_pin,
+        patch(
+            "spendcomb.adapters.simplefin.build_safe_opener",
+            return_value=_FakeOpener(),
+        ) as mock_opener,
     ):
-        remote_txs = load_simplefin_transactions("https://alice:s3cr3t@bridge.example/simplefin")
+        remote_txs = load_simplefin_transactions("HTTPS://alice:s3cr3t@bridge.example/simplefin")
     assert len(remote_txs) == 2
     assert captured_headers.get("Authorization", "").startswith("Basic ")
+    mock_pin.assert_called_once()
+    assert mock_opener.call_args.kwargs["pinned_address"] == "93.184.216.34"
 
     with pytest.raises(UnsafeEndpointError):
         load_simplefin_transactions("https://alice:s3cr3t@127.0.0.1/simplefin")
+
+    # SpendCombError passes through unwrapped; generic transport errors become ConfigurationError.
+    from spendcomb.adapters.simplefin import fetch_simplefin_payload
+
+    cred = ":".join(["u1", "p1"])
+    sfin_url = f"https://{cred}@sfin-test.invalid/api"
+
+    class _BoomOpener:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        def open(self, req: Any, timeout: int = 30) -> Any:
+            raise self._exc
+
+    with (
+        patch(
+            "spendcomb.adapters.simplefin.resolve_pinned_address",
+            return_value="93.184.216.34",
+        ),
+        patch(
+            "spendcomb.adapters.simplefin.build_safe_opener",
+            return_value=_BoomOpener(InputLimitError("too big")),
+        ),
+    ):
+        with pytest.raises(InputLimitError, match="too big"):
+            fetch_simplefin_payload(sfin_url)
+
+    with (
+        patch(
+            "spendcomb.adapters.simplefin.resolve_pinned_address",
+            return_value="93.184.216.34",
+        ),
+        patch(
+            "spendcomb.adapters.simplefin.build_safe_opener",
+            return_value=_BoomOpener(OSError("network down")),
+        ),
+    ):
+        with pytest.raises(ConfigurationError, match=r"\*\*\*:\*\*\*"):
+            fetch_simplefin_payload(sfin_url)
 
 
 def test_hledger_json_exact_decimal_and_transfer_skip(tmp_path: Path) -> None:
@@ -453,6 +497,46 @@ def test_actual_sqlite_and_zip_guards(tmp_path: Path) -> None:
             base_url="http://127.0.0.1:8080",
             api_token="placeholder-tok",  # noqa: S106
         )._api_request("GET", "/x")
+
+    class _FireflyResp:
+        def __enter__(self) -> _FireflyResp:
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            return None
+
+        def read(self, n: int = -1) -> bytes:
+            if not hasattr(self, "_sent"):
+                self._sent = True
+                return b'{"data": []}'
+            return b""
+
+    class _FireflyOpener:
+        def open(self, req: Any, timeout: int = 30) -> _FireflyResp:
+            return _FireflyResp()
+
+    with pytest.raises(ConfigurationError):
+        FireflyAdapter(base_url="https://firefly.example?", api_token="tok")  # noqa: S106
+    with pytest.raises(ConfigurationError):
+        FireflyAdapter(base_url="https://firefly.example#frag", api_token="tok")  # noqa: S106
+    with pytest.raises(ConfigurationError):
+        FireflyAdapter(base_url="https://firefly.example", api_token="tok\nBad: 1")  # noqa: S106
+    with (
+        patch(
+            "spendcomb.adapters.firefly_adapter.resolve_pinned_address",
+            return_value="93.184.216.34",
+        ) as mock_pin,
+        patch(
+            "spendcomb.adapters.firefly_adapter.build_safe_opener",
+            return_value=_FireflyOpener(),
+        ) as mock_opener,
+    ):
+        assert FireflyAdapter(
+            base_url="https://firefly.example",
+            api_token="placeholder-tok",  # noqa: S106
+        )._api_request("GET", "/api/v1/transactions") == {"data": []}
+    mock_pin.assert_called_once()
+    assert mock_opener.call_args.kwargs["pinned_address"] == "93.184.216.34"
 
 
 def test_adapters_dispatch_and_error_coverage(tmp_path: Path) -> None:

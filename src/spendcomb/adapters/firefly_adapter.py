@@ -15,7 +15,7 @@ from spendcomb._safe_io import (
     build_safe_opener,
     read_bounded_response,
     read_bounded_text,
-    validate_endpoint_url,
+    resolve_pinned_address,
 )
 from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Transaction, VerdictRecord
@@ -120,7 +120,15 @@ class FireflyAdapter:
         tx_group_map: dict[str, str] | None = None,
     ) -> None:
         self.source = source
-        self.base_url = base_url.rstrip("/") if base_url else None
+        if base_url is not None:
+            cleaned_base = base_url.strip().rstrip("/")
+            if "?" in cleaned_base or "#" in cleaned_base:
+                raise ConfigurationError("Firefly base_url must not contain query or fragment")
+            self.base_url: str | None = cleaned_base
+        else:
+            self.base_url = None
+        if api_token is not None and ("\r" in api_token or "\n" in api_token):
+            raise ConfigurationError("Firefly api_token must not contain newlines")
         self.api_token = api_token
         self.allow_local_targets = allow_local_targets
         self.tx_group_map: dict[str, str] = dict(tx_group_map or {})
@@ -134,7 +142,7 @@ class FireflyAdapter:
         if not self.base_url or not self.api_token:
             raise ConfigurationError("Firefly base_url and api_token are required for API calls")
         url = f"{self.base_url}{endpoint}"
-        validate_endpoint_url(url, allow_local_targets=self.allow_local_targets)
+        pinned = resolve_pinned_address(url, allow_local_targets=self.allow_local_targets)
         headers = {
             "Authorization": f"Bearer {self.api_token}",
             "Accept": "application/json",
@@ -144,7 +152,10 @@ class FireflyAdapter:
             body = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)  # noqa: S310
-        opener = build_safe_opener(allow_local_targets=self.allow_local_targets)
+        opener = build_safe_opener(
+            allow_local_targets=self.allow_local_targets,
+            pinned_address=pinned,
+        )
         with opener.open(req, timeout=30) as resp:
             raw = read_bounded_response(resp)
         data = json.loads(raw.decode("utf-8"))
