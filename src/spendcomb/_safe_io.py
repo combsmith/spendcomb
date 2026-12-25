@@ -519,12 +519,15 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             (self.pinned_address, self.port), self.timeout, self.source_address
         )
         try:
-            context: ssl.SSLContext = (
-                getattr(self, "_context", None) or ssl.create_default_context()
-            )
-            min_ver = context.minimum_version
-            if not isinstance(min_ver, int) or min_ver < ssl.TLSVersion.TLSv1_2:
+            context: ssl.SSLContext | None = getattr(self, "_context", None)
+            if context is None:
+                context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
                 context.minimum_version = ssl.TLSVersion.TLSv1_2
+                context.load_default_certs()
+            else:
+                min_ver = context.minimum_version
+                if not isinstance(min_ver, int) or min_ver < ssl.TLSVersion.TLSv1_2:
+                    context.minimum_version = ssl.TLSVersion.TLSv1_2
             self.sock = context.wrap_socket(sock, server_hostname=self.host)
         except BaseException:
             sock.close()
