@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
-import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 
@@ -13,7 +12,6 @@ from spendcomb._safe_io import (
     build_safe_opener,
     read_bounded_response,
     resolve_pinned_address,
-    validate_endpoint_url,
 )
 from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.models import Finding, SeverityType
@@ -49,11 +47,10 @@ class HomeAssistantNotifier:
     ) -> None:
         _validate_ha_inputs(service, token)
         cleaned_base = base_url.strip().rstrip("/")
-        parsed_base = urllib.parse.urlsplit(cleaned_base)
-        if parsed_base.query or parsed_base.fragment:
+        if "?" in cleaned_base or "#" in cleaned_base:
             raise ConfigurationError("Home Assistant base_url must not contain query or fragment")
-        self.base_url = validate_endpoint_url(cleaned_base, allow_local_targets=allow_local_targets)
-        resolve_pinned_address(self.base_url, allow_local_targets=allow_local_targets)
+        resolve_pinned_address(cleaned_base, allow_local_targets=allow_local_targets)
+        self.base_url = cleaned_base
         self.token = token
         self.service = service
         self.allow_local_targets = allow_local_targets
@@ -91,9 +88,7 @@ class HomeAssistantNotifier:
         if self.service == "persistent_notification":
             payload["notification_id"] = "spendcomb_alerts"
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-        endpoint = validate_endpoint_url(
-            self._service_url(), allow_local_targets=self.allow_local_targets
-        )
+        endpoint = self._service_url()
         pinned = resolve_pinned_address(endpoint, allow_local_targets=self.allow_local_targets)
         req = urllib.request.Request(  # noqa: S310
             endpoint,

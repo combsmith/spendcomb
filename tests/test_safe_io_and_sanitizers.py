@@ -280,14 +280,19 @@ def test_resolve_pinned_address_and_pinned_handlers() -> None:
         assert http_conn.sock is raw_sock
 
     wrapped_sock = MagicMock()
-    mock_ctx = MagicMock()
-    mock_ctx.wrap_socket.return_value = wrapped_sock
-    https_conn = _PinnedHTTPSConnection("example.com", port=443, timeout=5, context=mock_ctx)
+    import ssl
+
+    real_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    https_conn = _PinnedHTTPSConnection("example.com", port=443, timeout=5, context=real_ctx)
     https_conn.pinned_address = "93.184.216.34"
-    with patch("socket.create_connection", return_value=raw_sock) as mock_conn:
+    with (
+        patch("socket.create_connection", return_value=raw_sock) as mock_conn,
+        patch.object(real_ctx, "wrap_socket", return_value=wrapped_sock) as mock_wrap,
+    ):
         https_conn.connect()
         mock_conn.assert_called_once_with(("93.184.216.34", 443), 5, None)
-        mock_ctx.wrap_socket.assert_called_once_with(raw_sock, server_hostname="example.com")
+        assert real_ctx.minimum_version == ssl.TLSVersion.TLSv1_2
+        mock_wrap.assert_called_once_with(raw_sock, server_hostname="example.com")
         assert https_conn.sock is wrapped_sock
 
     http_handler = _PinnedHTTPHandler("127.0.0.1")
@@ -295,6 +300,17 @@ def test_resolve_pinned_address_and_pinned_handlers() -> None:
         http_handler.http_open(urllib.request.Request("http://example.local/api"))
         conn_cls = mock_open.call_args.args[0]
         assert conn_cls.pinned_address == "127.0.0.1"
+    # Second cross-origin request on standalone handler re-resolves instead of reusing 127.0.0.1.
+    with (
+        patch(
+            "spendcomb._safe_io.resolve_pinned_address",
+            return_value="93.184.216.34",
+        ) as mock_repin,
+        patch.object(http_handler, "do_open") as mock_open,
+    ):
+        http_handler.http_open(urllib.request.Request("https://other.example/api"))
+        assert mock_open.call_args.args[0].pinned_address == "93.184.216.34"
+        mock_repin.assert_called_once()
 
     https_handler = _PinnedHTTPSHandler("93.184.216.34")
     with patch.object(https_handler, "do_open") as mock_open:
@@ -395,6 +411,40 @@ def test_local_only_plaintext_http_and_ipv4_mapped_guards() -> None:
         resolve_pinned_address("http://[::ffff:127.0.0.1]:8123/api", allow_local_targets=True)
         == "::ffff:127.0.0.1"
     )
+    # Cloud IMDS, unspecified, multicast, and TEST-NETs must be blocked for plaintext HTTP.
+    for blocked in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://0.0.0.0/api",
+        "http://224.0.0.1/api",
+        "http://192.0.2.1/api",
+        "http://[::ffff:169.254.169.254]/api",
+    ):
+        with pytest.raises(UnsafeEndpointError, match="Plaintext HTTP"):
+            validate_endpoint_url(blocked, allow_local_targets=True)
+    # Reject port :0, invalid ports, IPv6 zone IDs, and non-HTTP(S) schemes on safe openers.
+    for bad_url in (
+        "https://example.com:0/api",
+        "https://example.com:abc/api",
+        "https://example.com:99999/api",
+        "http://[fe80::1%25eth0]:8123/api",
+    ):
+        with pytest.raises(UnsafeEndpointError):
+            validate_endpoint_url(bad_url, allow_local_targets=True, resolve_dns=False)
+    safe_opener = build_safe_opener(allow_local_targets=True)
+    for bad_scheme in ("data:text/plain,hello", "file:///etc/passwd", "ftp://example.com/a"):
+        with pytest.raises(UnsafeEndpointError, match="Unsupported URL scheme"):
+            safe_opener.open(bad_scheme)
+    # _PinState must re-resolve on A -> B -> A return hop (consume initial address once).
+    from spendcomb._safe_io import _PinState
+
+    state = _PinState("1.1.1.1", allow_local_targets=False)
+    assert state.resolve_for(urllib.request.Request("https://a.example/1")) == "1.1.1.1"
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+        assert state.resolve_for(urllib.request.Request("https://b.example/2")) == "93.184.216.34"
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("8.8.8.8", 443))]):
+        assert state.resolve_for(urllib.request.Request("https://a.example/3")) == "8.8.8.8"
+    # redact_url must not crash on malformed ports.
+    assert "***:***" in redact_url("https://u:p@example.com:notaport/x")
 
 
 def test_redirect_downgrade_relative_and_origin_header_stripping() -> None:
@@ -450,6 +500,7 @@ def test_pinned_opener_disables_ambient_proxy_and_repins_per_hop(
 
     monkeypatch.setenv("HTTP_PROXY", "http://198.51.100.99:3128")
     monkeypatch.setenv("HTTPS_PROXY", "http://198.51.100.99:3128")
+    monkeypatch.setenv("ALL_PROXY", "http://198.51.100.99:3128")
     monkeypatch.delenv("NO_PROXY", raising=False)
     monkeypatch.delenv("no_proxy", raising=False)
 

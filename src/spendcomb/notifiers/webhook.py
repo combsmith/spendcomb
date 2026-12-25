@@ -13,7 +13,6 @@ from spendcomb._safe_io import (
     build_safe_opener,
     read_bounded_response,
     resolve_pinned_address,
-    validate_endpoint_url,
 )
 from spendcomb.exceptions import InputLimitError
 from spendcomb.models import Finding, SeverityType
@@ -95,8 +94,8 @@ class WebhookNotifier:
         seen_fingerprints: set[str] | None = None,
         timeout: float = 10.0,
     ) -> None:
-        self.url = validate_endpoint_url(url, allow_local_targets=allow_local_targets)
-        resolve_pinned_address(self.url, allow_local_targets=allow_local_targets)
+        resolve_pinned_address(url, allow_local_targets=allow_local_targets)
+        self.url = url
         self.secret = secret
         self.allow_local_targets = allow_local_targets
         self.min_severity = min_severity
@@ -121,7 +120,6 @@ class WebhookNotifier:
         headers = {"Content-Type": "application/json", "User-Agent": "SpendComb-Notifier/1.0"}
         if self.secret:
             headers["X-SpendComb-Signature"] = sign_payload(body, self.secret)
-        validate_endpoint_url(self.url, allow_local_targets=self.allow_local_targets)
         pinned = resolve_pinned_address(self.url, allow_local_targets=self.allow_local_targets)
         req = urllib.request.Request(  # noqa: S310
             self.url, data=body, headers=headers, method="POST"

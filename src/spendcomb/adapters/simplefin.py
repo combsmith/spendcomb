@@ -18,7 +18,6 @@ from spendcomb._safe_io import (
     read_bounded_text,
     redact_url,
     resolve_pinned_address,
-    validate_endpoint_url,
 )
 from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import Transaction, TxStatus, VerdictRecord
@@ -91,7 +90,6 @@ def fetch_simplefin_payload(
     """Fetch SimpleFIN /accounts JSON stripping user:pass@ into an Authorization header."""
     stripped_url, auth_header = extract_basic_auth_from_url(access_url)
     clean_url = _ensure_accounts_path(stripped_url)
-    validate_endpoint_url(clean_url, allow_local_targets=allow_local_targets)
     pinned = resolve_pinned_address(clean_url, allow_local_targets=allow_local_targets)
     headers = {"Accept": "application/json"}
     if auth_header:
@@ -119,7 +117,7 @@ def load_simplefin_transactions(
     allow_local_targets: bool = False,
 ) -> list[Transaction]:
     """Load SimpleFIN transactions from a local JSON file or Access URL."""
-    if isinstance(source, Path) or not str(source).startswith(("https://", "http://")):
+    if isinstance(source, Path) or not str(source).lower().startswith(("https://", "http://")):
         payload = json.loads(read_bounded_text(Path(source)))
     else:
         payload = fetch_simplefin_payload(str(source), allow_local_targets=allow_local_targets)

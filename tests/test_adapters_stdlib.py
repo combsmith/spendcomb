@@ -239,10 +239,6 @@ def test_simplefin_local_and_mocked_https(tmp_path: Path) -> None:
 
     with (
         patch(
-            "spendcomb.adapters.simplefin.validate_endpoint_url",
-            return_value="https://bridge.example/accounts",
-        ),
-        patch(
             "spendcomb.adapters.simplefin.resolve_pinned_address",
             return_value="93.184.216.34",
         ) as mock_pin,
@@ -251,7 +247,7 @@ def test_simplefin_local_and_mocked_https(tmp_path: Path) -> None:
             return_value=_FakeOpener(),
         ) as mock_opener,
     ):
-        remote_txs = load_simplefin_transactions("https://alice:s3cr3t@bridge.example/simplefin")
+        remote_txs = load_simplefin_transactions("HTTPS://alice:s3cr3t@bridge.example/simplefin")
     assert len(remote_txs) == 2
     assert captured_headers.get("Authorization", "").startswith("Basic ")
     mock_pin.assert_called_once()
@@ -275,10 +271,6 @@ def test_simplefin_local_and_mocked_https(tmp_path: Path) -> None:
 
     with (
         patch(
-            "spendcomb.adapters.simplefin.validate_endpoint_url",
-            side_effect=lambda u, **_: u,
-        ),
-        patch(
             "spendcomb.adapters.simplefin.resolve_pinned_address",
             return_value="93.184.216.34",
         ),
@@ -291,10 +283,6 @@ def test_simplefin_local_and_mocked_https(tmp_path: Path) -> None:
             fetch_simplefin_payload(sfin_url)
 
     with (
-        patch(
-            "spendcomb.adapters.simplefin.validate_endpoint_url",
-            side_effect=lambda u, **_: u,
-        ),
         patch(
             "spendcomb.adapters.simplefin.resolve_pinned_address",
             return_value="93.184.216.34",
@@ -527,11 +515,13 @@ def test_actual_sqlite_and_zip_guards(tmp_path: Path) -> None:
         def open(self, req: Any, timeout: int = 30) -> _FireflyResp:
             return _FireflyResp()
 
+    with pytest.raises(ConfigurationError):
+        FireflyAdapter(base_url="https://firefly.example?", api_token="tok")  # noqa: S106
+    with pytest.raises(ConfigurationError):
+        FireflyAdapter(base_url="https://firefly.example#frag", api_token="tok")  # noqa: S106
+    with pytest.raises(ConfigurationError):
+        FireflyAdapter(base_url="https://firefly.example", api_token="tok\nBad: 1")  # noqa: S106
     with (
-        patch(
-            "spendcomb.adapters.firefly_adapter.validate_endpoint_url",
-            side_effect=lambda u, **_: u,
-        ),
         patch(
             "spendcomb.adapters.firefly_adapter.resolve_pinned_address",
             return_value="93.184.216.34",
