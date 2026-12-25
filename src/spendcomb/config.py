@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from spendcomb._safe_io import load_bounded_yaml
 from spendcomb.exceptions import ConfigurationError
+
+CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,7 @@ class SpendCombConfig:
     active_only: bool = False
     enable_ml: bool = False
     ml_min_samples: int = 12
+    csv_amount_sign: CsvAmountSign = "outflow_positive"
 
 
 def _dec(
@@ -149,4 +152,18 @@ def load_config(path: Path | None) -> SpendCombConfig:
         active_only=_bool(data, "active_only", False),
         enable_ml=_bool(data, "enable_ml", False),
         ml_min_samples=_int(data, "ml_min_samples", 12, minimum=1),
+        csv_amount_sign=_csv_amount_sign(data),
+    )
+
+
+def _csv_amount_sign(raw: dict[str, Any]) -> CsvAmountSign:
+    val = raw.get("csv_amount_sign")
+    if val is None:
+        return "outflow_positive"
+    if val == "outflow_positive":
+        return "outflow_positive"
+    if val == "outflow_negative":
+        return "outflow_negative"
+    raise ConfigurationError(
+        f"csv_amount_sign must be 'outflow_positive' or 'outflow_negative', got {val!r}"
     )

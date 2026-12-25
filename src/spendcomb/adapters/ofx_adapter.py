@@ -81,13 +81,21 @@ def _extract_xml_account(
     currency = default_currency.upper()
     for elem in root.iter():
         name = _strip_ns(elem.tag)
-        val = (elem.text or "").strip()
-        if not val:
-            continue
         if name == "CURDEF":
-            currency = val.upper()
-        elif name == "ACCTID":
-            account = f"OFX:{val}"
+            val = (elem.text or "").strip()
+            if val:
+                currency = val.upper()
+        elif name in ("BANKACCTFROM", "CCACCTFROM", "INVACCTFROM"):
+            found = _find_acctid(elem)
+            if found:
+                account = found
+    if account == default_account:
+        # Fallback for flat OFX snippets without *ACCTFROM/*ACCTTO wrappers.
+        for child in root:
+            if _strip_ns(child.tag) == "ACCTID":
+                val = (child.text or "").strip()
+                if val:
+                    account = f"OFX:{val}"
     return account, currency
 
 
@@ -219,11 +227,24 @@ def _flush_sgml_trn(
         out.append(tx)
 
 
+_ACCT_FROM_TAGS = frozenset({"BANKACCTFROM", "CCACCTFROM", "INVACCTFROM"})
+_ACCT_TO_TAGS = frozenset({"BANKACCTTO", "CCACCTTO", "INVACCTTO"})
+
+
 def _apply_sgml_token(tag: str, val: str, state: dict[str, Any]) -> None:
-    if tag == "CURDEF" and val:
+    if tag in _ACCT_FROM_TAGS:
+        state["acct_scope"] = "from"
+        return
+    if tag in _ACCT_TO_TAGS:
+        state["acct_scope"] = "to"
+        return
+    if tag.startswith("/") and tag[1:] in (_ACCT_FROM_TAGS | _ACCT_TO_TAGS):
+        state["acct_scope"] = None
+        return
+    if tag == "CURDEF" and val and state["current"] is None:
         state["currency"] = val.upper()
         return
-    if tag == "ACCTID" and val:
+    if tag == "ACCTID" and val and state["current"] is None and state["acct_scope"] != "to":
         state["account"] = f"OFX:{val}"
         return
     if tag == "STMTTRN":
@@ -249,6 +270,7 @@ def _parse_ofx_sgml(text: str, default_account: str, default_currency: str) -> l
         "account": default_account,
         "currency": default_currency.upper(),
         "current": None,
+        "acct_scope": None,
         "seen": {},
         "out": [],
     }
@@ -276,7 +298,10 @@ def load_ofx_transactions(
         or "</TRNAMT>" in text.upper()
         or "</DTPOSTED>" in text.upper()
     ):
-        return _parse_ofx_xml(text, default_account, default_currency)
+        try:
+            return _parse_ofx_xml(text, default_account, default_currency)
+        except ET.ParseError:
+            return _parse_ofx_sgml(text, default_account, default_currency)
     return _parse_ofx_sgml(text, default_account, default_currency)
 
 

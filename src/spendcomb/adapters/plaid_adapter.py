@@ -108,6 +108,15 @@ def parse_plaid_payload(payload: dict[str, Any]) -> tuple[list[Transaction], fro
     return list(dedup.values()), removed_ids
 
 
+def load_plaid_raw(path: Path) -> tuple[list[Transaction], frozenset[str]]:
+    """Load raw deduplicated Plaid transactions plus removed_ids for single-pass scan."""
+    try:
+        payload = json.loads(read_bounded_text(path))
+    except (json.JSONDecodeError, OSError) as exc:
+        raise ConfigurationError(f"Invalid Plaid JSON file {path}: {exc}") from exc
+    return parse_plaid_payload(payload)
+
+
 def load_plaid_transactions(
     path: Path,
     *,
@@ -116,8 +125,7 @@ def load_plaid_transactions(
     merchant_aliases: dict[str, str] | None = None,
 ) -> list[Transaction]:
     """Load and reconcile transactions from a Plaid JSON file."""
-    payload = json.loads(read_bounded_text(path))
-    txs, removed = parse_plaid_payload(payload)
+    txs, removed = load_plaid_raw(path)
     return list(
         reconcile_transactions(
             txs,
@@ -134,12 +142,27 @@ class PlaidAdapter:
 
     name = "plaid"
 
-    def __init__(self, path: Path) -> None:
+    def __init__(
+        self,
+        path: Path,
+        *,
+        pending_window_days: int = 4,
+        account_aliases: dict[str, str] | None = None,
+        merchant_aliases: dict[str, str] | None = None,
+    ) -> None:
         self.path = path
+        self.pending_window_days = pending_window_days
+        self.account_aliases = account_aliases
+        self.merchant_aliases = merchant_aliases
 
     def load_transactions(self) -> list[Transaction]:
         """Load reconciled transactions from the Plaid JSON snapshot."""
-        return load_plaid_transactions(self.path)
+        return load_plaid_transactions(
+            self.path,
+            pending_window_days=self.pending_window_days,
+            account_aliases=self.account_aliases,
+            merchant_aliases=self.merchant_aliases,
+        )
 
     def apply_verdict(self, verdict: VerdictRecord, *, write: bool = False) -> bool:
         """Plaid snapshots are read-only; verdicts persist in state.yaml instead."""

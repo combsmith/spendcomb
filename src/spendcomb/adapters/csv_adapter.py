@@ -64,11 +64,15 @@ def _resolve_amount(row: dict[str, str], amount_sign: AmountSign) -> Decimal:
         return -value if amount_sign == "outflow_negative" else value
     raw_debit = _pick(row, _DEBIT_KEYS)
     raw_credit = _pick(row, _CREDIT_KEYS)
-    if raw_debit:
-        return abs(_parse_decimal(raw_debit))
-    if raw_credit:
-        return -abs(_parse_decimal(raw_credit))
-    raise ConfigurationError(f"CSV row missing amount/debit/credit columns: {row!r}")
+    if not raw_debit and not raw_credit:
+        raise ConfigurationError(f"CSV row missing amount/debit/credit columns: {row!r}")
+    debit_dec = abs(_parse_decimal(raw_debit)) if raw_debit else Decimal("0")
+    credit_dec = abs(_parse_decimal(raw_credit)) if raw_credit else Decimal("0")
+    if debit_dec > 0 and credit_dec > 0:
+        return debit_dec - credit_dec
+    if credit_dec > 0:
+        return -credit_dec
+    return debit_dec
 
 
 def _resolve_status(raw: str) -> TxStatus:

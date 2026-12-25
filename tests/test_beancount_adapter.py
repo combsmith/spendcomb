@@ -240,3 +240,193 @@ def test_fresh_relocation_under_lock_and_outside_include_ignored(tmp_path: Path)
     final = main.read_text(encoding="utf-8")
     assert '"Inserted" "Decoy"\n' in final
     assert '"Target" "Second" #anomaly\n' in final
+
+
+def test_beancount_missing_ledger_and_missing_include_fail_closed(tmp_path: Path) -> None:
+    from spendcomb.exceptions import ConfigurationError
+
+    with pytest.raises(ConfigurationError):
+        load_beancount_transactions(tmp_path / "missing.bean")
+
+    main = tmp_path / "bad_inc.bean"
+    main.write_text('include "nope.bean"\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        BeancountAdapter(main).load_transactions()
+
+
+def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) -> None:
+    import os
+
+    from spendcomb.exceptions import ConfigurationError
+
+    # 1. Non-UTF-8 bytes rejected before mutation
+    non_utf8 = tmp_path / "latin.bean"
+    raw_bad = (
+        b'option "operating_currency" "USD"\n'
+        b"2026-01-01 open Liabilities:CardA USD\n"
+        b"2026-01-01 open Expenses:Misc USD\n"
+        b'2026-12-01 * "Caf\xe9" "Test"\n'
+        b'  spendcomb_id: "NU1"\n'
+        b"  Liabilities:CardA -10.00 USD\n"
+        b"  Expenses:Misc 10.00 USD\n"
+    )
+    non_utf8.write_bytes(raw_bad)
+    adapter_bad = BeancountAdapter(non_utf8)
+    with pytest.raises(ConfigurationError, match="UTF-8"):
+        adapter_bad.apply_verdict(_verdict("NU1"), write=True)
+    assert non_utf8.read_bytes() == raw_bad
+
+    # 2. Preserves mode (0o640) on write/rollback; catches dropped entries and reload crash
+    main = tmp_path / "perm.bean"
+    original = (
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Shop" "Test"\n'
+        '  spendcomb_id: "PM1"\n'
+        "  Liabilities:CardA -15.00 USD\n"
+        "  Expenses:Misc 15.00 USD\n"
+    )
+    main.write_text(original, encoding="utf-8")
+    os.chmod(main, 0o640)
+    adapter = BeancountAdapter(main)
+    assert adapter.apply_verdict(_verdict("PM1"), write=True) is True
+    assert (os.stat(main).st_mode & 0o777) == 0o640
+
+    # Reset and simulate dropped directive count with equal error count
+    main.write_text(original, encoding="utf-8")
+    os.chmod(main, 0o640)
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+
+    calls = 0
+
+    def _drop_entry(path: Path) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        entries, errs, opts = real_load(path)
+        if calls > 1:
+            return (list(entries[:-1]), list(errs), dict(opts))
+        return (list(entries), list(errs), dict(opts))
+
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+            side_effect=_drop_entry,
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        adapter.apply_verdict(_verdict("PM1"), write=True)
+    assert main.read_text(encoding="utf-8") == original
+    assert (os.stat(main).st_mode & 0o777) == 0o640
+
+    # Simulate reload raising RuntimeError -> restores original bytes & mode
+    calls = 0
+
+    def _boom_reload(path: Path) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("reload boom")
+        return real_load(path)
+
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+            side_effect=_boom_reload,
+        ),
+        pytest.raises(RuntimeError, match="reload boom"),
+    ):
+        adapter.apply_verdict(_verdict("PM1"), write=True)
+    assert main.read_text(encoding="utf-8") == original
+    assert (os.stat(main).st_mode & 0o777) == 0o640
+
+
+def test_beancount_relocation_hydration_retriage_and_multiline_meta(tmp_path: Path) -> None:
+    from spendcomb.normalize import normalize_merchant
+    from spendcomb.state import tx_fingerprint
+
+    main = tmp_path / "full.bean"
+    main.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Alpha" "First"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+        '2026-12-02 * "Beta" "Keep #anomaly inside quotes"\n'
+        '  memo: "line one\n'
+        'line two"\n'
+        '  spendcomb_verdict: "ignore"\n'
+        "  Liabilities:CardA -20.00 USD\n"
+        "  Expenses:Misc 20.00 USD\n",
+        encoding="utf-8",
+    )
+    adapter = BeancountAdapter(main, flag_transactions=True)
+    txs = adapter.load_transactions()
+    assert txs[1].verdict == "ignore"
+
+    # Annotate first tx as fraud (shifts line numbers for second tx!)
+    assert adapter.apply_verdict(_verdict(txs[0].tx_id, "fraud", "bad"), write=True) is True
+    # Now annotate second tx using its STALE tx_id plus canonical fingerprint
+    beta_fp = tx_fingerprint(
+        txs[1].account,
+        txs[1].currency,
+        txs[1].posted_date,
+        txs[1].amount,
+        normalize_merchant(txs[1].payee, txs[1].narration),
+    )
+    stale_beta = VerdictRecord(
+        tx_id="bc-stale",
+        fingerprint=beta_fp,
+        verdict="fraud",
+        reviewed_at=datetime.date(2026, 12, 23),
+        note="check",
+    )
+    assert adapter.apply_verdict(stale_beta, write=True) is True
+    after_fraud = main.read_text(encoding="utf-8")
+    assert '2026-12-02 ! "Beta" "Keep #anomaly inside quotes" #anomaly' in after_fraud
+    assert after_fraud.count('spendcomb_verdict: "fraud"') == 2
+
+    # Re-triage Beta from fraud -> legit with empty note: unflags, strips outer #anomaly,
+    # keeps quoted #anomaly, removes stale spendcomb_note!
+    legit_beta = VerdictRecord(
+        tx_id="bc-stale",
+        fingerprint=beta_fp,
+        verdict="legit",
+        reviewed_at=datetime.date(2026, 12, 24),
+        note="",
+    )
+    assert adapter.apply_verdict(legit_beta, write=True) is True
+    after_legit = main.read_text(encoding="utf-8")
+    assert '2026-12-02 * "Beta" "Keep #anomaly inside quotes"\n' in after_legit
+    assert "spendcomb_note" not in after_legit.split('"Beta"')[1]
+
+    # Ambiguous fingerprint relocation across duplicate entries returns False without editing
+    dup = tmp_path / "dup.bean"
+    dup_src = (
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Twin" "Dup"\n'
+        "  Liabilities:CardA -5.00 USD\n"
+        "  Expenses:Misc 5.00 USD\n"
+        '2026-12-01 * "Twin" "Dup"\n'
+        "  Liabilities:CardA -5.00 USD\n"
+        "  Expenses:Misc 5.00 USD\n"
+    )
+    dup.write_text(dup_src, encoding="utf-8")
+    twin_fp = tx_fingerprint(
+        "Liabilities:CardA",
+        "USD",
+        datetime.date(2026, 12, 1),
+        Decimal("5.00"),
+        "twin",
+    )
+    assert (
+        BeancountAdapter(dup).apply_verdict(
+            VerdictRecord("bc-missing", twin_fp, "fraud", datetime.date(2026, 12, 23)),
+            write=True,
+        )
+        is False
+    )
+    assert dup.read_text(encoding="utf-8") == dup_src

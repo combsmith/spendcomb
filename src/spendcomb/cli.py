@@ -21,6 +21,7 @@ from spendcomb.adapters import (
     BeancountAdapter,
     load_simplefin_transactions,
     load_transactions_auto,
+    load_transactions_bundle,
 )
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.engine import run_scan
@@ -73,6 +74,12 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
         "--enable-ml",
         action="store_true",
         help="Enable optional scikit-learn/scipy ECOD outlier detector (spendcomb[ml]).",
+    )
+    parser.add_argument(
+        "--csv-amount-sign",
+        choices=("outflow_positive", "outflow_negative"),
+        default=None,
+        help="Override CSV Amount column sign convention.",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")
@@ -225,7 +232,12 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
     cfg = load_config(cfg_path)
     if args.lookback_days is not None and args.lookback_days < 1:
         raise ConfigurationError(f"--lookback-days must be >= 1, got {args.lookback_days}")
-    if args.lookback_days is not None or args.active_only or args.enable_ml:
+    if (
+        args.lookback_days is not None
+        or args.active_only
+        or args.enable_ml
+        or args.csv_amount_sign is not None
+    ):
         cfg = replace(
             cfg,
             lookback_days=(
@@ -233,6 +245,7 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
             ),
             active_only=True if args.active_only else cfg.active_only,
             enable_ml=True if args.enable_ml else cfg.enable_ml,
+            csv_amount_sign=args.csv_amount_sign or cfg.csv_amount_sign,
         )
     return cfg, state_path
 
@@ -248,14 +261,23 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     if not args.target:
         raise SpendCombError("Provide a target path/URL or pass --sandbox")
     raw_target = str(args.target)
-    if raw_target.startswith(("https://", "http://")):
+    removed_ids: frozenset[str] = frozenset()
+    if raw_target.lower().startswith(("https://", "http://")):
         if args.fmt not in ("auto", "simplefin"):
             raise ConfigurationError("URL targets are only supported for --format simplefin")
         txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
     else:
-        _, txs = load_transactions_auto(_sanitize_cli_path(raw_target), fmt=args.fmt, config=cfg)
+        _, txs, removed_ids = load_transactions_bundle(
+            _sanitize_cli_path(raw_target), fmt=args.fmt, config=cfg
+        )
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    return run_scan(txs, config=cfg, state=store, as_of_date=_parse_optional_iso(args.as_of))
+    return run_scan(
+        txs,
+        config=cfg,
+        state=store,
+        as_of_date=_parse_optional_iso(args.as_of),
+        removed_ids=removed_ids,
+    )
 
 
 def _format_findings_text(findings: Sequence[Finding]) -> str:

@@ -17,7 +17,7 @@ from typing import Any, cast
 
 from spendcomb import __version__
 from spendcomb._safe_io import PinnedDir
-from spendcomb.adapters import BeancountAdapter, load_transactions_auto
+from spendcomb.adapters import BeancountAdapter, load_transactions_auto, load_transactions_bundle
 from spendcomb.cli import _sanitize_cli_path
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.detectors.creep import _merchant_matches
@@ -180,14 +180,25 @@ def _safe_scan(
     lookback_days: int | None = None,
     active_only: bool = False,
 ) -> ScanResult:
-    txs, store, cfg, effective_date = _load_runtime_data(
-        sandbox=sandbox,
-        target_path=target_path,
-        fmt=fmt,
-        config_path=config_path,
-        state_path=state_path,
-        as_of=as_of,
-    )
+    removed_ids: frozenset[str] = frozenset()
+    if not sandbox and target_path is not None:
+        cfg = load_config(config_path)
+        _, txs, removed_ids = load_transactions_bundle(target_path, fmt=fmt, config=cfg)
+        store = StateStore.load(state_path) if state_path is not None else StateStore()
+        effective_date = (
+            datetime.date.fromisoformat(validate_iso_date(as_of))
+            if as_of
+            else datetime.date.today()
+        )
+    else:
+        txs, store, cfg, effective_date = _load_runtime_data(
+            sandbox=sandbox,
+            target_path=target_path,
+            fmt=fmt,
+            config_path=config_path,
+            state_path=state_path,
+            as_of=as_of,
+        )
     if lookback_days is not None and lookback_days < 0:
         raise ConfigurationError("lookback_days must be >= 0")
     if lookback_days is not None or active_only:
@@ -196,7 +207,9 @@ def _safe_scan(
             lookback_days=lookback_days if lookback_days is not None else cfg.lookback_days,
             active_only=True if active_only else cfg.active_only,
         )
-    return run_scan(txs, config=cfg, state=store, as_of_date=effective_date)
+    return run_scan(
+        txs, config=cfg, state=store, as_of_date=effective_date, removed_ids=removed_ids
+    )
 
 
 def _restore_mcp_state(state_path: Path, prior_state_bytes: bytes | None) -> None:
