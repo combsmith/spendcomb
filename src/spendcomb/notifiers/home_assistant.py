@@ -5,10 +5,16 @@ from __future__ import annotations
 import json
 import re
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Sequence
 
-from spendcomb._safe_io import build_safe_opener, read_bounded_response, validate_endpoint_url
+from spendcomb._safe_io import (
+    build_safe_opener,
+    read_bounded_response,
+    resolve_pinned_address,
+    validate_endpoint_url,
+)
 from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.models import Finding, SeverityType
 from spendcomb.notifiers.webhook import filter_new_findings
@@ -42,8 +48,12 @@ class HomeAssistantNotifier:
         timeout: float = 10.0,
     ) -> None:
         _validate_ha_inputs(service, token)
-        cleaned_base = base_url.rstrip("/")
+        cleaned_base = base_url.strip().rstrip("/")
+        parsed_base = urllib.parse.urlsplit(cleaned_base)
+        if parsed_base.query or parsed_base.fragment:
+            raise ConfigurationError("Home Assistant base_url must not contain query or fragment")
         self.base_url = validate_endpoint_url(cleaned_base, allow_local_targets=allow_local_targets)
+        resolve_pinned_address(self.base_url, allow_local_targets=allow_local_targets)
         self.token = token
         self.service = service
         self.allow_local_targets = allow_local_targets
@@ -84,6 +94,7 @@ class HomeAssistantNotifier:
         endpoint = validate_endpoint_url(
             self._service_url(), allow_local_targets=self.allow_local_targets
         )
+        pinned = resolve_pinned_address(endpoint, allow_local_targets=self.allow_local_targets)
         req = urllib.request.Request(  # noqa: S310
             endpoint,
             data=body,
@@ -94,7 +105,10 @@ class HomeAssistantNotifier:
             },
             method="POST",
         )
-        opener = build_safe_opener(allow_local_targets=self.allow_local_targets)
+        opener = build_safe_opener(
+            allow_local_targets=self.allow_local_targets,
+            pinned_address=pinned,
+        )
         try:
             with opener.open(req, timeout=self.timeout) as resp:
                 status = int(getattr(resp, "status", resp.getcode()))

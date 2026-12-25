@@ -373,3 +373,192 @@ def test_pinned_https_opener_dials_pinned_address(monkeypatch: pytest.MonkeyPatc
         with pytest.raises(urllib.error.URLError):
             opener.open("https://pinned.invalid:8443/x", timeout=5)
     assert calls and calls[0][0] == ("93.184.216.34", 8443)
+
+
+def test_local_only_plaintext_http_and_ipv4_mapped_guards() -> None:
+    with pytest.raises(UnsafeEndpointError, match="Plaintext HTTP"):
+        validate_endpoint_url("http://93.184.216.34/hook", allow_local_targets=True)
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 80))]):
+        with pytest.raises(UnsafeEndpointError, match="Plaintext HTTP"):
+            validate_endpoint_url("http://example.com/hook", allow_local_targets=True)
+    assert (
+        validate_endpoint_url("http://127.0.0.1:8123/api", allow_local_targets=True)
+        == "http://127.0.0.1:8123/api"
+    )
+    assert (
+        validate_endpoint_url("https://93.184.216.34/api", allow_local_targets=True)
+        == "https://93.184.216.34/api"
+    )
+    with pytest.raises(UnsafeEndpointError, match="Plaintext HTTP"):
+        resolve_pinned_address("http://[::ffff:93.184.216.34]/hook", allow_local_targets=True)
+    assert (
+        resolve_pinned_address("http://[::ffff:127.0.0.1]:8123/api", allow_local_targets=True)
+        == "::ffff:127.0.0.1"
+    )
+
+
+def test_redirect_downgrade_relative_and_origin_header_stripping() -> None:
+    handler = _SafeRedirectHandler(allow_local_targets=True)
+    https_req = urllib.request.Request(
+        "https://example.com/a",
+        headers={"Authorization": "Bearer secret", "Cookie": "sid=1"},
+        method="GET",
+    )
+    https_req.add_unredirected_header("Proxy-Authorization", "Basic abc")
+    # Block https -> http downgrade even when allow_local_targets=True.
+    with pytest.raises(UnsafeEndpointError, match="downgrade"):
+        handler.redirect_request(https_req, None, 302, "Found", {}, "http://127.0.0.1:8123/b")
+
+    # Relative Location resolves via urljoin and keeps Authorization on same effective origin.
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))]):
+        same_origin = handler.redirect_request(
+            urllib.request.Request(
+                "https://example.com:443/a",
+                headers={"Authorization": "Bearer keep"},
+                method="GET",
+            ),
+            None,
+            302,
+            "Found",
+            {},
+            "/next/page",
+        )
+    assert same_origin.full_url == "https://example.com:443/next/page"
+    assert same_origin.get_header("Authorization") == "Bearer keep"
+
+    # Port-only origin change strips Authorization, Proxy-Authorization, and Cookie.
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 8443))]):
+        cross_port = handler.redirect_request(
+            https_req,
+            None,
+            302,
+            "Found",
+            {},
+            "https://example.com:8443/b",
+        )
+    assert not cross_port.has_header("Authorization")
+    assert not cross_port.has_header("Proxy-authorization")
+    assert not cross_port.has_header("Cookie")
+
+
+def test_pinned_opener_disables_ambient_proxy_and_repins_per_hop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import http.server
+    import threading
+    from typing import Any
+
+    monkeypatch.setenv("HTTP_PROXY", "http://198.51.100.99:3128")
+    monkeypatch.setenv("HTTPS_PROXY", "http://198.51.100.99:3128")
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+
+    seen_auth_b: list[str | None] = []
+    server_b_port: list[int] = []
+
+    class _ServerB(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            seen_auth_b.append(self.headers.get("Authorization"))
+            body = b"hop-b-ok"
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    class _ServerA(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", f"http://second.local:{server_b_port[0]}/final")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: object) -> None:
+            return
+
+    srv_b = http.server.HTTPServer(("127.0.0.1", 0), _ServerB)
+    server_b_port.append(srv_b.server_address[1])
+    srv_a = http.server.HTTPServer(("127.0.0.1", 0), _ServerA)
+    port_a = srv_a.server_address[1]
+    t_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    t_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+    try:
+        opener = build_safe_opener(allow_local_targets=True, pinned_address="127.0.0.1")
+        # ProxyHandler({}) suppresses the default env-reading ProxyHandler without
+        # registering any *_open method in opener.handlers.
+        assert not any(
+            isinstance(h, urllib.request.ProxyHandler) and h.proxies for h in opener.handlers
+        )
+        real_getaddrinfo = socket.getaddrinfo
+        looked_up: list[str] = []
+
+        def _fake_dns(host: str, port: object, *args: Any, **kwargs: Any) -> Any:
+            looked_up.append(host)
+            assert host != "first.invalid", "initial pinned hop must not resolve DNS"
+            if host == "second.local":
+                return [(2, 1, 6, "", ("127.0.0.1", int(port or 80)))]
+            return real_getaddrinfo(host, port, *args, **kwargs)
+
+        req = urllib.request.Request(
+            f"http://first.invalid:{port_a}/start",
+            headers={"Authorization": "Bearer tok"},
+            method="GET",
+        )
+        with patch("socket.getaddrinfo", _fake_dns):
+            with opener.open(req, timeout=5) as resp:
+                assert resp.read() == b"hop-b-ok"
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()
+        t_a.join(timeout=5)
+        t_b.join(timeout=5)
+    assert "second.local" in looked_up
+    assert seen_auth_b == [None]
+
+
+def test_pinned_https_tls_floor_no_downgrade_and_fd_cleanup() -> None:
+    import ssl
+
+    raw_sock = MagicMock()
+    wrapped_sock = MagicMock()
+
+    ctx_default = ssl.create_default_context()
+    ctx_default.minimum_version = ssl.TLSVersion.MINIMUM_SUPPORTED
+    conn_floor = _PinnedHTTPSConnection("pinned.invalid", port=443, timeout=5, context=ctx_default)
+    conn_floor.pinned_address = "93.184.216.34"
+    with (
+        patch("spendcomb._safe_io.socket.create_connection", return_value=raw_sock),
+        patch("socket.getaddrinfo", side_effect=AssertionError("must not resolve DNS")),
+        patch.object(ctx_default, "wrap_socket", return_value=wrapped_sock) as mock_wrap,
+    ):
+        conn_floor.connect()
+    assert ctx_default.minimum_version == ssl.TLSVersion.TLSv1_2
+    mock_wrap.assert_called_once_with(raw_sock, server_hostname="pinned.invalid")
+
+    ctx_v13 = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx_v13.minimum_version = ssl.TLSVersion.TLSv1_3
+    conn_v13 = _PinnedHTTPSConnection("pinned.invalid", port=443, timeout=5, context=ctx_v13)
+    conn_v13.pinned_address = "93.184.216.34"
+    with (
+        patch("spendcomb._safe_io.socket.create_connection", return_value=raw_sock),
+        patch.object(ctx_v13, "wrap_socket", return_value=wrapped_sock),
+    ):
+        conn_v13.connect()
+    assert ctx_v13.minimum_version == ssl.TLSVersion.TLSv1_3
+
+    fail_sock = MagicMock()
+    ctx_fail = ssl.create_default_context()
+    conn_fail = _PinnedHTTPSConnection("pinned.invalid", port=443, timeout=5, context=ctx_fail)
+    conn_fail.pinned_address = "93.184.216.34"
+    with (
+        patch("spendcomb._safe_io.socket.create_connection", return_value=fail_sock),
+        patch.object(ctx_fail, "wrap_socket", side_effect=ssl.SSLError("boom")),
+        pytest.raises(ssl.SSLError, match="boom"),
+    ):
+        conn_fail.connect()
+    fail_sock.close.assert_called_once()

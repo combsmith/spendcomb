@@ -333,31 +333,50 @@ def _is_disallowed_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
     )
 
 
-def _check_resolved_host(hostname: str, port: int, *, allow_local_targets: bool) -> None:
-    if allow_local_targets:
+def _effective_origin(parsed: urllib.parse.SplitResult) -> tuple[str, str, int]:
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    port = parsed.port or (443 if scheme == "https" else 80)
+    return (scheme, host, port)
+
+
+def _check_resolved_host(
+    hostname: str,
+    port: int,
+    *,
+    allow_local_targets: bool,
+    scheme: str = "https",
+) -> None:
+    if allow_local_targets and scheme != "http":
         return
     try:
         ip_literal = ipaddress.ip_address(hostname)
     except ValueError:
         ip_literal = None
     if ip_literal is not None:
-        if _is_disallowed_ip(ip_literal):
+        if not allow_local_targets and _is_disallowed_ip(ip_literal):
             raise UnsafeEndpointError(f"Blocked non-public IP target: {hostname}")
+        if scheme == "http" and not _is_disallowed_ip(ip_literal):
+            raise UnsafeEndpointError("Plaintext HTTP is only allowed for local addresses")
         return
     try:
         infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise UnsafeEndpointError(f"Cannot resolve host: {hostname}") from exc
+    if not infos:
+        raise UnsafeEndpointError(f"Cannot resolve host: {hostname}")
     for info in infos:
         sockaddr = info[4]
         addr_str = str(sockaddr[0])
         if "%" in addr_str:
             addr_str = addr_str.split("%", 1)[0]
         resolved = ipaddress.ip_address(addr_str)
-        if _is_disallowed_ip(resolved):
+        if not allow_local_targets and _is_disallowed_ip(resolved):
             raise UnsafeEndpointError(
                 f"Blocked non-public resolved address for host {hostname}: {resolved}"
             )
+        if scheme == "http" and not _is_disallowed_ip(resolved):
+            raise UnsafeEndpointError("Plaintext HTTP is only allowed for local addresses")
 
 
 def validate_endpoint_url(
@@ -383,8 +402,16 @@ def validate_endpoint_url(
         raise UnsafeEndpointError(f"Missing hostname in URL: {redact_url(raw_url)}")
     port = parsed.port or (443 if scheme == "https" else 80)
     if resolve_dns:
-        _check_resolved_host(hostname, port, allow_local_targets=allow_local_targets)
+        _check_resolved_host(
+            hostname,
+            port,
+            allow_local_targets=allow_local_targets,
+            scheme=scheme,
+        )
     return raw_url
+
+
+_SENSITIVE_REDIRECT_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -407,14 +434,22 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
             raise UnsafeEndpointError(
                 f"Refusing HTTP {code} redirect for mutating request ({method})"
             )
-        validate_endpoint_url(newurl, allow_local_targets=self._allow_local_targets)
-        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        resolved_newurl = urllib.parse.urljoin(req.full_url, newurl)
+        old_parsed = urllib.parse.urlsplit(req.full_url)
+        new_parsed = urllib.parse.urlsplit(resolved_newurl)
+        if old_parsed.scheme.lower() == "https" and new_parsed.scheme.lower() != "https":
+            raise UnsafeEndpointError(
+                f"Refusing HTTPS downgrade redirect to {redact_url(resolved_newurl)}"
+            )
+        validate_endpoint_url(resolved_newurl, allow_local_targets=self._allow_local_targets)
+        redirected = super().redirect_request(req, fp, code, msg, headers, resolved_newurl)
         if redirected is None:
-            raise UnsafeEndpointError(f"Disallowed redirect to {redact_url(newurl)}")
-        old_host = urllib.parse.urlsplit(req.full_url).hostname
-        new_host = urllib.parse.urlsplit(newurl).hostname
-        if old_host != new_host:
-            redirected.remove_header("Authorization")
+            raise UnsafeEndpointError(f"Disallowed redirect to {redact_url(resolved_newurl)}")
+        if _effective_origin(old_parsed) != _effective_origin(new_parsed):
+            for hdr_map in (redirected.headers, redirected.unredirected_hdrs):
+                for key in list(hdr_map):
+                    if key.lower() in _SENSITIVE_REDIRECT_HEADERS:
+                        del hdr_map[key]
         return redirected
 
 
@@ -441,9 +476,28 @@ def resolve_pinned_address(raw_url: str, *, allow_local_targets: bool = False) -
     for addr in addrs:
         if not allow_local_targets and _is_disallowed_ip(addr):
             raise UnsafeEndpointError(f"Blocked non-public resolved address: {addr}")
-        if parsed.scheme.lower() == "http" and addr.is_global:
+        if parsed.scheme.lower() == "http" and not _is_disallowed_ip(addr):
             raise UnsafeEndpointError("Plaintext HTTP is only allowed for local addresses")
     return str(addrs[0])
+
+
+class _PinState:
+    """Tracks the pre-validated IP for the initial origin and re-pins on cross-origin hops."""
+
+    def __init__(self, initial_address: str | None, *, allow_local_targets: bool) -> None:
+        self._initial_address = initial_address
+        self._initial_origin: tuple[str, str, int] | None = None
+        self._allow_local_targets = allow_local_targets
+
+    def resolve_for(self, req: urllib.request.Request) -> str:
+        origin = _effective_origin(urllib.parse.urlsplit(req.full_url))
+        if self._initial_address is not None:
+            if self._initial_origin is None:
+                self._initial_origin = origin
+                return self._initial_address
+            if origin == self._initial_origin:
+                return self._initial_address
+        return resolve_pinned_address(req.full_url, allow_local_targets=self._allow_local_targets)
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -464,18 +518,41 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         sock = socket.create_connection(
             (self.pinned_address, self.port), self.timeout, self.source_address
         )
-        context: ssl.SSLContext = getattr(self, "_context", None) or ssl.create_default_context()
-        context.minimum_version = ssl.TLSVersion.TLSv1_2
-        self.sock = context.wrap_socket(sock, server_hostname=self.host)
+        try:
+            context: ssl.SSLContext = (
+                getattr(self, "_context", None) or ssl.create_default_context()
+            )
+            min_ver = context.minimum_version
+            if not isinstance(min_ver, int) or min_ver < ssl.TLSVersion.TLSv1_2:
+                context.minimum_version = ssl.TLSVersion.TLSv1_2
+            self.sock = context.wrap_socket(sock, server_hostname=self.host)
+        except BaseException:
+            sock.close()
+            raise
 
 
 class _PinnedHTTPHandler(urllib.request.HTTPHandler):
-    def __init__(self, address: str) -> None:
+    def __init__(
+        self,
+        address: str | None = None,
+        *,
+        allow_local_targets: bool = False,
+        pin_state: _PinState | None = None,
+    ) -> None:
         super().__init__()
         self._address = address
+        self._allow_local_targets = allow_local_targets
+        self._pin_state = pin_state
+
+    def _pin_for(self, req: urllib.request.Request) -> str:
+        if self._pin_state is not None:
+            return self._pin_state.resolve_for(req)
+        if self._address is not None:
+            return self._address
+        return resolve_pinned_address(req.full_url, allow_local_targets=self._allow_local_targets)
 
     def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        address = self._address
+        address = self._pin_for(req)
 
         class _Conn(_PinnedHTTPConnection):
             pinned_address = address
@@ -484,12 +561,27 @@ class _PinnedHTTPHandler(urllib.request.HTTPHandler):
 
 
 class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
-    def __init__(self, address: str) -> None:
+    def __init__(
+        self,
+        address: str | None = None,
+        *,
+        allow_local_targets: bool = False,
+        pin_state: _PinState | None = None,
+    ) -> None:
         super().__init__()
         self._address = address
+        self._allow_local_targets = allow_local_targets
+        self._pin_state = pin_state
+
+    def _pin_for(self, req: urllib.request.Request) -> str:
+        if self._pin_state is not None:
+            return self._pin_state.resolve_for(req)
+        if self._address is not None:
+            return self._address
+        return resolve_pinned_address(req.full_url, allow_local_targets=self._allow_local_targets)
 
     def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
-        address = self._address
+        address = self._pin_for(req)
 
         class _Conn(_PinnedHTTPSConnection):
             pinned_address = address
@@ -500,12 +592,16 @@ class _PinnedHTTPSHandler(urllib.request.HTTPSHandler):
 def build_safe_opener(
     *, allow_local_targets: bool = False, pinned_address: str | None = None
 ) -> urllib.request.OpenerDirector:
-    """Create a urllib opener enforcing safe redirect and SSRF validation.
+    """Create a urllib opener enforcing safe redirect, proxy isolation, and SSRF validation.
 
-    When ``pinned_address`` is given, connections go to that pre-validated IP
-    (Host header and TLS SNI/verification keep the original hostname).
+    Always pins connections to a validated IP (re-resolving and re-pinning on
+    cross-origin redirects) while keeping Host header and TLS SNI on the hostname.
     """
-    handlers: list[Any] = [_SafeRedirectHandler(allow_local_targets=allow_local_targets)]
-    if pinned_address is not None:
-        handlers += [_PinnedHTTPHandler(pinned_address), _PinnedHTTPSHandler(pinned_address)]
+    pin_state = _PinState(pinned_address, allow_local_targets=allow_local_targets)
+    handlers: list[Any] = [
+        urllib.request.ProxyHandler({}),
+        _SafeRedirectHandler(allow_local_targets=allow_local_targets),
+        _PinnedHTTPHandler(allow_local_targets=allow_local_targets, pin_state=pin_state),
+        _PinnedHTTPSHandler(allow_local_targets=allow_local_targets, pin_state=pin_state),
+    ]
     return urllib.request.build_opener(*handlers)

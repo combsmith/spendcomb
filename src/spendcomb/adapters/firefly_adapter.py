@@ -15,6 +15,7 @@ from spendcomb._safe_io import (
     build_safe_opener,
     read_bounded_response,
     read_bounded_text,
+    resolve_pinned_address,
     validate_endpoint_url,
 )
 from spendcomb.exceptions import ConfigurationError
@@ -135,6 +136,7 @@ class FireflyAdapter:
             raise ConfigurationError("Firefly base_url and api_token are required for API calls")
         url = f"{self.base_url}{endpoint}"
         validate_endpoint_url(url, allow_local_targets=self.allow_local_targets)
+        pinned = resolve_pinned_address(url, allow_local_targets=self.allow_local_targets)
         headers = {
             "Authorization": f"Bearer {self.api_token}",
             "Accept": "application/json",
@@ -144,7 +146,10 @@ class FireflyAdapter:
             body = json.dumps(payload).encode("utf-8")
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)  # noqa: S310
-        opener = build_safe_opener(allow_local_targets=self.allow_local_targets)
+        opener = build_safe_opener(
+            allow_local_targets=self.allow_local_targets,
+            pinned_address=pinned,
+        )
         with opener.open(req, timeout=30) as resp:
             raw = read_bounded_response(resp)
         data = json.loads(raw.decode("utf-8"))

@@ -17,9 +17,10 @@ from spendcomb._safe_io import (
     read_bounded_response,
     read_bounded_text,
     redact_url,
+    resolve_pinned_address,
     validate_endpoint_url,
 )
-from spendcomb.exceptions import ConfigurationError
+from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import Transaction, TxStatus, VerdictRecord
 from spendcomb.sanitizers import clean_text
 
@@ -91,17 +92,22 @@ def fetch_simplefin_payload(
     stripped_url, auth_header = extract_basic_auth_from_url(access_url)
     clean_url = _ensure_accounts_path(stripped_url)
     validate_endpoint_url(clean_url, allow_local_targets=allow_local_targets)
+    pinned = resolve_pinned_address(clean_url, allow_local_targets=allow_local_targets)
     headers = {"Accept": "application/json"}
     if auth_header:
         headers["Authorization"] = auth_header
     req = urllib.request.Request(clean_url, headers=headers, method="GET")  # noqa: S310
-    opener = build_safe_opener(allow_local_targets=allow_local_targets)
+    opener = build_safe_opener(allow_local_targets=allow_local_targets, pinned_address=pinned)
     try:
         with opener.open(req, timeout=timeout) as resp:
             raw = read_bounded_response(resp)
+        data = json.loads(raw.decode("utf-8"))
+    except SpendCombError:
+        raise
     except Exception as exc:
-        raise RuntimeError(f"SimpleFIN fetch failed for {redact_url(access_url)}: {exc}") from exc
-    data = json.loads(raw.decode("utf-8"))
+        raise ConfigurationError(
+            f"SimpleFIN fetch failed for {redact_url(access_url)}: {exc}"
+        ) from exc
     if not isinstance(data, dict):
         raise ConfigurationError("SimpleFIN response must be a JSON object")
     return data
