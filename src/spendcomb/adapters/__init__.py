@@ -13,7 +13,11 @@ from spendcomb.adapters.csv_adapter import CsvAdapter, load_csv_transactions
 from spendcomb.adapters.firefly_adapter import FireflyAdapter, load_firefly_transactions
 from spendcomb.adapters.hledger_adapter import HledgerAdapter, load_hledger_transactions
 from spendcomb.adapters.ofx_adapter import OfxAdapter, load_ofx_transactions
-from spendcomb.adapters.plaid_adapter import PlaidAdapter, load_plaid_transactions
+from spendcomb.adapters.plaid_adapter import (
+    PlaidAdapter,
+    load_plaid_raw,
+    load_plaid_transactions,
+)
 from spendcomb.adapters.simplefin import SimpleFinAdapter, load_simplefin_transactions
 from spendcomb.config import SpendCombConfig
 from spendcomb.exceptions import ConfigurationError
@@ -41,7 +45,7 @@ def _sniff_json_format(payload: Any) -> str:
 def detect_format(target: Path | str) -> str:
     """Infer ledger/export adapter format from URL scheme, extension, or JSON keys."""
     raw = str(target)
-    if raw.startswith(("https://", "http://")):
+    if raw.lower().startswith(("https://", "http://")):
         return "simplefin"
     path = Path(target)
     if path.is_dir():
@@ -68,8 +72,46 @@ def detect_format(target: Path | str) -> str:
     raise ConfigurationError(f"Unsupported input format for {path}")
 
 
+def load_transactions_bundle(
+    target: Path | str,
+    *,
+    fmt: str = "auto",
+    config: SpendCombConfig | None = None,
+) -> tuple[str, list[Transaction], frozenset[str]]:
+    """Load transactions plus optional removed_ids for single-pass reconciliation."""
+    cfg = config or SpendCombConfig()
+    resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
+    if resolved_fmt == "simplefin":
+        return (
+            resolved_fmt,
+            load_simplefin_transactions(target, allow_local_targets=cfg.allow_local_targets),
+            frozenset(),
+        )
+    path = Path(target)
+    if resolved_fmt == "csv":
+        return (
+            resolved_fmt,
+            load_csv_transactions(path, amount_sign=cfg.csv_amount_sign),
+            frozenset(),
+        )
+    if resolved_fmt == "ofx":
+        return resolved_fmt, load_ofx_transactions(path), frozenset()
+    if resolved_fmt == "plaid":
+        txs, removed = load_plaid_raw(path)
+        return resolved_fmt, txs, removed
+    if resolved_fmt == "hledger":
+        return resolved_fmt, load_hledger_transactions(path), frozenset()
+    if resolved_fmt == "firefly":
+        return resolved_fmt, load_firefly_transactions(path), frozenset()
+    if resolved_fmt == "actual":
+        return resolved_fmt, load_actual_transactions(path), frozenset()
+    if resolved_fmt == "beancount":
+        return resolved_fmt, load_beancount_transactions(path), frozenset()
+    raise ConfigurationError(f"Unsupported adapter format: {resolved_fmt!r}")
+
+
 def load_transactions_auto(
-    target: Path,
+    target: Path | str,
     *,
     fmt: str = "auto",
     config: SpendCombConfig | None = None,
@@ -77,30 +119,15 @@ def load_transactions_auto(
     """Load normalized transactions using explicit or auto-detected adapter format."""
     cfg = config or SpendCombConfig()
     resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
-    if resolved_fmt == "csv":
-        return resolved_fmt, load_csv_transactions(target)
-    if resolved_fmt == "ofx":
-        return resolved_fmt, load_ofx_transactions(target)
     if resolved_fmt == "plaid":
         return resolved_fmt, load_plaid_transactions(
-            target,
+            Path(target),
             pending_window_days=cfg.pending_match_window_days,
             account_aliases=cfg.account_aliases or None,
             merchant_aliases=cfg.merchant_aliases or None,
         )
-    if resolved_fmt == "simplefin":
-        return resolved_fmt, load_simplefin_transactions(
-            target, allow_local_targets=cfg.allow_local_targets
-        )
-    if resolved_fmt == "hledger":
-        return resolved_fmt, load_hledger_transactions(target)
-    if resolved_fmt == "firefly":
-        return resolved_fmt, load_firefly_transactions(target)
-    if resolved_fmt == "actual":
-        return resolved_fmt, load_actual_transactions(target)
-    if resolved_fmt == "beancount":
-        return resolved_fmt, load_beancount_transactions(target)
-    raise ConfigurationError(f"Unsupported adapter format: {resolved_fmt!r}")
+    resolved_fmt, txs, _ = load_transactions_bundle(target, fmt=resolved_fmt, config=cfg)
+    return resolved_fmt, txs
 
 
 __all__ = [
@@ -119,7 +146,9 @@ __all__ = [
     "load_firefly_transactions",
     "load_hledger_transactions",
     "load_ofx_transactions",
+    "load_plaid_raw",
     "load_plaid_transactions",
     "load_simplefin_transactions",
     "load_transactions_auto",
+    "load_transactions_bundle",
 ]

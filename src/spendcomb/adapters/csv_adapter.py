@@ -52,9 +52,12 @@ def _parse_decimal(raw: str) -> Decimal:
     if cleaned.startswith("(") and cleaned.endswith(")"):
         cleaned = f"-{cleaned[1:-1]}"
     try:
-        return Decimal(cleaned)
+        val = Decimal(cleaned)
     except InvalidOperation as exc:
         raise ConfigurationError(f"Invalid CSV decimal amount: {raw!r}") from exc
+    if not val.is_finite():
+        raise ConfigurationError(f"CSV decimal amount must be finite: {raw!r}")
+    return val
 
 
 def _resolve_amount(row: dict[str, str], amount_sign: AmountSign) -> Decimal:
@@ -64,11 +67,15 @@ def _resolve_amount(row: dict[str, str], amount_sign: AmountSign) -> Decimal:
         return -value if amount_sign == "outflow_negative" else value
     raw_debit = _pick(row, _DEBIT_KEYS)
     raw_credit = _pick(row, _CREDIT_KEYS)
-    if raw_debit:
-        return abs(_parse_decimal(raw_debit))
-    if raw_credit:
-        return -abs(_parse_decimal(raw_credit))
-    raise ConfigurationError(f"CSV row missing amount/debit/credit columns: {row!r}")
+    if not raw_debit and not raw_credit:
+        raise ConfigurationError(f"CSV row missing amount/debit/credit columns: {row!r}")
+    debit_dec = abs(_parse_decimal(raw_debit)) if raw_debit else Decimal("0")
+    credit_dec = abs(_parse_decimal(raw_credit)) if raw_credit else Decimal("0")
+    if debit_dec > 0 and credit_dec > 0:
+        return debit_dec - credit_dec
+    if credit_dec > 0:
+        return -credit_dec
+    return debit_dec
 
 
 def _resolve_status(raw: str) -> TxStatus:

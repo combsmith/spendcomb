@@ -530,6 +530,8 @@ class SpendCombExtension(FavaExtensionBase):
             self.main_bean,
             ledger_root=self.ledger_root,
             flag_transactions=cfg.flag_transactions,
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
         )
         try:
             bean_updated = adapter.apply_verdict(rec, write=True)

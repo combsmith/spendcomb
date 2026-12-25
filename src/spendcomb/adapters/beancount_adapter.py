@@ -11,11 +11,23 @@ from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from spendcomb._safe_io import PinnedDir, read_bounded_text
-from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, UnsafeEndpointError
-from spendcomb.models import SubscriptionSeries, Transaction, TxStatus, VerdictRecord
+from spendcomb._safe_io import PinnedDir, read_bounded_bytes
+from spendcomb.exceptions import (
+    ConfigurationError,
+    InputLimitError,
+    LedgerRollbackError,
+    UnsafeEndpointError,
+)
+from spendcomb.models import (
+    SubscriptionSeries,
+    Transaction,
+    TxStatus,
+    VerdictRecord,
+    VerdictType,
+)
+from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sanitizers import (
     clean_text,
     quote_beancount_string,
@@ -23,8 +35,10 @@ from spendcomb.sanitizers import (
     validate_currency,
     validate_iso_date,
 )
+from spendcomb.state import tx_fingerprint
 
 _PAYMENT_PREFIXES = ("Assets:", "Liabilities:")
+_VALID_VERDICTS = frozenset({"legit", "cancel", "fraud", "ignore"})
 _META_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\s|$)")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
@@ -42,12 +56,36 @@ def _import_beancount() -> tuple[Any, Any]:
     return bc_loader, bc_data
 
 
+def _read_utf8_strict(path: Path) -> str:
+    try:
+        raw = read_bounded_bytes(path)
+    except (OSError, InputLimitError) as exc:
+        raise ConfigurationError(f"Unable to read Beancount ledger {path}: {exc}") from exc
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(f"Non-UTF-8 bytes in Beancount file {path.name}") from exc
+
+
 def _load_beancount_uncached(main_path: Path) -> tuple[list[Any], list[Any], dict[str, Any]]:
     """Bypass Beancount's 1-second mtime pickle cache via internal _load."""
     bc_loader, _ = _import_beancount()
+    _read_utf8_strict(main_path)
     resolved = str(main_path.resolve())
     entries, errors, options_map = bc_loader._load([(resolved, True)], None, None, None)
-    return list(entries), list(errors), dict(options_map)
+    opts = dict(options_map)
+    for inc in opts.get("include") or ():
+        inc_path = Path(str(inc))
+        if not inc_path.is_absolute():
+            inc_path = main_path.resolve().parent / inc_path
+        if inc_path.is_file():
+            _read_utf8_strict(inc_path)
+    err_list = list(errors)
+    for err in err_list:
+        if type(err).__name__ == "LoadError":
+            msg = str(getattr(err, "message", err))
+            raise ConfigurationError(f"Beancount load error: {msg}")
+    return list(entries), err_list, opts
 
 
 def _confine_path(target: Path, ledger_root: Path) -> Path:
@@ -159,8 +197,12 @@ def _build_leg_tx(
     refs: list[tuple[str, str]] = []
     if rel_file is not None and lineno > 0:
         refs.extend([("source_file", rel_file), ("source_line", str(lineno))])
-    if meta.get("spendcomb_verdict"):
+    raw_verdict = str(meta.get("spendcomb_verdict") or "").strip().lower()
+    hydrated_verdict: VerdictType | None = None
+    if raw_verdict:
         refs.append(("beancount_verdict", str(meta["spendcomb_verdict"])))
+        if raw_verdict in _VALID_VERDICTS:
+            hydrated_verdict = cast(VerdictType, raw_verdict)
     return Transaction(
         tx_id=tx_id,
         posted_date=entry.date,
@@ -171,6 +213,7 @@ def _build_leg_tx(
         currency=currency,
         status=status,
         adapter="beancount",
+        verdict=hydrated_verdict,
         external_refs=tuple(refs),
     )
 
@@ -241,12 +284,61 @@ def _split_line_ending(raw_line: str) -> tuple[str, str]:
     return raw_line, ""
 
 
+def _strip_unquoted_tags(code_part: str, remove_set: set[str]) -> tuple[str, set[str]]:
+    """Remove matching #tag tokens strictly outside quoted strings and collect remaining tags."""
+    out: list[str] = []
+    existing_tags: set[str] = set()
+    in_quotes = False
+    escaped = False
+    idx = 0
+    n = len(code_part)
+    while idx < n:
+        ch = code_part[idx]
+        if in_quotes:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            idx += 1
+            continue
+        if ch == '"':
+            in_quotes = True
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == "#" and (idx == 0 or code_part[idx - 1].isspace()):
+            end = idx + 1
+            while end < n and not code_part[end].isspace():
+                end += 1
+            tok = code_part[idx:end]
+            if tok in remove_set:
+                while out and out[-1] in (" ", "\t"):
+                    out.pop()
+                while end < n and code_part[end] in (" ", "\t"):
+                    end += 1
+                if out and end < n:
+                    out.append(" ")
+            else:
+                existing_tags.add(tok)
+                out.append(tok)
+            idx = end
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out), existing_tags
+
+
 def _rewrite_header_line(
     raw_line: str,
     *,
     expected_date: datetime.date,
     tags_to_add: Sequence[str],
+    tags_to_remove: Sequence[str] = (),
     flag_transactions: bool,
+    unflag: bool = False,
 ) -> str | None:
     """Safely rewrite a single-line header; return None on multiline header."""
     body, ending = _split_line_ending(raw_line)
@@ -258,12 +350,19 @@ def _rewrite_header_line(
 
     code_part = body[:comment_idx]
     comment_part = body[comment_idx:]
+    date_len = len(expected_date.isoformat())
     if flag_transactions:
-        date_len = len(expected_date.isoformat())
         code_part = code_part[:date_len] + re.sub(
             r"^(\s+)\*(\s+)", r"\1!\2", code_part[date_len:], count=1
         )
-    existing_tokens = set(code_part.split())
+    elif unflag:
+        code_part = code_part[:date_len] + re.sub(
+            r"^(\s+)!(\s+)", r"\1*\2", code_part[date_len:], count=1
+        )
+    remove_set = {
+        f"#{validate_beancount_tag_or_link(raw_tag.lstrip('#'))}" for raw_tag in tags_to_remove
+    }
+    code_part, existing_tokens = _strip_unquoted_tags(code_part, remove_set)
     new_tags = [
         tag
         for raw_tag in tags_to_add
@@ -274,49 +373,89 @@ def _rewrite_header_line(
         stripped = code_part.rstrip(" \t")
         trailing_ws = code_part[len(stripped) :] or (" " if comment_part else "")
         code_part = f"{stripped} {' '.join(unique_new)}{trailing_ws}"
+    elif comment_part and code_part and not code_part[-1].isspace():
+        code_part = f"{code_part} "
     return f"{code_part}{comment_part}{ending}"
 
 
-def _index_metadata_block(lines: list[str], header_idx: int) -> tuple[str, dict[str, int]]:
+def _scan_quoted_state(text: str, *, in_quotes: bool, escaped: bool) -> tuple[bool, bool]:
+    for ch in text:
+        if escaped:
+            escaped = False
+            continue
+        if in_quotes:
+            if ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_quotes = False
+            continue
+        if ch == '"':
+            in_quotes = True
+        elif ch == ";":
+            break
+    return in_quotes, escaped
+
+
+def _index_metadata_block(
+    lines: list[str], header_idx: int
+) -> tuple[str, dict[str, tuple[int, int]]]:
     indent = "  "
     block_end = header_idx + 1
-    meta_lines: dict[str, int] = {}
+    meta_spans: dict[str, tuple[int, int]] = {}
     while block_end < len(lines):
         candidate = lines[block_end]
         if not candidate.startswith((" ", "\t")) or not candidate.strip():
             break
         lead = candidate[: len(candidate) - len(candidate.lstrip(" \t"))]
         indent = lead or indent
-        stripped = candidate.strip()
-        if stripped.startswith(";"):
+        line_body = candidate[len(lead) :]
+        if line_body.lstrip().startswith(";"):
             block_end += 1
             continue
-        match = re.match(r"^([a-z][a-z0-9_-]{0,63}):\s", stripped)
+        match = re.match(r"^([a-z][a-z0-9_-]{0,63}):[ \t]*(.*)$", line_body, re.DOTALL)
         if not match:
             break
-        meta_lines[match.group(1)] = block_end
+        key = match.group(1)
+        start = block_end
+        in_quotes, escaped = _scan_quoted_state(match.group(2), in_quotes=False, escaped=False)
         block_end += 1
-    return indent, meta_lines
+        while in_quotes and block_end < len(lines):
+            in_quotes, escaped = _scan_quoted_state(
+                lines[block_end], in_quotes=in_quotes, escaped=escaped
+            )
+            block_end += 1
+        meta_spans[key] = (start, block_end)
+    return indent, meta_spans
 
 
 def _update_metadata_block(
     lines: list[str],
     header_idx: int,
     metadata: dict[str, str],
+    keys_to_remove: Sequence[str] = (),
 ) -> None:
-    if not metadata:
+    if not metadata and not keys_to_remove:
         return
     eol = "\r\n" if lines[header_idx].endswith("\r\n") else "\n"
-    indent, meta_lines = _index_metadata_block(lines, header_idx)
+    indent, meta_spans = _index_metadata_block(lines, header_idx)
+    replacements: list[tuple[int, int, list[str]]] = []
     to_insert: list[str] = []
+    remove_set = set(keys_to_remove)
+    for raw_key in remove_set:
+        if raw_key in meta_spans and raw_key not in metadata:
+            start, end = meta_spans[raw_key]
+            replacements.append((start, end, []))
     for raw_key, raw_val in metadata.items():
         if not _META_KEY_RE.match(raw_key):
             raise ValueError(f"Invalid Beancount metadata key: {raw_key!r}")
         formatted = f"{indent}{raw_key}: {quote_beancount_string(raw_val)}{eol}"
-        if raw_key in meta_lines:
-            lines[meta_lines[raw_key]] = formatted
+        if raw_key in meta_spans:
+            start, end = meta_spans[raw_key]
+            replacements.append((start, end, [formatted]))
         else:
             to_insert.append(formatted)
+    for start, end, new_lines in sorted(replacements, key=lambda item: item[0], reverse=True):
+        lines[start:end] = new_lines
     if to_insert:
         lines[header_idx + 1 : header_idx + 1] = to_insert
 
@@ -344,101 +483,138 @@ class BeancountAdapter:
         *,
         ledger_root: Path | None = None,
         flag_transactions: bool = False,
+        account_aliases: dict[str, str] | None = None,
+        merchant_aliases: dict[str, str] | None = None,
     ) -> None:
         self.main_bean = main_bean.resolve()
         self.ledger_root = (ledger_root or self.main_bean.parent).resolve()
         self.flag_transactions = flag_transactions
-        self._tx_locations: dict[str, tuple[Path, int, datetime.date]] = {}
+        self.account_aliases = account_aliases
+        self.merchant_aliases = merchant_aliases
 
     def load_transactions(self) -> list[Transaction]:
-        """Load payment-leg transactions and cache source file/line coordinates."""
+        """Load payment-leg transactions from the ledger uncached."""
         _, bc_data = _import_beancount()
         entries, _, _ = _load_beancount_uncached(self.main_bean)
-        self._tx_locations.clear()
         out: list[Transaction] = []
         for entry in entries:
-            txs = _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data)
-            for tx in txs:
-                refs = dict(tx.external_refs)
-                rel_file = refs.get("source_file", "")
-                lineno = int(refs.get("source_line", "0"))
-                if rel_file and lineno > 0:
-                    target = _confine_path(self.ledger_root / rel_file, self.ledger_root)
-                    self._tx_locations[tx.tx_id] = (target, lineno, tx.posted_date)
-                out.append(tx)
+            out.extend(_entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data))
         return out
+
+    @staticmethod
+    def _restore_target(target: Path, original: str, orig_mode: int) -> None:
+        with PinnedDir(target.parent) as pdir:
+            pdir.write_atomic(target.name, lambda h: h.write(original), mode=orig_mode)
 
     def _find_tx_location(
         self,
         entries: Sequence[Any],
         tx_id: str,
         bc_data: Any,
-    ) -> tuple[Path, int, datetime.date] | None:
+        *,
+        fallback_fingerprint: str = "",
+    ) -> tuple[Path, int, datetime.date, VerdictType | None] | None:
+        fp_matches: list[tuple[Path, int, datetime.date, VerdictType | None]] = []
         for entry in entries:
             for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
-                if tx.tx_id != tx_id:
-                    continue
                 refs = dict(tx.external_refs)
                 rel_file = refs.get("source_file", "")
                 lineno = int(refs.get("source_line", "0"))
-                if rel_file and lineno > 0:
-                    return (
-                        _confine_path(self.ledger_root / rel_file, self.ledger_root),
-                        lineno,
-                        tx.posted_date,
-                    )
-        return None
+                if not rel_file or lineno <= 0:
+                    continue
+                loc = (
+                    _confine_path(self.ledger_root / rel_file, self.ledger_root),
+                    lineno,
+                    tx.posted_date,
+                    tx.verdict,
+                )
+                if tx.tx_id == tx_id:
+                    return loc
+                if fallback_fingerprint:
+                    acct = normalize_account(tx.account, self.account_aliases)
+                    mkey = normalize_merchant(tx.payee, tx.narration, self.merchant_aliases)
+                    fp = tx_fingerprint(acct, tx.currency, tx.posted_date, tx.amount, mkey)
+                    if fp == fallback_fingerprint:
+                        fp_matches.append(loc)
+        return fp_matches[0] if len(fp_matches) == 1 else None
 
     def annotate_transaction(
         self,
         tx_id: str,
         *,
         tags: Sequence[str] = (),
+        tags_to_remove: Sequence[str] = (),
         metadata: dict[str, str] | None = None,
+        keys_to_remove: Sequence[str] = (),
         flag: bool | None = None,
+        unflag: bool = False,
+        unflag_only_if_prior_fraud: bool = False,
+        fallback_fingerprint: str = "",
         write: bool = False,
     ) -> bool:
         """Surgically tag/annotate a single transaction with atomic reload verification."""
         if not write:
             return False
-        use_flag = self.flag_transactions if flag is None else flag
+        use_flag = (
+            False
+            if (unflag and flag is None)
+            else (self.flag_transactions if flag is None else flag)
+        )
 
         with _ledger_lock(self.ledger_root):
             _, bc_data = _import_beancount()
             pre_entries, pre_errors, _ = _load_beancount_uncached(self.main_bean)
-            fresh_loc = self._find_tx_location(pre_entries, tx_id, bc_data)
+            fresh_loc = self._find_tx_location(
+                pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
+            )
             if fresh_loc is None:
                 return False
-            raw_target, lineno, expected_date = fresh_loc
+            raw_target, lineno, expected_date, prior_verdict = fresh_loc
             target = _confine_path(raw_target, self.ledger_root)
-            original = read_bounded_text(target)
+            original = _read_utf8_strict(target)
+            with PinnedDir(target.parent) as pdir:
+                st = (
+                    os.stat(target.name, dir_fd=pdir.fd, follow_symlinks=False)
+                    if pdir.fd is not None
+                    else os.lstat(pdir._target(target.name))
+                )
+                orig_mode = st.st_mode & 0o777
             lines = original.splitlines(keepends=True)
             header_idx = lineno - 1
             if header_idx < 0 or header_idx >= len(lines):
                 return False
+            effective_unflag = unflag and (
+                not unflag_only_if_prior_fraud
+                or (self.flag_transactions and prior_verdict == "fraud")
+            )
             rewritten = _rewrite_header_line(
                 lines[header_idx],
                 expected_date=expected_date,
                 tags_to_add=tags,
+                tags_to_remove=tags_to_remove,
                 flag_transactions=use_flag,
+                unflag=effective_unflag,
             )
             if rewritten is None:
                 # Multiline header or shifted line — leave .bean untouched cleanly.
                 return False
             lines[header_idx] = rewritten
-            _update_metadata_block(lines, header_idx, metadata or {})
+            _update_metadata_block(lines, header_idx, metadata or {}, keys_to_remove=keys_to_remove)
             updated = "".join(lines)
             if updated == original:
                 return True
-            with PinnedDir(target.parent) as pdir:
-                pdir.write_atomic(target.name, lambda h: h.write(updated), mode=0o600)
-            _, post_errors, _ = _load_beancount_uncached(self.main_bean)
-            if len(post_errors) > len(pre_errors):
-                with PinnedDir(target.parent) as pdir:
-                    pdir.write_atomic(target.name, lambda h: h.write(original), mode=0o600)
+            self._restore_target(target, updated, orig_mode)
+            try:
+                post_entries, post_errors, _ = _load_beancount_uncached(self.main_bean)
+            except BaseException:
+                self._restore_target(target, original, orig_mode)
+                raise
+            if len(post_errors) > len(pre_errors) or len(post_entries) != len(pre_entries):
+                self._restore_target(target, original, orig_mode)
                 raise LedgerRollbackError(
-                    f"Beancount reload errors increased from {len(pre_errors)} "
-                    f"to {len(post_errors)}; rolled back {target.name}."
+                    f"Beancount reload failed validation (errors {len(pre_errors)}->"
+                    f"{len(post_errors)}, entries {len(pre_entries)}->{len(post_entries)}); "
+                    f"rolled back {target.name}."
                 )
         return True
 
@@ -446,18 +622,28 @@ class BeancountAdapter:
         """Persist a triage verdict onto the matching Beancount transaction safely."""
         if not write:
             return False
-        tags = ["anomaly"] if verdict.verdict == "fraud" else []
+        is_fraud = verdict.verdict == "fraud"
+        tags = ["anomaly"] if is_fraud else []
+        tags_to_remove = () if is_fraud else ("anomaly",)
         meta = {
             "spendcomb_verdict": verdict.verdict,
             "spendcomb_reviewed_at": validate_iso_date(verdict.reviewed_at.isoformat()),
         }
+        keys_to_remove: tuple[str, ...] = ()
         if verdict.note:
             meta["spendcomb_note"] = verdict.note
+        else:
+            keys_to_remove = ("spendcomb_note",)
         return self.annotate_transaction(
             verdict.tx_id,
             tags=tags,
+            tags_to_remove=tags_to_remove,
             metadata=meta,
-            flag=self.flag_transactions and verdict.verdict == "fraud",
+            keys_to_remove=keys_to_remove,
+            flag=self.flag_transactions and is_fraud,
+            unflag=not is_fraud,
+            unflag_only_if_prior_fraud=not is_fraud,
+            fallback_fingerprint=verdict.fingerprint,
             write=True,
         )
 

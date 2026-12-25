@@ -9,7 +9,7 @@ import urllib.parse
 import urllib.request
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from spendcomb._safe_io import (
     build_safe_opener,
@@ -18,10 +18,32 @@ from spendcomb._safe_io import (
     resolve_pinned_address,
 )
 from spendcomb.exceptions import ConfigurationError
-from spendcomb.models import Transaction, VerdictRecord
+from spendcomb.models import Transaction, VerdictRecord, VerdictType
 from spendcomb.sanitizers import clean_text
 
-_MARKER_RE = re.compile(r"\[spendcomb\].*?\[/spendcomb\]", re.DOTALL)
+_MARKER_RE = re.compile(r"\[spendcomb\](.*?)\[/spendcomb\]", re.IGNORECASE | re.DOTALL)
+_VERDICT_KV_RE = re.compile(r"\bverdict=([a-z]+)\b", re.IGNORECASE)
+_VALID_VERDICTS = frozenset({"legit", "cancel", "fraud", "ignore"})
+
+
+def _extract_verdict(split: dict[str, Any]) -> VerdictType | None:
+    raw_notes = str(split.get("notes") or "")
+    matched_verdict: VerdictType | None = None
+    for marker in _MARKER_RE.finditer(raw_notes):
+        kv = _VERDICT_KV_RE.search(marker.group(1))
+        if kv:
+            candidate = kv.group(1).lower()
+            if candidate in _VALID_VERDICTS:
+                matched_verdict = cast(VerdictType, candidate)
+    if matched_verdict is not None:
+        return matched_verdict
+    for tag in split.get("tags") or ():
+        tag_str = str(tag).strip().lower()
+        if tag_str.startswith("spendcomb:"):
+            candidate = tag_str.split(":", 1)[1]
+            if candidate in _VALID_VERDICTS:
+                return cast(VerdictType, candidate)
+    return None
 
 
 def _is_refund_split(split: dict[str, Any], tx_type: str) -> bool:
@@ -50,7 +72,8 @@ def _split_to_transaction(
         return None
     raw_date = str(split.get("date") or "")
     posted_date = datetime.date.fromisoformat(raw_date[:10])
-    narration = clean_text(str(split.get("description") or split.get("notes") or payee))
+    stripped_notes = _MARKER_RE.sub("", str(split.get("notes") or "")).strip()
+    narration = clean_text(str(split.get("description") or "") or stripped_notes or payee)
     currency = str(split.get("currency_code") or "USD").upper()
     journal_id = str(split.get("transaction_journal_id") or f"{group_id}-{split_index}")
     return Transaction(
@@ -63,6 +86,7 @@ def _split_to_transaction(
         currency=currency,
         status="posted",
         adapter="firefly",
+        verdict=_extract_verdict(split),
         external_refs=(("firefly_group_id", group_id),),
     )
 
@@ -101,7 +125,7 @@ def _update_spendcomb_note(existing: str | None, verdict_value: str, note: str) 
     marker = f"[spendcomb]{body}[/spendcomb]"
     text = existing or ""
     if _MARKER_RE.search(text):
-        return _MARKER_RE.sub(marker, text)
+        return _MARKER_RE.sub(lambda _: marker, text)
     return f"{text.rstrip()}\n{marker}".lstrip()
 
 
@@ -205,10 +229,12 @@ class FireflyAdapter:
             copy = dict(split)
             split_id = str(copy.get("transaction_journal_id") or f"{group_id}-{idx}")
             if split_id == verdict.tx_id:
-                existing_tags = list(copy.get("tags") or [])
-                tag = f"spendcomb:{verdict.verdict}"
-                if tag not in existing_tags:
-                    existing_tags.append(tag)
+                existing_tags = [
+                    t
+                    for t in (copy.get("tags") or [])
+                    if not str(t).strip().lower().startswith("spendcomb:")
+                ]
+                existing_tags.append(f"spendcomb:{verdict.verdict}")
                 copy["tags"] = existing_tags
                 copy["notes"] = _update_spendcomb_note(
                     copy.get("notes"), verdict.verdict, verdict.note

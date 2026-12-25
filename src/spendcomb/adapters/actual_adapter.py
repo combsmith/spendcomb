@@ -10,12 +10,12 @@ import zipfile
 from decimal import Decimal
 from pathlib import Path
 
-from spendcomb._safe_io import max_archive_bytes
-from spendcomb.exceptions import ConfigurationError, InputLimitError
+from spendcomb._safe_io import max_archive_bytes, reject_symlink_ancestors
+from spendcomb.exceptions import ConfigurationError, InputLimitError, SpendCombError
 from spendcomb.models import Transaction, VerdictRecord
 from spendcomb.sanitizers import clean_text
 
-_ACTUAL_QUERY = """
+_ACTUAL_QUERY_BASE = """
 SELECT
     t.id,
     t.date,
@@ -29,8 +29,39 @@ LEFT JOIN accounts a ON t.acct = a.id
 LEFT JOIN payees p ON t.description = p.id
 WHERE COALESCE(t.tombstone, 0) = 0
   AND COALESCE(t.is_parent, 0) = 0
+  AND t.date IS NOT NULL
+  AND t.amount IS NOT NULL
   AND t.transferred_id IS NULL
   AND (p.transfer_acct IS NULL)
+ORDER BY t.date, t.id
+"""
+
+_ACTUAL_QUERY_WITH_PARENT = """
+SELECT
+    t.id,
+    t.date,
+    t.amount,
+    COALESCE(a.name, t.acct, 'Actual:Default') AS account_name,
+    COALESCE(
+        p.name,
+        CASE WHEN pp.transfer_acct IS NULL AND parent.transferred_id IS NULL THEN pp.name END,
+        t.imported_description,
+        ''
+    ) AS payee_name,
+    COALESCE(t.notes, '') AS notes,
+    COALESCE(t.cleared, 1) AS cleared
+FROM transactions t
+LEFT JOIN accounts a ON t.acct = a.id
+LEFT JOIN payees p ON t.description = p.id
+LEFT JOIN transactions parent ON t.parent_id = parent.id AND COALESCE(parent.tombstone, 0) = 0
+LEFT JOIN payees pp ON parent.description = pp.id
+WHERE COALESCE(t.tombstone, 0) = 0
+  AND COALESCE(t.is_parent, 0) = 0
+  AND t.date IS NOT NULL
+  AND t.amount IS NOT NULL
+  AND t.transferred_id IS NULL
+  AND (p.transfer_acct IS NULL)
+  AND (parent.id IS NULL OR (parent.transferred_id IS NULL AND pp.transfer_acct IS NULL))
 ORDER BY t.date, t.id
 """
 
@@ -80,20 +111,32 @@ def _parse_actual_date(raw: int | str) -> datetime.date:
 
 
 def _read_sqlite(db_path: Path, currency: str) -> list[Transaction]:
-    uri = f"{db_path.resolve().as_uri()}?mode=ro"
-    conn = sqlite3.connect(uri, uri=True)
+    checked_db = reject_symlink_ancestors(db_path)
+    uri = f"{checked_db.resolve().as_uri()}?mode=ro"
     try:
-        conn.execute("PRAGMA trusted_schema = OFF")
-        conn.execute("PRAGMA query_only = ON")
-        rows = conn.execute(_ACTUAL_QUERY).fetchall()
-    finally:
-        conn.close()
+        conn = sqlite3.connect(uri, uri=True)
+        try:
+            conn.execute("PRAGMA trusted_schema = OFF")
+            conn.execute("PRAGMA query_only = ON")
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(transactions)").fetchall()}
+            query = _ACTUAL_QUERY_WITH_PARENT if "parent_id" in cols else _ACTUAL_QUERY_BASE
+            rows = conn.execute(query).fetchall()
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError) as exc:
+        raise ConfigurationError(
+            f"Failed reading Actual SQLite database {checked_db}: {exc}"
+        ) from exc
 
     out: list[Transaction] = []
     for row_id, raw_date, raw_amount, acct_name, payee_name, notes, cleared in rows:
-        posted_date = _parse_actual_date(raw_date)
-        # Actual stores integer minor units (negative = outflow).
-        amount = -Decimal(int(raw_amount)) / Decimal(100)
+        try:
+            posted_date = _parse_actual_date(raw_date)
+            # Actual stores integer minor units (negative = outflow).
+            amount = -Decimal(int(raw_amount)) / Decimal(100)
+            cleared_int = int(cleared)
+        except (ValueError, TypeError) as exc:
+            raise ConfigurationError(f"Malformed Actual row {row_id!r}: {exc}") from exc
         payee = clean_text(str(payee_name))
         narration = clean_text(str(notes)) or payee
         out.append(
@@ -105,7 +148,7 @@ def _read_sqlite(db_path: Path, currency: str) -> list[Transaction]:
                 narration=narration,
                 amount=amount.quantize(Decimal("0.01")),
                 currency=currency.upper(),
-                status="posted" if int(cleared) != 0 else "pending",
+                status="posted" if cleared_int != 0 else "pending",
                 adapter="actual",
             )
         )
@@ -114,17 +157,23 @@ def _read_sqlite(db_path: Path, currency: str) -> list[Transaction]:
 
 def load_actual_transactions(path: Path, *, currency: str = "USD") -> list[Transaction]:
     """Load transactions read-only from Actual Budget db.sqlite, directory, or .zip backup."""
-    if path.is_dir():
-        db_file = path / "db.sqlite"
+    checked = reject_symlink_ancestors(path)
+    if checked.is_dir():
+        db_file = reject_symlink_ancestors(checked / "db.sqlite")
         if not db_file.is_file():
-            raise ConfigurationError(f"Directory does not contain db.sqlite: {path}")
+            raise ConfigurationError(f"Directory does not contain db.sqlite: {checked}")
         return _read_sqlite(db_file, currency)
-    if path.suffix.lower() == ".zip":
-        with tempfile.TemporaryDirectory(prefix="spendcomb-actual-") as tmp:
-            os.chmod(tmp, 0o700)
-            extracted = _extract_db_from_zip(path, Path(tmp))
-            return _read_sqlite(extracted, currency)
-    return _read_sqlite(path, currency)
+    if checked.suffix.lower() == ".zip":
+        try:
+            with tempfile.TemporaryDirectory(prefix="spendcomb-actual-") as tmp:
+                os.chmod(tmp, 0o700)
+                extracted = _extract_db_from_zip(checked, Path(tmp))
+                return _read_sqlite(extracted, currency)
+        except SpendCombError:
+            raise
+        except (zipfile.BadZipFile, OSError, ValueError, RuntimeError, NotImplementedError) as exc:
+            raise ConfigurationError(f"Invalid Actual backup archive {checked}: {exc}") from exc
+    return _read_sqlite(checked, currency)
 
 
 class ActualAdapter:
