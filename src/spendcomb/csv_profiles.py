@@ -569,6 +569,7 @@ def detect_csv_preset(raw_bytes: bytes) -> tuple[str, CsvProfile, int]:
         except (UnicodeDecodeError, LookupError):
             continue
         try:
+            text = text.lstrip("\ufeff")
             reader = csv.reader(io.StringIO(text, newline=""), delimiter=preset.delimiter)
             sample_rows: list[list[str]] = []
             for row in reader:

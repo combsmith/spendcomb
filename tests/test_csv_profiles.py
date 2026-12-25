@@ -638,3 +638,18 @@ def test_yaml_csv_amount_sign_marks_override(tmp_path: Path) -> None:
     assert cfg.csv_amount_sign == "outflow_negative"
     assert cfg.csv_amount_sign_overridden is True
     assert load_config(None).csv_amount_sign_overridden is False
+
+
+def test_auto_detect_handles_bom_followed_by_blank_line(tmp_path):
+    raw = (_FIXTURES / "chase.csv").read_bytes()
+    p = tmp_path / "bom_chase.csv"
+    p.write_bytes(b"\xef\xbb\xbf\n" + raw)
+    assert load_csv_transactions(p, preset_name="auto") == load_csv_transactions(
+        _FIXTURES / "chase.csv", preset_name="auto"
+    )
+
+
+def test_many_header_columns_load_quickly(tmp_path):
+    p = tmp_path / "wide.csv"
+    p.write_text("date,amount," + ",".join(f"c{i}" for i in range(20000)) + "\n")
+    assert load_csv_transactions(p) == []

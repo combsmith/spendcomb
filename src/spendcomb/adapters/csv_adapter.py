@@ -7,6 +7,7 @@ import datetime
 import hashlib
 import io
 import re
+from collections import Counter
 from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -802,7 +803,8 @@ def load_csv_transactions(
         norm_names = [
             f.lstrip("\ufeff").strip().lower().replace(" ", "_") for f in reader.fieldnames
         ]
-        dups = sorted({n for n in norm_names if n and norm_names.count(n) > 1})
+        name_counts = Counter(norm_names)
+        dups = sorted(n for n, c in name_counts.items() if n and c > 1)
         if dups:
             raise ConfigurationError(
                 f"CSV header contains duplicate column(s) {dups}; use --csv-preset or csv_profiles."

@@ -153,6 +153,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         help="Input adapter format for --target (default: auto).",
     )
+    vset.add_argument(
+        "--csv-preset",
+        default=None,
+        help="CSV bank preset, configured csv_profiles name, or 'auto' for --target.",
+    )
     vset.add_argument("--state", type=Path, default=Path("state.yaml"))
     vset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     vset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
@@ -425,6 +430,9 @@ def _ensure_canceled_rule(
     cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
     matched_tx = None
     if safe_target is not None:
+        csv_preset = getattr(args, "csv_preset", None)
+        if csv_preset is not None:
+            cfg = replace(cfg, csv_preset=csv_preset)
         _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
         fp_match = None
         for tx in txs:
