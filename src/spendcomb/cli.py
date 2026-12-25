@@ -5,7 +5,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
-import os
 import re
 import sys
 from collections.abc import Sequence
@@ -17,6 +16,7 @@ from typing import cast
 import yaml
 
 from spendcomb import __version__
+from spendcomb._safe_io import reject_symlink_ancestors
 from spendcomb.adapters import (
     BeancountAdapter,
     load_simplefin_transactions,
@@ -177,43 +177,8 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _is_darwin_system_symlink(cur: Path) -> bool:
-    if sys.platform != "darwin" or len(cur.parts) != 2 or not os.path.islink(cur):
-        return False
-    # macOS ships top-level aliases (etc, var, tmp) that point into the "private" volume root.
-    target = Path(os.path.realpath(cur))
-    return target.parts[1:2] == ("private",) and target.parts[2:] == cur.parts[1:]
-
-
 def _sanitize_cli_path(raw: str | Path) -> Path:
-    text = str(raw)
-    if not text or "\x00" in text:
-        raise ConfigurationError(f"Invalid path: {raw!r}")
-    candidate = Path(text)
-    if ".." in candidate.parts:
-        raise ConfigurationError(f"Path traversal ('..') is forbidden: {raw!r}")
-    cwd_abs = Path(os.path.abspath(os.getcwd()))
-    abs_candidate = Path(os.path.abspath(text))
-    if not candidate.is_absolute():
-        cur = cwd_abs
-        for part in candidate.parts:
-            cur = cur / part
-            if os.path.islink(cur):
-                raise ConfigurationError(f"Refusing symlink path: {raw!r}")
-        if not abs_candidate.is_relative_to(cwd_abs):
-            raise ConfigurationError(f"Relative path escapes working directory: {raw!r}")
-    else:
-        parts = abs_candidate.parts
-        cur = Path(parts[0])
-        for part in parts[1:]:
-            cur = cur / part
-            if _is_darwin_system_symlink(cur):
-                cur = Path(os.path.realpath(cur))
-                continue
-            if os.path.islink(cur):
-                raise ConfigurationError(f"Refusing symlink path: {raw!r}")
-        return cur
-    return abs_candidate
+    return reject_symlink_ancestors(raw)
 
 
 def _parse_optional_iso(raw: str | None) -> datetime.date | None:
@@ -531,7 +496,13 @@ def _handle_verdict(args: argparse.Namespace) -> int:
     with store.staged_save(state_path) as commit_state:
         bean_note = ""
         if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
-            annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
+            cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
+            annotated = BeancountAdapter(
+                safe_target,
+                flag_transactions=cfg.flag_transactions,
+                account_aliases=cfg.account_aliases,
+                merchant_aliases=cfg.merchant_aliases,
+            ).apply_verdict(rec, write=True)
             bean_note = (
                 " (beancount updated)"
                 if annotated

@@ -17,7 +17,7 @@ from typing import Any, cast
 
 from spendcomb import __version__
 from spendcomb._safe_io import PinnedDir
-from spendcomb.adapters import BeancountAdapter, load_transactions_auto, load_transactions_bundle
+from spendcomb.adapters import BeancountAdapter, load_transactions_bundle
 from spendcomb.cli import _sanitize_cli_path
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.detectors.creep import _merchant_matches
@@ -150,7 +150,7 @@ def _load_runtime_data(
     config_path: Path | None,
     state_path: Path | None,
     as_of: str | None,
-) -> tuple[list[Transaction], StateStore, SpendCombConfig, datetime.date]:
+) -> tuple[list[Transaction], StateStore, SpendCombConfig, datetime.date, frozenset[str]]:
     cfg = load_config(config_path)
     if sandbox:
         txs, default_store, default_as_of = sandbox_dataset()
@@ -158,15 +158,15 @@ def _load_runtime_data(
         effective_date = (
             datetime.date.fromisoformat(validate_iso_date(as_of)) if as_of else default_as_of
         )
-        return txs, store, cfg, effective_date
+        return txs, store, cfg, effective_date, frozenset()
     if target_path is None:
         raise ConfigurationError("Provide --target or pass --sandbox")
-    _, txs = load_transactions_auto(target_path, fmt=fmt, config=cfg)
+    _, txs, removed_ids = load_transactions_bundle(target_path, fmt=fmt, config=cfg)
     store = StateStore.load(state_path) if state_path is not None else StateStore()
     effective_date = (
         datetime.date.fromisoformat(validate_iso_date(as_of)) if as_of else datetime.date.today()
     )
-    return txs, store, cfg, effective_date
+    return txs, store, cfg, effective_date, removed_ids
 
 
 def _safe_scan(
@@ -180,25 +180,14 @@ def _safe_scan(
     lookback_days: int | None = None,
     active_only: bool = False,
 ) -> ScanResult:
-    removed_ids: frozenset[str] = frozenset()
-    if not sandbox and target_path is not None:
-        cfg = load_config(config_path)
-        _, txs, removed_ids = load_transactions_bundle(target_path, fmt=fmt, config=cfg)
-        store = StateStore.load(state_path) if state_path is not None else StateStore()
-        effective_date = (
-            datetime.date.fromisoformat(validate_iso_date(as_of))
-            if as_of
-            else datetime.date.today()
-        )
-    else:
-        txs, store, cfg, effective_date = _load_runtime_data(
-            sandbox=sandbox,
-            target_path=target_path,
-            fmt=fmt,
-            config_path=config_path,
-            state_path=state_path,
-            as_of=as_of,
-        )
+    txs, store, cfg, effective_date, removed_ids = _load_runtime_data(
+        sandbox=sandbox,
+        target_path=target_path,
+        fmt=fmt,
+        config_path=config_path,
+        state_path=state_path,
+        as_of=as_of,
+    )
     if lookback_days is not None and lookback_days < 0:
         raise ConfigurationError("lookback_days must be >= 0")
     if lookback_days is not None or active_only:
@@ -249,7 +238,7 @@ def _persist_verdict(
         if reviewed_at_raw
         else datetime.date.today()
     )
-    txs, default_store, cfg, _ = _load_runtime_data(
+    txs, default_store, cfg, _, _ = _load_runtime_data(
         sandbox=sandbox,
         target_path=target_path,
         fmt=fmt,
@@ -283,7 +272,12 @@ def _persist_verdict(
             and target_path is not None
             and target_path.suffix.lower() in (".bean", ".beancount")
         ):
-            adapter = BeancountAdapter(target_path, flag_transactions=cfg.flag_transactions)
+            adapter = BeancountAdapter(
+                target_path,
+                flag_transactions=cfg.flag_transactions,
+                account_aliases=cfg.account_aliases,
+                merchant_aliases=cfg.merchant_aliases,
+            )
             try:
                 bean_updated = adapter.apply_verdict(rec, write=True)
             except Exception:

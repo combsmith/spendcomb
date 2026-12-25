@@ -870,9 +870,14 @@ def test_csv_zero_debit_credit_and_cli_amount_sign_and_url_case(tmp_path: Path) 
     import json as _json
 
     capsys_path = tmp_path / "out.json"
-    with patch("sys.stdout", open(capsys_path, "w", encoding="utf-8")):
+    with open(capsys_path, "w", encoding="utf-8") as handle, patch("sys.stdout", handle):
         assert cli.main(["scan", str(neg), "--csv-amount-sign", "outflow_negative", "--json"]) == 0
     assert _json.loads(capsys_path.read_text(encoding="utf-8"))["transactions_scanned"] == 1
+
+    nan_csv = tmp_path / "nan.csv"
+    nan_csv.write_text("date,payee,debit,credit\n2026-12-01,Shop,NaN,0.00\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        load_csv_transactions(nan_csv)
 
 
 def test_firefly_verdict_hydration_marker_strip_and_tag_cleanup() -> None:
@@ -1168,3 +1173,175 @@ def test_actual_rejects_symlinks_nulls_and_inherits_split_parent_payee(tmp_path:
     bad_sql.write_bytes(b"not sqlite")
     with pytest.raises(ConfigurationError):
         load_actual_transactions(bad_sql)
+
+
+def test_pr62_adapter_review_regressions(tmp_path: Path) -> None:
+    from spendcomb.adapters.firefly_adapter import _update_spendcomb_note, parse_firefly_payload
+    from spendcomb.adapters.hledger_adapter import parse_hledger_json
+
+    # 1. Firefly mixed-case marker + unclosed marker + backslash note replacement
+    ff_txs = parse_firefly_payload(
+        {
+            "data": [
+                {
+                    "id": "g1",
+                    "attributes": {
+                        "transactions": [
+                            {
+                                "transaction_journal_id": "M1",
+                                "type": "withdrawal",
+                                "date": "2026-12-01",
+                                "amount": "10.00",
+                                "source_name": "CardA",
+                                "destination_name": "Shop",
+                                "description": "",
+                                "tags": ["SPENDCOMB:FRAUD"],
+                                "notes": "[SPENDCOMB]verdict=fraud[/SPENDCOMB] Tea",
+                            },
+                            {
+                                "transaction_journal_id": "M2",
+                                "type": "withdrawal",
+                                "date": "2026-12-02",
+                                "amount": "10.00",
+                                "source_name": "CardA",
+                                "destination_name": "Shop",
+                                "tags": [],
+                                "notes": "[spendcomb]verdict=fraud",
+                            },
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+    assert ff_txs[0].verdict == "fraud"
+    assert "[SPENDCOMB]" not in ff_txs[0].narration
+    assert ff_txs[1].verdict is None
+    assert r"note=ref\1" in _update_spendcomb_note(
+        "[SPENDCOMB]verdict=fraud[/SPENDCOMB]", "legit", r"ref\1"
+    )
+
+    # 2. hledger fee-bearing transfer emits only fee; paycheck emits nothing
+    xfer_fee = {
+        "tdate": "2026-12-01",
+        "tdescription": "Wire",
+        "tpostings": [
+            {
+                "paccount": "Assets:Checking",
+                "pamount": [
+                    {
+                        "acommodity": "USD",
+                        "aquantity": {"decimalMantissa": -100300, "decimalPlaces": 2},
+                    }
+                ],
+            },
+            {
+                "paccount": "Assets:Savings",
+                "pamount": [
+                    {
+                        "acommodity": "USD",
+                        "aquantity": {"decimalMantissa": 100000, "decimalPlaces": 2},
+                    }
+                ],
+            },
+            {
+                "paccount": "Expenses:BankFees",
+                "pamount": [
+                    {
+                        "acommodity": "USD",
+                        "aquantity": {"decimalMantissa": 300, "decimalPlaces": 2},
+                    }
+                ],
+            },
+        ],
+    }
+    paycheck = {
+        "tdate": "2026-12-02",
+        "tdescription": "Employer",
+        "tpostings": [
+            {
+                "paccount": "Income:Salary",
+                "pamount": [
+                    {
+                        "acommodity": "USD",
+                        "aquantity": {"decimalMantissa": -500000, "decimalPlaces": 2},
+                    }
+                ],
+            },
+            {
+                "paccount": "Expenses:Taxes",
+                "pamount": [
+                    {
+                        "acommodity": "USD",
+                        "aquantity": {"decimalMantissa": 120000, "decimalPlaces": 2},
+                    }
+                ],
+            },
+            {
+                "paccount": "Assets:Checking",
+                "pamount": [
+                    {
+                        "acommodity": "USD",
+                        "aquantity": {"decimalMantissa": 380000, "decimalPlaces": 2},
+                    }
+                ],
+            },
+        ],
+    }
+    hl_txs = parse_hledger_json([xfer_fee, paycheck])
+    assert [(t.account, t.amount) for t in hl_txs] == [("Assets:Checking", Decimal("3.00"))]
+
+    # 3. OFX wrapper-less XML CURDEF inside STMTTRN + SGML unclosed BANKACCTTO leak
+    cur_ofx = tmp_path / "cur.qfx"
+    cur_ofx.write_text(
+        "<OFX><CURDEF>USD</CURDEF><BANKACCTFROM><ACCTID>1111</ACCTID></BANKACCTFROM>"
+        "<STMTTRN><DTPOSTED>20261201</DTPOSTED><TRNAMT>-10.00</TRNAMT>"
+        "<CURDEF>EUR</CURDEF><NAME>Shop</NAME></STMTTRN></OFX>",
+        encoding="utf-8",
+    )
+    assert load_ofx_transactions(cur_ofx)[0].currency == "USD"
+
+    leak_sgml = tmp_path / "leak.ofx"
+    leak_sgml.write_text(
+        "<OFX><CURDEF>USD<STMTTRN><DTPOSTED>20261201<TRNAMT>-5.00<NAME>W"
+        "<BANKACCTTO><ACCTID>9999</STMTTRN><BANKACCTFROM><ACCTID>2222</BANKACCTFROM>"
+        "<STMTTRN><DTPOSTED>20261202<TRNAMT>-6.00<NAME>C</STMTTRN></OFX>",
+        encoding="utf-8",
+    )
+    assert load_ofx_transactions(leak_sgml)[1].account == "OFX:2222"
+
+    # 4. Actual split child under transfer parent must NOT emit transfer payee
+    db_file = tmp_path / "xfer_split.sqlite"
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE accounts (id TEXT PRIMARY KEY, name TEXT);
+        CREATE TABLE payees (id TEXT PRIMARY KEY, name TEXT, transfer_acct TEXT);
+        CREATE TABLE transactions (
+            id TEXT PRIMARY KEY, acct TEXT, description TEXT, imported_description TEXT,
+            notes TEXT, date INTEGER, amount INTEGER, cleared INTEGER, tombstone INTEGER,
+            is_parent INTEGER, transferred_id TEXT, parent_id TEXT
+        );
+        INSERT INTO accounts VALUES ('a1', 'Checking');
+        INSERT INTO payees VALUES ('p_xfer', 'Savings', 'a2');
+        INSERT INTO transactions VALUES
+            ('par', 'a1', 'p_xfer', '', '', 20261201, -5000, 1, 0, 1, 'other', NULL);
+        INSERT INTO transactions VALUES
+            ('child', 'a1', NULL, '', '', 20261201, -5000, 1, 0, 0, NULL, 'par');
+        """
+    )
+    conn.commit()
+    conn.close()
+    assert load_actual_transactions(db_file) == []
+
+    # 5. Ancestor directory symlink rejection for Actual and hledger
+    real_dir = tmp_path / "real_sub"
+    real_dir.mkdir()
+    (real_dir / "db.sqlite").write_bytes(db_file.read_bytes())
+    (real_dir / "a.journal").write_text("", encoding="utf-8")
+    link_dir = tmp_path / "link_sub"
+    link_dir.symlink_to(real_dir)
+    with pytest.raises(ConfigurationError, match="symlink"):
+        load_actual_transactions(link_dir / "db.sqlite")
+    with pytest.raises(ConfigurationError, match="symlink"):
+        load_hledger_transactions(link_dir / "a.journal")

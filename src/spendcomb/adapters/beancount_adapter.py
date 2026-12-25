@@ -14,7 +14,12 @@ from pathlib import Path
 from typing import Any, cast
 
 from spendcomb._safe_io import PinnedDir, read_bounded_bytes
-from spendcomb.exceptions import ConfigurationError, InputLimitError, LedgerRollbackError, UnsafeEndpointError
+from spendcomb.exceptions import (
+    ConfigurationError,
+    InputLimitError,
+    LedgerRollbackError,
+    UnsafeEndpointError,
+)
 from spendcomb.models import (
     SubscriptionSeries,
     Transaction,
@@ -22,7 +27,7 @@ from spendcomb.models import (
     VerdictRecord,
     VerdictType,
 )
-from spendcomb.normalize import normalize_merchant
+from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sanitizers import (
     clean_text,
     quote_beancount_string,
@@ -68,16 +73,19 @@ def _load_beancount_uncached(main_path: Path) -> tuple[list[Any], list[Any], dic
     _read_utf8_strict(main_path)
     resolved = str(main_path.resolve())
     entries, errors, options_map = bc_loader._load([(resolved, True)], None, None, None)
+    opts = dict(options_map)
+    for inc in opts.get("include") or ():
+        inc_path = Path(str(inc))
+        if not inc_path.is_absolute():
+            inc_path = main_path.resolve().parent / inc_path
+        if inc_path.is_file():
+            _read_utf8_strict(inc_path)
     err_list = list(errors)
     for err in err_list:
-        msg = str(getattr(err, "message", err))
-        if (
-            type(err).__name__ == "LoadError"
-            or "No such file or directory" in msg
-            or "Permission denied" in msg
-        ):
+        if type(err).__name__ == "LoadError":
+            msg = str(getattr(err, "message", err))
             raise ConfigurationError(f"Beancount load error: {msg}")
-    return list(entries), err_list, dict(options_map)
+    return list(entries), err_list, opts
 
 
 def _confine_path(target: Path, ledger_root: Path) -> Path:
@@ -301,14 +309,18 @@ def _strip_unquoted_tags(code_part: str, remove_set: set[str]) -> tuple[str, set
             out.append(ch)
             idx += 1
             continue
-        if ch == "#":
+        if ch == "#" and (idx == 0 or code_part[idx - 1].isspace()):
             end = idx + 1
             while end < n and not code_part[end].isspace():
                 end += 1
             tok = code_part[idx:end]
             if tok in remove_set:
-                if out and out[-1] in (" ", "\t"):
+                while out and out[-1] in (" ", "\t"):
                     out.pop()
+                while end < n and code_part[end] in (" ", "\t"):
+                    end += 1
+                if out and end < n:
+                    out.append(" ")
             else:
                 existing_tags.add(tok)
                 out.append(tok)
@@ -361,6 +373,8 @@ def _rewrite_header_line(
         stripped = code_part.rstrip(" \t")
         trailing_ws = code_part[len(stripped) :] or (" " if comment_part else "")
         code_part = f"{stripped} {' '.join(unique_new)}{trailing_ws}"
+    elif comment_part and code_part and not code_part[-1].isspace():
+        code_part = f"{code_part} "
     return f"{code_part}{comment_part}{ending}"
 
 
@@ -394,11 +408,11 @@ def _index_metadata_block(
             break
         lead = candidate[: len(candidate) - len(candidate.lstrip(" \t"))]
         indent = lead or indent
-        stripped = candidate.strip()
-        if stripped.startswith(";"):
+        line_body = candidate[len(lead) :]
+        if line_body.lstrip().startswith(";"):
             block_end += 1
             continue
-        match = re.match(r"^([a-z][a-z0-9_-]{0,63}):\s*(.*)$", stripped)
+        match = re.match(r"^([a-z][a-z0-9_-]{0,63}):[ \t]*(.*)$", line_body, re.DOTALL)
         if not match:
             break
         key = match.group(1)
@@ -469,29 +483,28 @@ class BeancountAdapter:
         *,
         ledger_root: Path | None = None,
         flag_transactions: bool = False,
+        account_aliases: dict[str, str] | None = None,
+        merchant_aliases: dict[str, str] | None = None,
     ) -> None:
         self.main_bean = main_bean.resolve()
         self.ledger_root = (ledger_root or self.main_bean.parent).resolve()
         self.flag_transactions = flag_transactions
-        self._tx_locations: dict[str, tuple[Path, int, datetime.date]] = {}
+        self.account_aliases = account_aliases
+        self.merchant_aliases = merchant_aliases
 
     def load_transactions(self) -> list[Transaction]:
-        """Load payment-leg transactions and cache source file/line coordinates."""
+        """Load payment-leg transactions from the ledger uncached."""
         _, bc_data = _import_beancount()
         entries, _, _ = _load_beancount_uncached(self.main_bean)
-        self._tx_locations.clear()
         out: list[Transaction] = []
         for entry in entries:
-            txs = _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data)
-            for tx in txs:
-                refs = dict(tx.external_refs)
-                rel_file = refs.get("source_file", "")
-                lineno = int(refs.get("source_line", "0"))
-                if rel_file and lineno > 0:
-                    target = _confine_path(self.ledger_root / rel_file, self.ledger_root)
-                    self._tx_locations[tx.tx_id] = (target, lineno, tx.posted_date)
-                out.append(tx)
+            out.extend(_entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data))
         return out
+
+    @staticmethod
+    def _restore_target(target: Path, original: str, orig_mode: int) -> None:
+        with PinnedDir(target.parent) as pdir:
+            pdir.write_atomic(target.name, lambda h: h.write(original), mode=orig_mode)
 
     def _find_tx_location(
         self,
@@ -518,8 +531,9 @@ class BeancountAdapter:
                 if tx.tx_id == tx_id:
                     return loc
                 if fallback_fingerprint:
-                    mkey = normalize_merchant(tx.payee, tx.narration)
-                    fp = tx_fingerprint(tx.account, tx.currency, tx.posted_date, tx.amount, mkey)
+                    acct = normalize_account(tx.account, self.account_aliases)
+                    mkey = normalize_merchant(tx.payee, tx.narration, self.merchant_aliases)
+                    fp = tx_fingerprint(acct, tx.currency, tx.posted_date, tx.amount, mkey)
                     if fp == fallback_fingerprint:
                         fp_matches.append(loc)
         return fp_matches[0] if len(fp_matches) == 1 else None
@@ -534,13 +548,18 @@ class BeancountAdapter:
         keys_to_remove: Sequence[str] = (),
         flag: bool | None = None,
         unflag: bool = False,
+        unflag_only_if_prior_fraud: bool = False,
         fallback_fingerprint: str = "",
         write: bool = False,
     ) -> bool:
         """Surgically tag/annotate a single transaction with atomic reload verification."""
         if not write:
             return False
-        use_flag = self.flag_transactions if flag is None else flag
+        use_flag = (
+            False
+            if (unflag and flag is None)
+            else (self.flag_transactions if flag is None else flag)
+        )
 
         with _ledger_lock(self.ledger_root):
             _, bc_data = _import_beancount()
@@ -557,14 +576,17 @@ class BeancountAdapter:
                 st = (
                     os.stat(target.name, dir_fd=pdir.fd, follow_symlinks=False)
                     if pdir.fd is not None
-                    else os.lstat(target)
+                    else os.lstat(pdir._target(target.name))
                 )
                 orig_mode = st.st_mode & 0o777
             lines = original.splitlines(keepends=True)
             header_idx = lineno - 1
             if header_idx < 0 or header_idx >= len(lines):
                 return False
-            effective_unflag = unflag and (self.flag_transactions or prior_verdict == "fraud")
+            effective_unflag = unflag and (
+                not unflag_only_if_prior_fraud
+                or (self.flag_transactions and prior_verdict == "fraud")
+            )
             rewritten = _rewrite_header_line(
                 lines[header_idx],
                 expected_date=expected_date,
@@ -581,17 +603,14 @@ class BeancountAdapter:
             updated = "".join(lines)
             if updated == original:
                 return True
-            with PinnedDir(target.parent) as pdir:
-                pdir.write_atomic(target.name, lambda h: h.write(updated), mode=orig_mode)
+            self._restore_target(target, updated, orig_mode)
             try:
                 post_entries, post_errors, _ = _load_beancount_uncached(self.main_bean)
             except BaseException:
-                with PinnedDir(target.parent) as pdir:
-                    pdir.write_atomic(target.name, lambda h: h.write(original), mode=orig_mode)
+                self._restore_target(target, original, orig_mode)
                 raise
             if len(post_errors) > len(pre_errors) or len(post_entries) != len(pre_entries):
-                with PinnedDir(target.parent) as pdir:
-                    pdir.write_atomic(target.name, lambda h: h.write(original), mode=orig_mode)
+                self._restore_target(target, original, orig_mode)
                 raise LedgerRollbackError(
                     f"Beancount reload failed validation (errors {len(pre_errors)}->"
                     f"{len(post_errors)}, entries {len(pre_entries)}->{len(post_entries)}); "
@@ -623,6 +642,7 @@ class BeancountAdapter:
             keys_to_remove=keys_to_remove,
             flag=self.flag_transactions and is_fraud,
             unflag=not is_fraud,
+            unflag_only_if_prior_fraud=not is_fraud,
             fallback_fingerprint=verdict.fingerprint,
             write=True,
         )

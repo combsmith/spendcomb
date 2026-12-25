@@ -276,7 +276,7 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
         adapter_bad.apply_verdict(_verdict("NU1"), write=True)
     assert non_utf8.read_bytes() == raw_bad
 
-    # 2. Preserves mode (0o600) on write/rollback; catches dropped entries and reload crash
+    # 2. Preserves mode (0o700) on write/rollback; catches dropped entries and reload crash
     main = tmp_path / "perm.bean"
     original = (
         'option "operating_currency" "USD"\n'
@@ -288,14 +288,14 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
         "  Expenses:Misc 15.00 USD\n"
     )
     main.write_text(original, encoding="utf-8")
-    os.chmod(main, 0o600)
+    os.chmod(main, 0o700)
     adapter = BeancountAdapter(main)
     assert adapter.apply_verdict(_verdict("PM1"), write=True) is True
-    assert (os.stat(main).st_mode & 0o777) == 0o600
+    assert (os.stat(main).st_mode & 0o777) == 0o700
 
     # Reset and simulate dropped directive count with equal error count
     main.write_text(original, encoding="utf-8")
-    os.chmod(main, 0o600)
+    os.chmod(main, 0o700)
     from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
 
     calls = 0
@@ -317,7 +317,7 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
     ):
         adapter.apply_verdict(_verdict("PM1"), write=True)
     assert main.read_text(encoding="utf-8") == original
-    assert (os.stat(main).st_mode & 0o777) == 0o600
+    assert (os.stat(main).st_mode & 0o777) == 0o700
 
     # Simulate reload raising RuntimeError -> restores original bytes & mode
     calls = 0
@@ -338,7 +338,7 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
     ):
         adapter.apply_verdict(_verdict("PM1"), write=True)
     assert main.read_text(encoding="utf-8") == original
-    assert (os.stat(main).st_mode & 0o777) == 0o600
+    assert (os.stat(main).st_mode & 0o777) == 0o700
 
 
 def test_beancount_relocation_hydration_retriage_and_multiline_meta(tmp_path: Path) -> None:
@@ -430,3 +430,104 @@ def test_beancount_relocation_hydration_retriage_and_multiline_meta(tmp_path: Pa
         is False
     )
     assert dup.read_text(encoding="utf-8") == dup_src
+
+
+def test_beancount_pr62_review_regressions(tmp_path: Path) -> None:
+    from spendcomb.exceptions import ConfigurationError
+    from spendcomb.state import tx_fingerprint
+
+    # 1. Pending ! transaction triaged legit with flag_transactions=True keeps !
+    #    and direct annotate_transaction(..., unflag=True, write=True) unflags ! -> *
+    pend = tmp_path / "pend.bean"
+    pend.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Travel USD\n"
+        '2026-12-01 ! "Hotel" "Auth hold"\n'
+        '  spendcomb_id: "H1"\n'
+        "  Liabilities:CardA -200.00 USD\n"
+        "  Expenses:Travel 200.00 USD\n",
+        encoding="utf-8",
+    )
+    flagging = BeancountAdapter(pend, flag_transactions=True)
+    assert flagging.apply_verdict(_verdict("H1", "legit", "pending hold"), write=True) is True
+    assert '2026-12-01 ! "Hotel" "Auth hold"' in pend.read_text(encoding="utf-8")
+    assert flagging.annotate_transaction("H1", unflag=True, write=True) is True
+    assert '2026-12-01 * "Hotel" "Auth hold"' in pend.read_text(encoding="utf-8")
+
+    # 2. Non-LoadError containing "No such file or directory" does NOT raise ConfigurationError
+    msg_bean = tmp_path / "msg.bean"
+    msg_bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Shop" "No such file or directory"\n'
+        "  Liabilities:CardA -5.00 USD\n"
+        "  Expenses:Misc 5.00 USD\n"
+        "2026-12-02 pad Liabilities:CardA Expenses:Misc\n",
+        encoding="utf-8",
+    )
+    assert len(load_beancount_transactions(msg_bean)) == 1
+
+    # 3. Non-UTF-8 included file fails closed with ConfigurationError
+    inc_bad = tmp_path / "bad_inc.bean"
+    inc_bad.write_bytes(b'2026-12-01 * "Caf\xe9" "x"\n')
+    root_inc = tmp_path / "root_inc.bean"
+    root_inc.write_text('include "bad_inc.bean"\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError, match="UTF-8"):
+        load_beancount_transactions(root_inc)
+
+    # 4. fallback_fingerprint honors account_aliases and merchant_aliases
+    alias_bean = tmp_path / "alias.bean"
+    alias_bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:RawCard USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "NFLX-RAW" "Sub"\n'
+        "  Liabilities:RawCard -15.00 USD\n"
+        "  Expenses:Misc 15.00 USD\n",
+        encoding="utf-8",
+    )
+    alias_fp = tx_fingerprint(
+        "Liabilities:Main", "USD", datetime.date(2026, 12, 1), Decimal("15.00"), "streamflix"
+    )
+    alias_adapter = BeancountAdapter(
+        alias_bean,
+        account_aliases={"Liabilities:RawCard": "Liabilities:Main"},
+        merchant_aliases={"NFLX-RAW": "streamflix"},
+    )
+    assert (
+        alias_adapter.apply_verdict(
+            VerdictRecord("bc-shifted", alias_fp, "fraud", datetime.date(2026, 12, 23)),
+            write=True,
+        )
+        is True
+    )
+    assert "#anomaly" in alias_bean.read_text(encoding="utf-8")
+
+    # 5. Multiline metadata ending in escaped backslash before newline must not swallow postings
+    esc_bean = tmp_path / "esc.bean"
+    esc_bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Shop" "Test"\n'
+        '  memo: "line\\\\\n'
+        'end"\n'
+        '  spendcomb_note: "stale"\n'
+        '  spendcomb_id: "ESC1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n",
+        encoding="utf-8",
+    )
+    esc_adapter = BeancountAdapter(esc_bean)
+    assert esc_adapter.apply_verdict(_verdict("ESC1", "legit", ""), write=True) is True
+    esc_out = esc_bean.read_text(encoding="utf-8")
+    assert "spendcomb_note" not in esc_out
+    assert 'spendcomb_verdict: "legit"' in esc_out
+
+    # 6. _strip_unquoted_tags collapses spaces around removed #anomaly & keeps foo#anomaly
+    from spendcomb.adapters.beancount_adapter import _strip_unquoted_tags
+
+    cleaned, _ = _strip_unquoted_tags('2026-12-01 * "A" "B"  #anomaly  foo#anomaly', {"#anomaly"})
+    assert cleaned == '2026-12-01 * "A" "B" foo#anomaly'

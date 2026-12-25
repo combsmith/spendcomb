@@ -21,18 +21,22 @@ from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Transaction, VerdictRecord, VerdictType
 from spendcomb.sanitizers import clean_text
 
-_MARKER_RE = re.compile(r"\[spendcomb\].*?\[/spendcomb\]", re.DOTALL)
-_NOTE_VERDICT_RE = re.compile(r"\[spendcomb\][^\[]*\bverdict=([a-z]+)\b", re.IGNORECASE)
+_MARKER_RE = re.compile(r"\[spendcomb\](.*?)\[/spendcomb\]", re.IGNORECASE | re.DOTALL)
+_VERDICT_KV_RE = re.compile(r"\bverdict=([a-z]+)\b", re.IGNORECASE)
 _VALID_VERDICTS = frozenset({"legit", "cancel", "fraud", "ignore"})
 
 
 def _extract_verdict(split: dict[str, Any]) -> VerdictType | None:
     raw_notes = str(split.get("notes") or "")
-    match = _NOTE_VERDICT_RE.search(raw_notes)
-    if match:
-        candidate = match.group(1).lower()
-        if candidate in _VALID_VERDICTS:
-            return cast(VerdictType, candidate)
+    matched_verdict: VerdictType | None = None
+    for marker in _MARKER_RE.finditer(raw_notes):
+        kv = _VERDICT_KV_RE.search(marker.group(1))
+        if kv:
+            candidate = kv.group(1).lower()
+            if candidate in _VALID_VERDICTS:
+                matched_verdict = cast(VerdictType, candidate)
+    if matched_verdict is not None:
+        return matched_verdict
     for tag in split.get("tags") or ():
         tag_str = str(tag).strip().lower()
         if tag_str.startswith("spendcomb:"):
@@ -121,7 +125,7 @@ def _update_spendcomb_note(existing: str | None, verdict_value: str, note: str) 
     marker = f"[spendcomb]{body}[/spendcomb]"
     text = existing or ""
     if _MARKER_RE.search(text):
-        return _MARKER_RE.sub(marker, text)
+        return _MARKER_RE.sub(lambda _: marker, text)
     return f"{text.rstrip()}\n{marker}".lstrip()
 
 

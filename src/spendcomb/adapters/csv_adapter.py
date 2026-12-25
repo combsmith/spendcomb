@@ -52,9 +52,12 @@ def _parse_decimal(raw: str) -> Decimal:
     if cleaned.startswith("(") and cleaned.endswith(")"):
         cleaned = f"-{cleaned[1:-1]}"
     try:
-        return Decimal(cleaned)
+        val = Decimal(cleaned)
     except InvalidOperation as exc:
         raise ConfigurationError(f"Invalid CSV decimal amount: {raw!r}") from exc
+    if not val.is_finite():
+        raise ConfigurationError(f"CSV decimal amount must be finite: {raw!r}")
+    return val
 
 
 def _resolve_amount(row: dict[str, str], amount_sign: AmountSign) -> Decimal:

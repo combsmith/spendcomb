@@ -11,6 +11,7 @@ import os
 import socket
 import ssl
 import stat
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -21,7 +22,7 @@ from typing import IO, Any
 
 import yaml
 
-from spendcomb.exceptions import InputLimitError, UnsafeEndpointError
+from spendcomb.exceptions import ConfigurationError, InputLimitError, UnsafeEndpointError
 
 MAX_LINE_BYTES_ENV = "SPENDCOMB_MAX_LINE_BYTES"
 MAX_DOCUMENT_BYTES_ENV = "SPENDCOMB_MAX_DOCUMENT_BYTES"
@@ -72,6 +73,45 @@ def max_document_bytes() -> int:
 def max_archive_bytes() -> int:
     """Return configured maximum uncompressed byte length for an archive."""
     return _env_limit(MAX_ARCHIVE_BYTES_ENV, DEFAULT_MAX_ARCHIVE_BYTES)
+
+
+def is_darwin_system_symlink(cur: Path) -> bool:
+    """Return True only for macOS top-level aliases pointing into the private volume root."""
+    if sys.platform != "darwin" or len(cur.parts) != 2 or not os.path.islink(cur):
+        return False
+    target = Path(os.path.realpath(cur))
+    return target.parts[1:2] == ("private",) and target.parts[2:] == cur.parts[1:]
+
+
+def reject_symlink_ancestors(raw: str | Path) -> Path:
+    """Reject traversal, NUL bytes, and non-system symlink components before resolve()."""
+    text = str(raw)
+    if not text or "\x00" in text:
+        raise ConfigurationError(f"Invalid path: {raw!r}")
+    candidate = Path(text)
+    if ".." in candidate.parts:
+        raise ConfigurationError(f"Path traversal ('..') is forbidden: {raw!r}")
+    cwd_abs = Path(os.path.abspath(os.getcwd()))
+    abs_candidate = Path(os.path.abspath(text))
+    if not candidate.is_absolute():
+        cur = cwd_abs
+        for part in candidate.parts:
+            cur = cur / part
+            if os.path.islink(cur):
+                raise ConfigurationError(f"Refusing symlink path: {raw!r}")
+        if not abs_candidate.is_relative_to(cwd_abs):
+            raise ConfigurationError(f"Relative path escapes working directory: {raw!r}")
+        return abs_candidate
+    parts = abs_candidate.parts
+    cur = Path(parts[0])
+    for part in parts[1:]:
+        cur = cur / part
+        if is_darwin_system_symlink(cur):
+            cur = Path(os.path.realpath(cur))
+            continue
+        if os.path.islink(cur):
+            raise ConfigurationError(f"Refusing symlink path: {raw!r}")
+    return cur
 
 
 def read_bounded_bytes(path: Path, limit: int | None = None) -> bytes:

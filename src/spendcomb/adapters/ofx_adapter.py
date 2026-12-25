@@ -79,16 +79,26 @@ def _extract_xml_account(
 ) -> tuple[str, str]:
     account = default_account
     currency = default_currency.upper()
-    for elem in root.iter():
-        name = _strip_ns(elem.tag)
+
+    def _walk(node: ET.Element) -> None:
+        nonlocal account, currency
+        name = _strip_ns(node.tag)
+        if name == "STMTTRN":
+            return
         if name == "CURDEF":
-            val = (elem.text or "").strip()
+            val = (node.text or "").strip()
             if val:
                 currency = val.upper()
-        elif name in ("BANKACCTFROM", "CCACCTFROM", "INVACCTFROM"):
-            found = _find_acctid(elem)
+            return
+        if name in ("BANKACCTFROM", "CCACCTFROM", "INVACCTFROM"):
+            found = _find_acctid(node)
             if found:
                 account = found
+            return
+        for child in node:
+            _walk(child)
+
+    _walk(root)
     if account == default_account:
         # Fallback for flat OFX snippets without *ACCTFROM/*ACCTTO wrappers.
         for child in root:
@@ -247,12 +257,16 @@ def _apply_sgml_token(tag: str, val: str, state: dict[str, Any]) -> None:
     if tag == "ACCTID" and val and state["current"] is None and state["acct_scope"] != "to":
         state["account"] = f"OFX:{val}"
         return
+    if tag in _STMT_WRAPPERS or (tag.startswith("/") and tag[1:] in _STMT_WRAPPERS):
+        state["acct_scope"] = None
+        return
     if tag == "STMTTRN":
         if state["current"] is not None:
             _flush_sgml_trn(
                 state["current"], state["account"], state["currency"], state["seen"], state["out"]
             )
         state["current"] = {}
+        state["acct_scope"] = None
         return
     current = state["current"]
     if current is None:
@@ -260,6 +274,7 @@ def _apply_sgml_token(tag: str, val: str, state: dict[str, Any]) -> None:
     if tag == "/STMTTRN":
         _flush_sgml_trn(current, state["account"], state["currency"], state["seen"], state["out"])
         state["current"] = None
+        state["acct_scope"] = None
         return
     if not tag.startswith("/") and val:
         current[tag] = val
