@@ -435,7 +435,38 @@ mutants/
 .coverage.*
 coverage.xml
 htmlcov/
-# Runtime local state & lock files (never commit personal finance state)
+# Household-specific PII rules for scripts/check_no_pii.py — NEVER commit
+.pii-rules.json
+
+# Runtime local state, config, outputs & lock files (never commit personal finance data)
 state.yaml
 spendcomb-state.yaml
+notify-state.yaml
 .spendcomb.lock
+spendcomb.yaml
+spendcomb.yml
+spendcomb.local.yaml
+spendcomb.local.yml
+config/household.yaml
+skills/*/config/household.yaml
+verdicts-patch.yaml
+subscriptions.bean
+spendcomb-detected.bean
+report.html
+spendcomb-report.html
+data/
+output/
+
+# Raw financial statement / bank export dumps (re-allow synthetic fixtures in examples/ and tests/)
+*.ofx
+*.qfx
+*.qif
+*.qbo
+!examples/**/*.ofx
+!examples/**/*.qfx
+!examples/**/*.qif
+!examples/**/*.qbo
+!tests/**/*.ofx
+!tests/**/*.qfx
+!tests/**/*.qif
+!tests/**/*.qbo

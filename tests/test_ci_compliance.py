@@ -131,3 +131,34 @@ def test_no_minute_zero_scheduled_workflows() -> None:
             if parts and parts[0] == "0":
                 offenders.append(f"{path.name}: {cron}")
     assert offenders == [], "Minute-0 crons violate org timing policy: " + ", ".join(offenders)
+
+
+def test_pii_protection_parity_configs() -> None:
+    ci_data = yaml.safe_load(CI_PATH.read_text(encoding="utf-8"))
+    assert "PII_CUSTOM_RULES_JSON" not in (ci_data.get("env") or {})
+    build_job = ci_data["jobs"]["build-and-test"]
+    assert "PII_CUSTOM_RULES_JSON" not in (build_job.get("env") or {})
+    pii_steps = [s for s in build_job["steps"] if s.get("name") == "Zero-PII check"]
+    assert len(pii_steps) == 1
+    assert (pii_steps[0].get("env") or {}).get("PII_CUSTOM_RULES_JSON") == (
+        "${{ secrets.PII_CUSTOM_RULES_JSON }}"
+    )
+    assert "--redact" in pii_steps[0]["run"]
+
+    gitleaks_text = GITLEAKS_PATH.read_text(encoding="utf-8")
+    assert "[[allowlists]]" in gitleaks_text
+    assert "\n[allowlist]\n" not in gitleaks_text
+    assert "^_bmad/.*\\.(md|markdown|ya?ml|json|jsonc|txt|csv)$" in gitleaks_text
+    assert 'id = "plaid-access-token"' in gitleaks_text
+    assert 'id = "simplefin-access-url"' in gitleaks_text
+
+    gitignore_text = (ROOT / ".gitignore").read_text(encoding="utf-8")
+    assert "# >>> BEGIN combsmith secrets baseline" in gitignore_text
+    assert "# <<< END combsmith secrets baseline <<<" in gitignore_text
+    for entry in (".pii-rules.json", "notify-state.yaml", "spendcomb.yaml", "*.ofx"):
+        assert entry in gitignore_text
+
+    for hook_name in ("pre-commit", "commit-msg", "pre-push"):
+        hook_path = ROOT / ".githooks" / hook_name
+        assert hook_path.is_file(), f"missing hook: {hook_path}"
+        assert hook_path.stat().st_mode & 0o111, f"hook not executable: {hook_path}"

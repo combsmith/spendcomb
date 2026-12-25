@@ -32,6 +32,7 @@ Core invariants:
 
 - Install (inside Python 3.12 virtualenv or `python:3.12-slim` container):
   `pip install --require-hashes --only-binary :all: -r requirements/ci/requirements.txt && pip install --no-deps --no-build-isolation -e .`
+- Enable local PII & secret git hooks once per clone: `git config core.hooksPath .githooks`
 - Lint & format check: `ruff check . && ruff format --check .`
 - Typecheck: `mypy`
 - PII guard: `python scripts/check_no_pii.py`

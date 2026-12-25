@@ -16,7 +16,7 @@ from spendcomb.models import SubscriptionRule, SubscriptionSeries, Transaction
 
 def test_cgnat_endpoint_blocked() -> None:
     with pytest.raises(UnsafeEndpointError):
-        validate_endpoint_url("https://100.64.0.1/hook")
+        validate_endpoint_url("https://100.64.0.1/hook")  # pii-ignore: CGNAT SSRF test
 
 
 def test_creep_baseline_uses_regex_rule() -> None:

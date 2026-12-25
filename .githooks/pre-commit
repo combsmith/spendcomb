@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+repo_root=$(git rev-parse --show-toplevel)
+python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --staged
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --staged --config "$repo_root/.gitleaks.toml" --redact --no-banner "$repo_root"
+else
+  echo "pre-commit: gitleaks not installed — install gitleaks 8.30+ locally (CI will still scan)" >&2
+fi

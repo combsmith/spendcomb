@@ -1,0 +1,24 @@
+# Optional pre-commit framework configuration (alternative to `git config core.hooksPath .githooks`).
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v6.0.0
+    hooks:
+      - id: check-merge-conflict
+      - id: check-yaml
+      - id: check-added-large-files
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+  - repo: local
+    hooks:
+      - id: no-pii
+        name: no-PII check (staged blobs)
+        entry: python3 scripts/check_no_pii.py --staged
+        language: system
+        pass_filenames: false
+      - id: no-pii-commit-msg
+        name: no-PII check (commit message)
+        entry: python3 scripts/check_no_pii.py --commit-msg-file
+        language: system
+        stages: [commit-msg]
