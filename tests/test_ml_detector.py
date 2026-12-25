@@ -317,3 +317,124 @@ def test_ml_issue54_baseline_and_non_finite_scores() -> None:
             return self
 
     assert detect_ml_outliers(txs, min_samples=5, model_factory=_NonFiniteECOD) == []
+
+
+def test_ml_issue54_review_regressions() -> None:
+    import math
+    import time
+
+    base = datetime.date(2026, 1, 1)
+    # 1. Non-baseline fraud burst gaps (1d) must NOT poison overall gap imputation (30.0d)
+    txs: list[Transaction] = [
+        Transaction(
+            tx_id="legit-a",
+            posted_date=base,
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="m1",
+            amount=Decimal("25.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="legit-b",
+            posted_date=base + datetime.timedelta(days=30),
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="m2",
+            amount=Decimal("25.00"),
+            currency="USD",
+        ),
+    ]
+    for i in range(5):
+        txs.append(
+            Transaction(
+                tx_id=f"fraud-burst-{i}",
+                posted_date=base + datetime.timedelta(days=31 + i),
+                account="Liabilities:Card",
+                payee="CloudHost",
+                narration="burst",
+                amount=Decimal("500.00"),
+                currency="USD",
+                verdict="fraud",
+            )
+        )
+    # Single-charge new merchant gets overall=30.0, fallback median=25.00, Decimal diff
+    txs.append(
+        Transaction(
+            tx_id="solo-new",
+            posted_date=base + datetime.timedelta(days=60),
+            account="Liabilities:Card",
+            payee="SoloShop",
+            narration="spike",
+            amount=Decimal("40.10"),
+            currency="USD",
+        )
+    )
+
+    captured_rows: list[list[float]] = []
+
+    class _CaptureECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _CaptureECOD:
+            captured_rows.extend(rows)
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [0.75] * len(rows)
+            return self
+
+    findings = detect_ml_outliers(txs, min_samples=3, model_factory=_CaptureECOD)
+    # solo-new is the last chronological tx
+    solo_row = captured_rows[-1]
+    assert solo_row[1] == pytest.approx(math.log1p(0.0))
+    assert solo_row[2] == pytest.approx(math.log1p(float(Decimal("40.10") - Decimal("25.00"))))
+    assert solo_row[3] == pytest.approx(30.0)
+    solo_f = next(f for f in findings if f.tx_id == "solo-new")
+    assert "currency baseline median 25.00" in solo_f.detail
+
+    # 2. All-fraud partition (baseline_all empty) works without crashing
+    all_fraud = [
+        Transaction(
+            tx_id=f"af-{i}",
+            posted_date=base + datetime.timedelta(days=i),
+            account="Liabilities:Card",
+            payee=f"Fraud{i}",
+            narration="f",
+            amount=Decimal("100.00"),
+            currency="USD",
+            verdict="fraud",
+        )
+        for i in range(4)
+    ]
+    assert len(detect_ml_outliers(all_fraud, min_samples=2, model_factory=_CaptureECOD)) == 4
+
+    # 3. Huge finite score (1e30) does not raise InvalidOperation in .quantize()
+    class _HugeScoreECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _HugeScoreECOD:
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [1e30] * len(rows)
+            return self
+
+    assert detect_ml_outliers(txs, min_samples=3, model_factory=_HugeScoreECOD) == []
+
+    # 4. O(n log n) pre-sorted leave-one-out median stays fast on 2,000 distinct merchants
+    many = [
+        Transaction(
+            tx_id=f"m-{i}",
+            posted_date=base + datetime.timedelta(days=i % 365),
+            account="Liabilities:Card",
+            payee=f"Merchant{i}",
+            narration="one-off",
+            amount=Decimal(f"{10 + (i % 50)}.00"),
+            currency="USD",
+        )
+        for i in range(2000)
+    ]
+    t0 = time.monotonic()
+    detect_ml_outliers(many, min_samples=10, model_factory=_FakeECOD)
+    assert time.monotonic() - t0 < 1.5

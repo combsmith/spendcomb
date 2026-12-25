@@ -27,7 +27,7 @@ from spendcomb.models import (
     VerdictRecord,
     VerdictType,
 )
-from spendcomb.normalize import merchant_pattern_matches, normalize_merchant
+from spendcomb.normalize import merchant_pattern_matches, normalize_account, normalize_merchant
 from spendcomb.sanitizers import validate_iso_date
 
 
@@ -53,11 +53,10 @@ def resolve_target_transaction(
     subscriptions: Sequence[SubscriptionRule] = (),
 ) -> tuple[str, str, Transaction]:
     """Resolve exact tx_id first, else require an unambiguous finding fingerprint match."""
-    acct_map = account_aliases or {}
     merch_map = merchant_aliases or {}
     fp_matches: list[tuple[str, str, Transaction]] = []
     for tx in transactions:
-        canonical_acct = acct_map.get(tx.account, tx.account)
+        canonical_acct = normalize_account(tx.account, account_aliases)
         canonical_mkey = normalize_merchant(tx.payee, tx.narration, merch_map)
         canonical_fp = tx_fingerprint(
             canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey

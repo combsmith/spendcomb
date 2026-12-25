@@ -217,11 +217,20 @@ def _persist_verdict(
         if reviewed_at_raw
         else datetime.date.today()
     )
+    fmt_lower = fmt.lower()
+    will_write_bean = (
+        not sandbox
+        and target_path is not None
+        and (
+            fmt_lower == "beancount"
+            or (fmt_lower == "auto" and target_path.suffix.lower() in (".bean", ".beancount"))
+        )
+    )
     with _state_lock(state_path):
         prior_state_bytes: bytes | None = (
-            read_bounded_bytes(state_path) if state_path.exists() else None
+            read_bounded_bytes(state_path) if will_write_bean and state_path.exists() else None
         )
-        txs, store, cfg, _, _ = _load_runtime_data(
+        txs, store, cfg, _, removed_ids = _load_runtime_data(
             sandbox=sandbox,
             target_path=target_path,
             fmt=fmt,
@@ -229,37 +238,31 @@ def _persist_verdict(
             state_path=state_path,
             as_of=None,
         )
+        live_txs = [tx for tx in txs if tx.tx_id not in removed_ids]
         fp, canonical_mkey, matched_tx = resolve_target_transaction(
-            txs,
+            live_txs,
             tx_id=tx_id,
             supplied_fp=fingerprint.strip(),
             account_aliases=cfg.account_aliases,
             merchant_aliases=cfg.merchant_aliases,
             subscriptions=tuple(store.subscriptions.values()),
         )
-        resolved_mkey = merchant_key or canonical_mkey
         effective_tx_id = matched_tx.tx_id
         slug = subscription_slug
         if verdict == "cancel" and not slug:
-            slug = _match_sub_slug(store, matched_tx, resolved_mkey, cfg.account_aliases)
+            slug = _match_sub_slug(store, matched_tx, canonical_mkey, cfg.account_aliases)
         rec = store.record_verdict(
             tx_id=effective_tx_id,
             fingerprint=fp,
             verdict=cast(VerdictType, verdict),
             reviewed_at=reviewed_at,
-            merchant_key=resolved_mkey,
+            merchant_key=canonical_mkey,
             subscription_slug=slug,
             note=note,
         )
         store.save(state_path)
         bean_updated = False
-        fmt_lower = fmt.lower()
-        is_beancount = fmt_lower == "beancount" or (
-            fmt_lower == "auto"
-            and target_path is not None
-            and target_path.suffix.lower() in (".bean", ".beancount")
-        )
-        if not sandbox and target_path is not None and is_beancount:
+        if will_write_bean and target_path is not None:
             adapter = BeancountAdapter(
                 target_path,
                 flag_transactions=cfg.flag_transactions,
@@ -268,7 +271,7 @@ def _persist_verdict(
             )
             try:
                 bean_updated = adapter.apply_verdict(rec, write=True)
-            except Exception:
+            except BaseException:
                 _restore_mcp_state(state_path, prior_state_bytes)
                 raise
     return {

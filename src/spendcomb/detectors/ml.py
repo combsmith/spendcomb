@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import bisect
 import datetime
 import math
 from collections import defaultdict
 from collections.abc import Callable, Sequence
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 
 from spendcomb.exceptions import ConfigurationError
@@ -16,61 +17,89 @@ from spendcomb.normalize import normalize_merchant
 _FOUR_PLACES = Decimal("0.0001")
 
 
-def _decimal_median(values: Sequence[Decimal]) -> Decimal:
-    ordered = sorted(values)
-    mid = len(ordered) // 2
-    if len(ordered) % 2 == 1:
-        return ordered[mid]
-    return (ordered[mid - 1] + ordered[mid]) / Decimal("2")
+def _leave_one_out_median(sorted_vals: Sequence[Decimal], skip_value: Decimal | None) -> Decimal:
+    """Return the exact Decimal median in O(log n), virtually skipping one occurrence."""
+    n = len(sorted_vals)
+    if skip_value is None:
+        if n == 0:
+            return Decimal("0")
+        mid = n // 2
+        if n % 2 == 1:
+            return sorted_vals[mid]
+        return (sorted_vals[mid - 1] + sorted_vals[mid]) / Decimal("2")
+    m = n - 1
+    if m <= 0:
+        return Decimal("0")
+    skip_idx = bisect.bisect_left(sorted_vals, skip_value)
+
+    def _at(pos: int) -> Decimal:
+        return sorted_vals[pos if pos < skip_idx else pos + 1]
+
+    mid = m // 2
+    if m % 2 == 1:
+        return _at(mid)
+    return (_at(mid - 1) + _at(mid)) / Decimal("2")
 
 
 def _build_feature_rows(
     transactions: Sequence[Transaction],
     merchant_aliases: dict[str, str] | None,
-) -> tuple[list[Transaction], list[str], list[Decimal], list[list[float]]]:
-    """Build 4D log-scaled feature rows using non-fraud baseline stats and Decimal deltas."""
+) -> tuple[list[Transaction], list[str], list[Decimal], list[bool], list[list[float]]]:
+    """Build 4D log-scaled feature rows using O(n log n) non-fraud baseline order stats."""
     eligible = sorted(transactions, key=lambda t: (t.posted_date, t.tx_id))
-    baseline_by_key: dict[tuple[str, str], list[tuple[int, Decimal]]] = defaultdict(list)
-    baseline_all: list[tuple[int, Decimal]] = []
+    baseline_by_key: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
+    baseline_all: list[Decimal] = []
     mkeys: list[str] = []
-    for idx, tx in enumerate(eligible):
+    for tx in eligible:
         mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
         mkeys.append(mkey)
         if tx.verdict in (None, "legit"):
-            baseline_by_key[(tx.account, mkey)].append((idx, tx.amount))
-            baseline_all.append((idx, tx.amount))
+            baseline_by_key[(tx.account, mkey)].append(tx.amount)
+            baseline_all.append(tx.amount)
+
+    sorted_by_key = {k: sorted(vals) for k, vals in baseline_by_key.items()}
+    sorted_all = sorted(baseline_all)
 
     last_seen: dict[tuple[str, str], datetime.date] = {}
     rows: list[list[float]] = []
     medians: list[Decimal] = []
+    used_fallback: list[bool] = []
     gaps: list[float | None] = []
     gap_keys: list[tuple[str, str]] = []
-    for idx, (tx, mkey) in enumerate(zip(eligible, mkeys, strict=True)):
+    for tx, mkey in zip(eligible, mkeys, strict=True):
         key = (tx.account, mkey)
-        non_self_key = [amt for j, amt in baseline_by_key[key] if j != idx]
-        if len(non_self_key) >= 2:
-            med = _decimal_median(non_self_key)
+        is_base = tx.verdict in (None, "legit")
+        key_vals = sorted_by_key.get(key, [])
+        non_self_count = len(key_vals) - (1 if is_base else 0)
+        if non_self_count >= 2:
+            med = _leave_one_out_median(key_vals, tx.amount if is_base else None)
+            is_fallback = False
         else:
-            non_self_all = [amt for j, amt in baseline_all if j != idx]
-            med = _decimal_median(non_self_all) if non_self_all else Decimal("0")
+            med = _leave_one_out_median(sorted_all, tx.amount if is_base else None)
+            is_fallback = True
         prev_date = last_seen.get(key)
         gap_days = float((tx.posted_date - prev_date).days) if prev_date is not None else None
-        if tx.verdict in (None, "legit"):
+        if is_base:
             last_seen[key] = tx.posted_date
         gaps.append(gap_days)
         gap_keys.append(key)
         rows.append(
             [
                 math.log1p(float(tx.amount)),
-                math.log1p(float(len(non_self_key))),
+                math.log1p(float(non_self_count)),
                 math.log1p(float(abs(tx.amount - med))),
                 0.0,
             ]
         )
         medians.append(med)
-    # Impute missing first-seen intervals with a neutral (median) value so the
-    # first transaction of a group is not an artificial temporal outlier.
-    known = sorted(g for g in gaps if g is not None)
+        used_fallback.append(is_fallback)
+    # Impute missing first-seen intervals from baseline-only intervals so non-baseline
+    # verdicts cannot skew the overall fallback gap.
+    known = sorted(
+        g
+        for tx, g in zip(eligible, gaps, strict=True)
+        if g is not None and tx.verdict in (None, "legit")
+    )
     overall = known[len(known) // 2] if known else 0.0
     per_key: dict[tuple[str, str], list[float]] = defaultdict(list)
     for tx, g, k in zip(eligible, gaps, gap_keys, strict=True):
@@ -81,7 +110,7 @@ def _build_feature_rows(
             vals = sorted(per_key.get(k, []))
             g = vals[len(vals) // 2] if vals else overall
         row[3] = g
-    return eligible, mkeys, medians, rows
+    return eligible, mkeys, medians, used_fallback, rows
 
 
 def _fit_default_ecod(
@@ -142,7 +171,7 @@ def _score_currency_partition(
     merchant_aliases: dict[str, str] | None,
     model_factory: Callable[[float], Any] | None,
 ) -> list[Finding]:
-    eligible, mkeys, medians, rows = _build_feature_rows(txs, merchant_aliases)
+    eligible, mkeys, medians, used_fallback, rows = _build_feature_rows(txs, merchant_aliases)
     if len(rows) < min_samples:
         return []
     if model_factory is not None:
@@ -151,10 +180,16 @@ def _score_currency_partition(
         labels, scores = _fit_default_ecod(rows, contamination)
 
     findings: list[Finding] = []
-    for tx, mkey, med, label, score in zip(eligible, mkeys, medians, labels, scores, strict=True):
+    for tx, mkey, med, is_fallback, label, score in zip(
+        eligible, mkeys, medians, used_fallback, labels, scores, strict=True
+    ):
         if not math.isfinite(score) or label != 1 or tx.amount <= med:
             continue
-        score_dec = Decimal(str(score)).quantize(_FOUR_PLACES, rounding=ROUND_HALF_UP)
+        try:
+            score_dec = Decimal(str(score)).quantize(_FOUR_PLACES, rounding=ROUND_HALF_UP)
+        except InvalidOperation:
+            continue
+        baseline_label = "currency baseline median" if is_fallback else "merchant median"
         findings.append(
             Finding(
                 rule_id="ml_ecod_outlier",
@@ -162,7 +197,8 @@ def _score_currency_partition(
                 title=f"ML outlier charge: {mkey}",
                 detail=(
                     f"ECOD flagged {tx.amount} {tx.currency} at {mkey} on "
-                    f"{tx.posted_date.isoformat()} above merchant median {med} (score {score_dec})."
+                    f"{tx.posted_date.isoformat()} above {baseline_label} {med} "
+                    f"(score {score_dec})."
                 ),
                 account=tx.account,
                 currency=tx.currency,

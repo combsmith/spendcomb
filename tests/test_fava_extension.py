@@ -595,7 +595,7 @@ option "operating_currency" "USD"
     scan3 = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10").get_json()
     assert not any(f["rule_id"] in ("dormant_account", "zombie_renewal") for f in scan3["findings"])
 
-    # 6. JS client guards non-JSON responses and disables buttons while in flight
+    # 6. JS client guards non-JSON responses and disables controls across root until reload
     js_src = (
         Path(__file__).resolve().parent.parent
         / "src"
@@ -604,4 +604,71 @@ option "operating_currency" "USD"
         / "SpendCombExtension.js"
     ).read_text(encoding="utf-8")
     assert "try {" in js_src and "resp.json()" in js_src
-    assert ".disabled = true" in js_src
+    assert "let reloading = false;" in js_src
+    assert "if (!reloading)" in js_src
+    assert "button[data-refund-clear]" in js_src
+
+    # 7. Non-string / null tx_id -> 400 (not 404)
+    null_tx = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": None, "verdict": "legit"},
+        headers=headers,
+    )
+    assert null_tx.status_code == 400
+
+    # 8. Cancel verdict with caller-supplied rule slug merchant_key still matches canonical sub
+    cancel_dir = tmp_path / "cancel_alias"
+    cancel_dir.mkdir()
+    c_bean = cancel_dir / "main.bean"
+    c_bean.write_text(
+        """option "title" "Cancel Alias"
+option "operating_currency" "USD"
+2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'state.yaml'}"
+2026-01-01 open Liabilities:Card USD
+2026-01-01 open Expenses:Software USD
+2026-11-01 * "StreamCo" "Renewal"
+  spendcomb_id: "tx-stream-1"
+  Expenses:Software  18.99 USD
+  Liabilities:Card  -18.99 USD
+""",
+        encoding="utf-8",
+    )
+    StateStore(
+        subscriptions={
+            "stream-alias": SubscriptionRule(
+                slug="stream-alias",
+                merchant_match="streamco",
+                account="Liabilities:Card",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("18.99"),
+                status="cancel_pending",
+            )
+        }
+    ).save(cancel_dir / "state.yaml")
+    c_app = create_app([c_bean], load=True)
+    c_app.config["TESTING"] = True
+    c_client = c_app.test_client()
+    c_root = c_client.get("/", follow_redirects=False)
+    c_slug = (
+        c_root.headers["Location"].strip("/").split("/")[0]
+        if c_root.status_code == 302
+        else "cancel-alias"
+    )
+    c_csrf = _extract_csrf(
+        c_client.get(f"/{c_slug}/extension/SpendCombExtension/").get_data(as_text=True)
+    )
+    r_cancel = c_client.post(
+        f"/{c_slug}/extension/SpendCombExtension/verdict",
+        json={
+            "tx_id": "tx-stream-1",
+            "verdict": "cancel",
+            "merchant_key": "stream-alias",
+            "reviewed_at": "2026-11-10",
+        },
+        headers={"X-SpendComb-CSRF": c_csrf},
+    )
+    assert r_cancel.status_code == 200
+    c_store = StateStore.load(cancel_dir / "state.yaml")
+    assert c_store.subscriptions["stream-alias"].status == "canceled"
+    assert c_store.verdicts["tx-stream-1"].merchant_key == "streamco"

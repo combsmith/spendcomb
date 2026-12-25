@@ -411,8 +411,8 @@ def test_mcp_server_beancount_target_writeback(tmp_path: Path) -> None:
 def test_notifiers_issue54_regressions() -> None:
     import http.client
 
-    # 1. Invalid / non-finite / bool timeouts raise ConfigurationError on both notifiers
-    for bad_timeout in (0, -1, float("nan"), float("inf"), True):
+    # 1. Invalid / non-finite / bool / non-numeric timeouts raise ConfigurationError on both
+    for bad_timeout in (0, -1, float("nan"), float("inf"), float("-inf"), True, False, "abc", None):
         with pytest.raises(ConfigurationError):
             WebhookNotifier(
                 "http://127.0.0.1:8080/hook",
@@ -460,6 +460,7 @@ def test_notifiers_issue54_regressions() -> None:
         patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="127.0.0.1"),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
     ):
+        assert wh.notify([]) == 0
         assert wh.notify(same_tx) == 2
         assert wh.notify(same_tx) == 0
 
@@ -513,6 +514,24 @@ def test_notifiers_issue54_regressions() -> None:
         assert ha_ok.notify(same_tx) == 0
     assert len(seen_ok) == 2
 
+    # 5. Post-2xx InputLimitError on oversized body still records seen
+    big_resp = _FakeResponse(status=200, body=b"x" * 70000)
+
+    class _BigBodyOpener:
+        def open(self, req: Any, timeout: float = 10.0) -> _FakeResponse:
+            return big_resp
+
+    seen_big: set[str] = set()
+    wh_big = WebhookNotifier(
+        "http://127.0.0.1:8080/hook", allow_local_targets=True, seen_fingerprints=seen_big
+    )
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="127.0.0.1"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=_BigBodyOpener()),
+    ):
+        assert wh_big.notify(same_tx) == 2
+    assert len(seen_big) == 2
+
 
 def test_mcp_issue54_regressions(
     tmp_path: Path,
@@ -526,10 +545,85 @@ def test_mcp_issue54_regressions(
 
     async def _check_sbx() -> None:
         out = await sbx_srv.call_tool("scan_summary", {})
-        assert "true" in str(out).lower()
+        payload = json.loads(out.content[0].text)
+        assert payload["ok"] is True
+        assert payload["transactions_scanned"] > 0
 
     asyncio.run(_check_sbx())
     monkeypatch.delenv("SPENDCOMB_SANDBOX", raising=False)
+
+    # 1b. _persist_verdict ignores removed_ids and keeps canonical merchant_key
+    plaid_file = tmp_path / "plaid.json"
+    plaid_file.write_text(
+        json.dumps(
+            {
+                "added": [
+                    {
+                        "transaction_id": "pl-rem",
+                        "date": "2026-11-01",
+                        "account_id": "acc1",
+                        "name": "StreamCo",
+                        "amount": 18.99,
+                        "iso_currency_code": "USD",
+                        "pending": False,
+                    },
+                    {
+                        "transaction_id": "pl-live",
+                        "date": "2026-11-01",
+                        "account_id": "acc1",
+                        "name": "StreamCo",
+                        "amount": 18.99,
+                        "iso_currency_code": "USD",
+                        "pending": False,
+                    },
+                ],
+                "removed": [{"transaction_id": "pl-rem"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    from spendcomb.models import SubscriptionRule
+
+    plaid_state = tmp_path / "plaid-state.yaml"
+    StateStore(
+        subscriptions={
+            "stream-alias": SubscriptionRule(
+                slug="stream-alias",
+                merchant_match="streamco",
+                account="acc1",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("18.99"),
+                status="cancel_pending",
+            )
+        }
+    ).save(plaid_state)
+    plaid_srv = mcp_server.create_mcp_server(
+        target_path=plaid_file, fmt="plaid", state_path=plaid_state, allow_write=True
+    )
+    plaid_fp = tx_fingerprint(
+        "acc1", "USD", datetime.date(2026, 11, 1), Decimal("18.99"), "streamco"
+    )
+
+    async def _run_plaid() -> None:
+        res = await plaid_srv.call_tool(
+            "record_verdict",
+            {
+                "tx_id": "stale-pl-id",
+                "fingerprint": plaid_fp,
+                "verdict": "cancel",
+                "merchant_key": "stream-alias",
+                "reviewed_at": "2026-11-10",
+            },
+        )
+        data = json.loads(res.content[0].text)
+        assert data["ok"] is True
+        assert data["tx_id"] == "pl-live"
+
+    asyncio.run(_run_plaid())
+    p_store = StateStore.load(plaid_state)
+    assert p_store.subscriptions["stream-alias"].status == "canceled"
+    assert p_store.verdicts["pl-live"].merchant_key == "streamco"
 
     # 2. Ambiguous duplicate fingerprint fails closed without mutating state.yaml
     bean = tmp_path / "ledger.txt"

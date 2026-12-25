@@ -149,17 +149,9 @@ def _state_lock(state_path: Path) -> Iterator[None]:
             os.close(fd)
 
 
-def _load_or_create_csrf_token(state_path: Path, *, read_only: bool) -> str:
+def _load_or_create_csrf_token(state_path: Path) -> str:
     """Share a mode-0600 CSRF secret across workers sharing state_path."""
     csrf_name = f".{state_path.name}.csrf"
-    if read_only:
-        candidate = state_path.parent / csrf_name
-        if candidate.is_file():
-            with PinnedDir(state_path.parent) as pdir:
-                tok = pdir.open_bytes(csrf_name, limit=256).decode("utf-8", errors="ignore").strip()
-                if tok and tok.isascii():
-                    return tok
-        return secrets.token_urlsafe(32)
     # Fail fast if the secret cannot be persisted: per-worker ephemeral tokens
     # would make workers sharing state_path reject each other's CSRF tokens.
     with _state_lock(state_path), PinnedDir(state_path.parent, create=True) as pdir:
@@ -356,7 +348,7 @@ class SpendCombExtension(FavaExtensionBase):
         if self._explicit_csrf_token is not None:
             return self._explicit_csrf_token
         if self._cached_csrf_token is None:
-            self._cached_csrf_token = _load_or_create_csrf_token(self.state_path, read_only=False)
+            self._cached_csrf_token = _load_or_create_csrf_token(self.state_path)
         return self._cached_csrf_token
 
     def is_read_only(self) -> bool:
@@ -413,13 +405,14 @@ class SpendCombExtension(FavaExtensionBase):
             if sub.expected_refund is not None and sub.refund_cleared_at is None
         ]
         high_count = sum(1 for f in result.findings if f.severity == "high")
+        read_only = self.is_read_only()
         return {
             "result": result,
             "pending_refunds": pending_refunds,
             "high_count": high_count,
             "disclaimer": DISCLAIMER,
-            "read_only": self.is_read_only(),
-            "csrf_token": self.csrf_token,
+            "read_only": read_only,
+            "csrf_token": "" if read_only else self.csrf_token,
             "state_name": self.state_path.name,
         }
 
@@ -450,7 +443,6 @@ class SpendCombExtension(FavaExtensionBase):
         *,
         tx_id: str,
         supplied_fp: str,
-        supplied_mkey: str | None,
         verdict_raw: str,
         reviewed_at: datetime.date,
         slug_raw: Any,
@@ -458,7 +450,9 @@ class SpendCombExtension(FavaExtensionBase):
         cfg: SpendCombConfig,
     ) -> tuple[str, bool, str]:
         prior_state_bytes: bytes | None = (
-            read_bounded_bytes(self.state_path) if self.state_path.exists() else None
+            read_bounded_bytes(self.state_path)
+            if self.write_beancount and self.state_path.exists()
+            else None
         )
         store = StateStore.load(self.state_path)
         adapter = BeancountAdapter(
@@ -477,19 +471,18 @@ class SpendCombExtension(FavaExtensionBase):
             merchant_aliases=cfg.merchant_aliases,
             subscriptions=tuple(store.subscriptions.values()),
         )
-        merchant_key = supplied_mkey or canonical_mkey
         effective_tx_id = matched_tx.tx_id
         resolved_slug = str(slug_raw) if slug_raw else None
         if verdict_raw == "cancel" and resolved_slug is None:
             resolved_slug = _match_subscription_slug(
-                store, matched_tx, merchant_key, cfg.account_aliases
+                store, matched_tx, canonical_mkey, cfg.account_aliases
             )
         rec = store.record_verdict(
             tx_id=effective_tx_id,
             fingerprint=fp,
             verdict=cast(VerdictType, verdict_raw),
             reviewed_at=reviewed_at,
-            merchant_key=merchant_key,
+            merchant_key=canonical_mkey,
             subscription_slug=resolved_slug,
             note=note,
         )
@@ -498,7 +491,7 @@ class SpendCombExtension(FavaExtensionBase):
             return effective_tx_id, False, "disabled"
         try:
             bean_updated = adapter.apply_verdict(rec, write=True)
-        except Exception:
+        except BaseException:
             self._restore_state_bytes(prior_state_bytes)
             raise
         if bean_updated:
@@ -524,13 +517,15 @@ class SpendCombExtension(FavaExtensionBase):
     @_ext_endpoint("verdict", ["POST"])
     def verdict_endpoint(self) -> Any:
         """Record a triage verdict in state.yaml and optionally annotate Beancount."""
+        read_only = self.is_read_only()
         payload, err = _validate_post_request(
-            csrf_token=self.csrf_token,
-            read_only=self.is_read_only(),
+            csrf_token="" if read_only else self.csrf_token,
+            read_only=read_only,
         )
         if err is not None or payload is None:
             return err
-        tx_id = str(payload.get("tx_id", "")).strip()
+        raw_tx_id = payload.get("tx_id")
+        tx_id = raw_tx_id.strip() if isinstance(raw_tx_id, str) else ""
         verdict_raw = str(payload.get("verdict", "")).strip().lower()
         if not tx_id or verdict_raw not in _VALID_VERDICTS:
             return jsonify({"ok": False, "error": "Invalid tx_id or verdict"}), 400
@@ -538,12 +533,10 @@ class SpendCombExtension(FavaExtensionBase):
             reviewed_at = _parse_iso_or_today(payload.get("reviewed_at"))
             cfg = load_config(self.config_path)
             supplied_fp = str(payload.get("fingerprint") or "").strip()
-            supplied_mkey = str(payload["merchant_key"]) if payload.get("merchant_key") else None
             with _state_lock(self.state_path):
                 effective_tx_id, bean_updated, beancount_status = self._persist_verdict_locked(
                     tx_id=tx_id,
                     supplied_fp=supplied_fp,
-                    supplied_mkey=supplied_mkey,
                     verdict_raw=verdict_raw,
                     reviewed_at=reviewed_at,
                     slug_raw=payload.get("subscription_slug"),
@@ -573,9 +566,10 @@ class SpendCombExtension(FavaExtensionBase):
     @_ext_endpoint("refund", ["POST"])
     def refund_endpoint(self) -> Any:
         """Set or clear an expected refund entry in state.yaml."""
+        read_only = self.is_read_only()
         payload, err = _validate_post_request(
-            csrf_token=self.csrf_token,
-            read_only=self.is_read_only(),
+            csrf_token="" if read_only else self.csrf_token,
+            read_only=read_only,
         )
         if err is not None or payload is None:
             return err
