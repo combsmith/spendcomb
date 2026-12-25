@@ -8,7 +8,7 @@ scanner model with additional financial-domain guards:
 - BASE_RULES are generic and public (household surname outside public author /
   org / bot attribution, personal email addresses, US SSNs, RFC 1918 / CGNAT
   Tailscale IPs, private local filesystem paths, Plaid/SimpleFIN live
-  credentials, and Luhn-valid payment card PANs).
+  credentials, and Luhn-valid payment card PANs including 4-6-4 / 4-6-5 formats).
 - Household-specific rules (first names, addresses, schools, local businesses,
   account identifiers) are supplied OUT OF BAND and never committed:
     - ``PII_CUSTOM_RULES_JSON`` environment variable (CI: repository secret), or
@@ -16,16 +16,20 @@ scanner model with additional financial-domain guards:
     - ``.pii-rules.json`` in the repository root (gitignored).
   Format: JSON array of
   ``{"name", "pattern", "flags"?, "description"?, "whitelist"?, "skip_files"?}``.
-- Scans all text files (including extensionless files, UTF-16LE/BE BOM files,
-  and Latin-1 fallback exports) and fails closed on NUL/binary bytes, read
-  errors, malformed custom rule JSON, or bad regexes.
+- Scans all text files (including extensionless files, ``tests/test_no_pii.py``,
+  UTF-16LE/BE BOM files, and Latin-1 fallback exports) and fails closed on
+  UTF-32 BOMs, NUL/binary bytes, read errors, malformed custom rule JSON, or
+  bad regexes.
 - Inline escape hatch: lines containing ``pii-ignore`` are skipped.
 
 Usage:
     python3 scripts/check_no_pii.py                      # tracked repo files
     python3 scripts/check_no_pii.py --staged             # staged git blobs
     python3 scripts/check_no_pii.py --commit-msg-file M  # commit message file
-    python3 scripts/check_no_pii.py --commits A..B       # commit log messages
+    python3 scripts/check_no_pii.py --commits A..B       # commit msgs + blobs
+    python3 scripts/check_no_pii.py --stdin-commits      # commit SHAs via stdin
+    python3 scripts/check_no_pii.py --tree REV           # all blobs in REV tree
+    python3 scripts/check_no_pii.py --tag REF            # annotated tag message
 """
 
 from __future__ import annotations
@@ -41,7 +45,9 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-PAN_CANDIDATE_RE = re.compile(r"(?<![0-9a-fA-F-])(?:\d{4}[ -]?){3}\d{1,7}(?![0-9a-fA-F-])")
+PAN_CANDIDATE_RE = re.compile(
+    r"(?<![0-9a-fA-F-])(?:(?:\d{4}[ -]?){3}\d{1,7}|\d{4}[ -]\d{6}[ -]\d{4,5})(?![0-9a-fA-F-])"
+)
 HASH_LINE_RE = re.compile(r"--hash=sha256:[0-9a-f]{64}")
 
 EXCLUDED_SUFFIXES = frozenset(
@@ -73,10 +79,8 @@ EXCLUDED_SUFFIXES = frozenset(
         ".wasm",
     }
 )
-IGNORED_PATHS = frozenset(
-    {"scripts/check_no_pii.py", "tests/test_no_pii.py", ".pii-rules.json", ".coverage"}
-)
-IGNORED_DIRS = frozenset(
+IGNORED_PATHS = frozenset({"scripts/check_no_pii.py", ".pii-rules.json", ".coverage"})
+ALWAYS_IGNORED_DIRS = frozenset(
     {
         ".git",
         ".venv",
@@ -85,11 +89,10 @@ IGNORED_DIRS = frozenset(
         ".mypy_cache",
         ".ruff_cache",
         ".hypothesis",
-        "mutants",
-        "build",
-        "dist",
     }
 )
+ROOT_IGNORED_DIRS = frozenset({"mutants", "build", "dist"})
+IGNORED_DIRS = ALWAYS_IGNORED_DIRS | ROOT_IGNORED_DIRS
 
 
 @dataclass(frozen=True)
@@ -123,8 +126,11 @@ GLOBAL_SAFE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bdonpetry-bot\b", re.IGNORECASE),
     re.compile(r"\b(?:support|security|info|hello|oss|legal|privacy)@combsmith\.com\b", re.I),
     re.compile(
-        r"\b[a-zA-Z0-9._%+-]+@(?:(?:[a-zA-Z0-9-]+\.)*example\.(?:com|org|net)|"
-        r"(?:[a-zA-Z0-9-]+\.)*example|users\.noreply\.github\.com|noreply\.anthropic\.com)\b",
+        r"\b(?:user|test|testuser|alice|bob|jane(?:\.doe)?|name|example|your-email|"
+        r"household-member|primary|s3cr3t|admin|36422719\+don-petry|"
+        r"github-actions(?:\[bot\])?|noreply)@"
+        r"(?:(?:[a-zA-Z0-9-]+\.)*example(?:\.(?:com|org|net))?|"
+        r"users\.noreply\.github\.com|noreply\.anthropic\.com)\b",
         re.IGNORECASE,
     ),
     re.compile(r"\b100\.64\.0\.0/10\b"),
@@ -180,8 +186,11 @@ BASE_RULES: tuple[Rule, ...] = (
     Rule(
         name="Private local path",
         pattern=re.compile(
-            r"(?:/home/(?!runner\b)[a-zA-Z0-9._-]+|/Users/(?!runner\b)[a-zA-Z0-9._-]+|"
-            r"[A-Za-z]:\\Users\\(?!runneradmin\b)[a-zA-Z0-9._-]+|\bself-private\b)"
+            r"(?:/home/(?!runner(?![a-zA-Z0-9._-]))[a-zA-Z0-9._-]+|"
+            r"/Users/(?!runner(?![a-zA-Z0-9._-]))[a-zA-Z0-9._-]+|"
+            r"[A-Za-z]:(?:\\+|/)Users(?:\\+|/)(?!runneradmin(?![a-zA-Z0-9._-]))[a-zA-Z0-9._-]+|"
+            r"\bself-private\b)",
+            re.IGNORECASE,
         ),
         description="Replace local home directories or private repo references with generic paths.",
     ),
@@ -189,7 +198,7 @@ BASE_RULES: tuple[Rule, ...] = (
         name="Plaid / SimpleFIN live credential",
         pattern=re.compile(
             r"\baccess-(?:production|development)-[0-9a-f-]{20,}\b|"
-            r"https://[A-Za-z0-9._~-]{12,}:[A-Za-z0-9._~-]{12,}@[a-z0-9.-]*simplefin\.org\b",
+            r"https?://[^/\s\"':@]+:[^/\s\"'@]+@(?:[a-z0-9-]+\.)*simplefin\.org(?:/[^\s\"']*)?",
             re.IGNORECASE,
         ),
         description="Remove live financial API tokens or SimpleFIN Bridge credential URLs.",
@@ -283,11 +292,18 @@ def load_custom_rules(
 
 
 def decode_bytes(data: bytes, rel_path: str) -> str:
-    """Decode UTF-16LE/BE BOM, UTF-8, or Latin-1 text; fail closed on NUL/binary bytes."""
-    if data.startswith(b"\xff\xfe"):
-        return data.decode("utf-16-le", errors="replace")
-    if data.startswith(b"\xfe\xff"):
-        return data.decode("utf-16-be", errors="replace")
+    """Decode UTF-16LE/BE BOM, UTF-8, or Latin-1 text; fail closed on UTF-32/NUL/binary."""
+    if data.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        raise ValueError(f"{rel_path} uses UTF-32 encoding; cannot scan safely for PII")
+    if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encoding = "utf-16-le" if data.startswith(b"\xff\xfe") else "utf-16-be"
+        try:
+            decoded = data[2:].decode(encoding)
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{rel_path} contains invalid {encoding} bytes: {exc}") from exc
+        if "\x00" in decoded:
+            raise ValueError(f"{rel_path} contains binary/NUL bytes; cannot scan for PII")
+        return decoded
     if b"\x00" in data:
         raise ValueError(f"{rel_path} contains binary/NUL bytes; cannot scan for PII")
     try:
@@ -310,9 +326,15 @@ def _is_span_allowed(line: str, match: re.Match[str], patterns: Sequence[re.Patt
 
 def is_ignored_path(rel_path: str) -> bool:
     """Return True if a repository-relative POSIX path is excluded from scanning."""
-    posix = rel_path.replace("\\", "/")
+    posix = (
+        rel_path.replace("\\", "/").lstrip("./")
+        if rel_path.startswith("./")
+        else rel_path.replace("\\", "/")
+    )
     parts = posix.split("/")
-    if any(part in IGNORED_DIRS for part in parts):
+    if any(part in ALWAYS_IGNORED_DIRS for part in parts):
+        return True
+    if parts and parts[0] in ROOT_IGNORED_DIRS:
         return True
     if posix in IGNORED_PATHS or Path(posix).name.startswith(".coverage."):
         return True
@@ -389,25 +411,133 @@ def list_tracked_files(root: Path) -> list[Path]:
     return [root / item for item in items if item]
 
 
+def _parse_raw_diff_entries(raw: bytes) -> list[tuple[str, str, str]]:
+    """Parse ``git diff* -r -z`` raw output into ``(mode_dst, oid_dst, path)`` tuples."""
+    tokens = raw.decode("utf-8", errors="replace").split("\0")
+    entries: list[tuple[str, str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        header = tokens[idx]
+        idx += 1
+        if not header:
+            continue
+        fields = header.lstrip(":").split()
+        if len(fields) < 5 or idx >= len(tokens):
+            continue
+        mode_dst = fields[1]
+        oid_dst = fields[3]
+        status = fields[4]
+        path_tok = tokens[idx]
+        idx += 1
+        if status.startswith(("R", "C")) and idx < len(tokens):
+            path_tok = tokens[idx]
+            idx += 1
+        entries.append((mode_dst, oid_dst, path_tok))
+    return entries
+
+
 def list_staged_files(root: Path) -> list[str]:
-    """Return repository-relative POSIX paths staged for commit (ACMR)."""
-    raw = _git_bytes(root, "diff", "--cached", "-z", "--name-only", "--diff-filter=ACMR")
-    return [item for item in raw.decode("utf-8", errors="replace").split("\0") if item]
+    """Return repository-relative POSIX paths of regular files staged for commit (ACMRT)."""
+    raw = _git_bytes(root, "diff", "--cached", "--raw", "-z", "--diff-filter=ACMRT")
+    return [
+        path_tok
+        for mode_dst, _oid_dst, path_tok in _parse_raw_diff_entries(raw)
+        if mode_dst in ("100644", "100755") and path_tok
+    ]
+
+
+def _scan_commit_blobs(
+    root: Path,
+    sha: str,
+    rules: Sequence[Rule],
+    seen_blobs: set[tuple[str, str]],
+) -> list[Violation]:
+    """Scan all added/copied/modified/renamed/typechanged blobs introduced by commit ``sha``."""
+    raw = _git_bytes(
+        root,
+        "diff-tree",
+        "--no-commit-id",
+        "--root",
+        "-m",
+        "--first-parent",
+        "-r",
+        "-z",
+        "--diff-filter=ACMRT",
+        sha,
+    )
+    violations: list[Violation] = []
+    short = sha[:12]
+    for mode_dst, oid_dst, path_tok in _parse_raw_diff_entries(raw):
+        if mode_dst not in ("100644", "100755") or not path_tok or is_ignored_path(path_tok):
+            continue
+        if (oid_dst, path_tok) in seen_blobs:
+            continue
+        seen_blobs.add((oid_dst, path_tok))
+        blob = _git_bytes(root, "cat-file", "blob", oid_dst)
+        violations.extend(
+            scan_text(decode_bytes(blob, path_tok), f"<commit:{short}:{path_tok}>", rules)
+        )
+    return violations
+
+
+def scan_commits_list(root: Path, shas: Sequence[str], rules: Sequence[Rule]) -> list[Violation]:
+    """Scan author/committer headers, messages, and blobs for explicit commit SHAs."""
+    violations: list[Violation] = []
+    seen_blobs: set[tuple[str, str]] = set()
+    for raw_sha in shas:
+        sha = raw_sha.strip()
+        if not sha:
+            continue
+        short = sha[:12]
+        meta_raw = _git_bytes(root, "show", "-s", "--format=%an <%ae>%n%cn <%ce>%n%B", sha)
+        violations.extend(
+            scan_text(decode_bytes(meta_raw, f"<commit:{short}>"), f"<commit:{short}>", rules)
+        )
+        violations.extend(_scan_commit_blobs(root, sha, rules, seen_blobs))
+    return violations
 
 
 def scan_commit_range(root: Path, rev_range: str, rules: Sequence[Rule]) -> list[Violation]:
-    """Scan commit messages across a git revision range."""
-    raw = _git_bytes(root, "log", "--format=%H%x00%B%x00", rev_range)
-    parts = raw.decode("utf-8", errors="replace").split("\0")
+    """Scan commit headers, messages, and added/modified blobs across a git revision range."""
+    raw = _git_bytes(root, "rev-list", "--end-of-options", rev_range)
+    shas = [
+        line.strip() for line in raw.decode("utf-8", errors="replace").splitlines() if line.strip()
+    ]
+    return scan_commits_list(root, shas, rules)
+
+
+def scan_tag(root: Path, tag_ref: str, rules: Sequence[Rule]) -> list[Violation]:
+    """Walk annotated tag chains and scan every tag header/message plus blob/tree targets."""
     violations: list[Violation] = []
-    idx = 0
-    while idx + 1 < len(parts):
-        sha = parts[idx].strip()
-        body = parts[idx + 1]
-        idx += 2
-        if not sha:
+    current = tag_ref
+    seen: set[str] = set()
+    while current and current not in seen:
+        seen.add(current)
+        obj_type = (
+            _git_bytes(root, "cat-file", "-t", current).decode("ascii", errors="replace").strip()
+        )
+        short = current[:12]
+        if obj_type == "tag":
+            raw = _git_bytes(root, "cat-file", "tag", current)
+            text = decode_bytes(raw, f"<tag:{short}>")
+            violations.extend(scan_text(text, f"<tag:{short}>", rules))
+            next_oid = ""
+            for line in text.splitlines():
+                if line.startswith("object "):
+                    next_oid = line.split(" ", 1)[1].strip()
+                    break
+                if not line:
+                    break
+            current = next_oid
             continue
-        violations.extend(scan_text(body, f"<commit:{sha[:12]}>", rules))
+        if obj_type == "blob":
+            blob = _git_bytes(root, "cat-file", "blob", current)
+            violations.extend(
+                scan_text(decode_bytes(blob, f"<tag-blob:{short}>"), f"<tag-blob:{short}>", rules)
+            )
+        elif obj_type == "tree":
+            violations.extend(scan_tree(root, current, rules))
+        break
     return violations
 
 
@@ -463,23 +593,35 @@ def _scan_repo_files(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run PII checks across repository files, staged blobs, or commit messages."""
+    """Run PII checks across repository files, staged blobs, commit ranges, or tags."""
     parser = argparse.ArgumentParser(description="Fail-closed Zero-PII repository scanner.")
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parent.parent)
-    parser.add_argument("--staged", action="store_true", help="Scan git staged index blobs only.")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--staged", action="store_true", help="Scan git staged index blobs only.")
+    mode.add_argument(
         "--commit-msg-file",
         type=Path,
         default=None,
         help="Scan a commit message file (stripping '#' comment lines).",
     )
-    parser.add_argument(
+    mode.add_argument(
         "--commits",
         type=str,
         default=None,
-        help="Scan commit messages across a git revision range (e.g. origin/main..HEAD).",
+        help="Scan commit messages and blobs across a git revision range (e.g. origin/main..HEAD).",
     )
-    parser.add_argument(
+    mode.add_argument(
+        "--stdin-commits",
+        action="store_true",
+        help="Scan commit messages and blobs for newline-separated commit SHAs from stdin.",
+    )
+    mode.add_argument(
+        "--tag",
+        type=str,
+        default=None,
+        help="Scan an annotated git tag chain and any blob/tree targets.",
+    )
+    mode.add_argument(
         "--tree",
         type=str,
         default=None,
@@ -503,6 +645,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.commits is not None:
             violations = scan_commit_range(root, args.commits, rules)
             scanned_desc = f"commit range {args.commits}"
+        elif args.stdin_commits:
+            shas = [line.strip() for line in sys.stdin.read().splitlines() if line.strip()]
+            violations = scan_commits_list(root, shas, rules)
+            scanned_desc = f"{len(shas)} commit(s)"
+        elif args.tag is not None:
+            violations = scan_tag(root, args.tag, rules)
+            scanned_desc = f"tag {args.tag}"
         elif args.tree is not None:
             violations = scan_tree(root, args.tree, rules)
             scanned_desc = f"tree {args.tree}"

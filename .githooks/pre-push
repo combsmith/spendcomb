@@ -1,23 +1,54 @@
 #!/bin/sh
 set -eu
 repo_root=$(git rev-parse --show-toplevel)
-zero_oid="0000000000000000000000000000000000000000"
+remote_name="${1:-origin}"
+pushed=0
+
 while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
   [ -z "${local_sha:-}" ] && continue
-  [ "$local_sha" = "$zero_oid" ] && continue
-  if [ "${remote_sha:-$zero_oid}" = "$zero_oid" ]; then
-    if git -C "$repo_root" rev-parse --verify --quiet origin/main >/dev/null; then
-      range="origin/main..$local_sha"
-    else
-      range="$local_sha"
+  case "$local_sha" in
+    *[!0]*) ;;
+    *) continue ;;
+  esac
+  pushed=1
+
+  obj_type=$(git -C "$repo_root" cat-file -t "$local_sha")
+  if [ "$obj_type" = "tag" ] || [ "$obj_type" = "blob" ] || [ "$obj_type" = "tree" ]; then
+    python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --tag "$local_sha"
+  fi
+
+  commit_sha=$(git -C "$repo_root" rev-parse --verify --quiet "${local_sha}^{commit}" || true)
+  if [ -z "$commit_sha" ]; then
+    continue
+  fi
+
+  has_remote=0
+  case "${remote_sha:-}" in
+    *[!0]*)
+      if git -C "$repo_root" cat-file -e "${remote_sha}^{commit}" 2>/dev/null; then
+        has_remote=1
+      fi
+      ;;
+  esac
+
+  if [ "$has_remote" -eq 1 ]; then
+    python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --commits "${remote_sha}..${commit_sha}"
+  elif git -C "$repo_root" remote get-url "$remote_name" >/dev/null 2>&1; then
+    commits=$(git -C "$repo_root" rev-list "$commit_sha" --not --remotes="$remote_name")
+    if [ -n "$commits" ]; then
+      printf '%s\n' "$commits" | python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --stdin-commits
     fi
   else
-    range="$remote_sha..$local_sha"
+    echo "pre-push: remote '$remote_name' is not a configured remote; scanning tip tree and tip commit only" >&2
+    printf '%s\n' "$commit_sha" | python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --stdin-commits
   fi
-  python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --commits "$range"
-  python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --tree "$local_sha"
+  python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --tree "$commit_sha"
 done
-python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root"
+
+if [ "$pushed" -eq 0 ]; then
+  exit 0
+fi
+
 if command -v gitleaks >/dev/null 2>&1; then
   gitleaks git --config "$repo_root/.gitleaks.toml" --redact --no-banner "$repo_root"
 fi

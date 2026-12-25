@@ -415,7 +415,7 @@ actionlint.tar.gz
 node_modules/
 /dist/
 /build/
-coverage/
+/coverage/
 
 # Logs
 *.log
@@ -454,8 +454,8 @@ subscriptions.bean
 spendcomb-detected.bean
 report.html
 spendcomb-report.html
-data/
-output/
+/data/
+/output/
 
 # Raw financial statement / bank export dumps (re-allow synthetic fixtures in examples/ and tests/)
 *.ofx

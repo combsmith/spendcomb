@@ -134,29 +134,55 @@ def test_no_minute_zero_scheduled_workflows() -> None:
 
 
 def test_pii_protection_parity_configs() -> None:
+    import tomllib
+
     ci_data = yaml.safe_load(CI_PATH.read_text(encoding="utf-8"))
     assert "PII_CUSTOM_RULES_JSON" not in (ci_data.get("env") or {})
     build_job = ci_data["jobs"]["build-and-test"]
     assert "PII_CUSTOM_RULES_JSON" not in (build_job.get("env") or {})
+    checkout_step = build_job["steps"][0]
+    assert (checkout_step.get("with") or {}).get("fetch-depth") == 0
     pii_steps = [s for s in build_job["steps"] if s.get("name") == "Zero-PII check"]
     assert len(pii_steps) == 1
     assert (pii_steps[0].get("env") or {}).get("PII_CUSTOM_RULES_JSON") == (
         "${{ secrets.PII_CUSTOM_RULES_JSON }}"
     )
     assert "--redact" in pii_steps[0]["run"]
+    assert "--commits" in pii_steps[0]["run"]
 
-    gitleaks_text = GITLEAKS_PATH.read_text(encoding="utf-8")
-    assert "[[allowlists]]" in gitleaks_text
-    assert "\n[allowlist]\n" not in gitleaks_text
-    assert "^_bmad/.*\\.(md|markdown|ya?ml|json|jsonc|txt|csv)$" in gitleaks_text
-    assert 'id = "plaid-access-token"' in gitleaks_text
-    assert 'id = "simplefin-access-url"' in gitleaks_text
+    gitleaks_cfg = tomllib.loads(GITLEAKS_PATH.read_text(encoding="utf-8"))
+    assert gitleaks_cfg.get("extend", {}).get("useDefault") is True
+    assert "allowlist" not in gitleaks_cfg
+    allowlists = gitleaks_cfg.get("allowlists") or []
+    assert allowlists
+    assert "^_bmad/.*\\.(md|markdown)$" in (allowlists[0].get("paths") or [])
+    rule_ids = {r.get("id") for r in (gitleaks_cfg.get("rules") or [])}
+    assert {"plaid-access-token", "simplefin-access-url"} <= rule_ids
 
     gitignore_text = (ROOT / ".gitignore").read_text(encoding="utf-8")
     assert "# >>> BEGIN combsmith secrets baseline" in gitignore_text
     assert "# <<< END combsmith secrets baseline <<<" in gitignore_text
-    for entry in (".pii-rules.json", "notify-state.yaml", "spendcomb.yaml", "*.ofx"):
+    for entry in (
+        ".pii-rules.json",
+        "notify-state.yaml",
+        "spendcomb.yaml",
+        "*.ofx",
+        "/data/",
+        "/output/",
+        "/coverage/",
+    ):
         assert entry in gitignore_text
+
+    pre_commit_cfg = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+    local_hooks = {
+        h["id"]: h
+        for repo in pre_commit_cfg["repos"]
+        if repo["repo"] == "local"
+        for h in repo["hooks"]
+    }
+    assert local_hooks["no-pii"].get("stages") == ["pre-commit"]
+    assert local_hooks["no-pii"].get("always_run") is True
+    assert "no-pii-pre-push" in local_hooks
 
     for hook_name in ("pre-commit", "commit-msg", "pre-push"):
         hook_path = ROOT / ".githooks" / hook_name
