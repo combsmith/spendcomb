@@ -499,3 +499,35 @@ def test_state_store_strict_dates_null_lists_and_yaml_errors(tmp_path: Path) -> 
         bad.write_text(content, encoding="utf-8")
         with pytest.raises(ConfigurationError):
             StateStore.load(bad)
+
+
+def test_state_load_invalid_utf8_raises_configuration_error(tmp_path: Path) -> None:
+    path = tmp_path / "state.yaml"
+    path.write_bytes(b"\xff\xfe\x00bad")
+    with pytest.raises(ConfigurationError):
+        StateStore.load(path)
+
+
+def test_set_refund_datetime_requested_at_round_trips(tmp_path: Path) -> None:
+    sub = SubscriptionRule(
+        slug="dt",
+        merchant_match="dt",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("10.00"),
+        status="cancel_pending",
+    )
+    store = StateStore(subscriptions={"dt": sub})
+    updated = store.set_refund(
+        "dt",
+        expected_refund=Decimal("10.00"),
+        refund_due_by=datetime.date(2026, 12, 31),
+        requested_at=datetime.datetime(2026, 12, 1, 9, 30),  # type: ignore[arg-type]
+    )
+    assert updated.refund_requested_at == datetime.date(2026, 12, 1)
+    path = tmp_path / "state.yaml"
+    store.save(path)
+    assert StateStore.load(path).subscriptions["dt"].refund_requested_at == datetime.date(
+        2026, 12, 1
+    )

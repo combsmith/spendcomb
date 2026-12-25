@@ -109,7 +109,7 @@ class StateStore:
             return cls()
         try:
             data = load_bounded_yaml(path)
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, UnicodeDecodeError) as exc:
             raise ConfigurationError(f"Malformed YAML in state file {path}: {exc}") from exc
         if data is None:
             return cls()
@@ -254,6 +254,8 @@ class StateStore:
         if slug not in self.subscriptions:
             raise ConfigurationError(f"Unknown subscription slug: {slug}")
         existing = self.subscriptions[slug]
+        if isinstance(requested_at, datetime.datetime):
+            requested_at = requested_at.date()
         updated = replace(
             existing,
             expected_refund=expected_refund,
