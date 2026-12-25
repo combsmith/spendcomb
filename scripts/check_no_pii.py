@@ -173,15 +173,15 @@ BASE_RULES: tuple[Rule, ...] = (
         name="Private network / Tailscale IP",
         pattern=re.compile(
             r"(?<![\d.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|"
-            r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}(?![\d./])"
+            r"100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))\.\d{1,3}\.\d{1,3}(?!\d|\.\d)"
         ),
         description="Use RFC 5737 documentation IPs (e.g. 192.0.2.1) instead of private/CGNAT IPs.",
     ),
     Rule(
         name="Private local path",
         pattern=re.compile(
-            r"(?:/home/(?!runner\b)[a-zA-Z0-9._-]+/|/Users/(?!runner\b)[a-zA-Z0-9._-]+/|"
-            r"[A-Za-z]:\\Users\\(?!runneradmin\b)[a-zA-Z0-9._-]+\\|\bself-private\b)"
+            r"(?:/home/(?!runner\b)[a-zA-Z0-9._-]+|/Users/(?!runner\b)[a-zA-Z0-9._-]+|"
+            r"[A-Za-z]:\\Users\\(?!runneradmin\b)[a-zA-Z0-9._-]+|\bself-private\b)"
         ),
         description="Replace local home directories or private repo references with generic paths.",
     ),
@@ -411,6 +411,19 @@ def scan_commit_range(root: Path, rev_range: str, rules: Sequence[Rule]) -> list
     return violations
 
 
+def scan_tree(root: Path, rev: str, rules: Sequence[Rule]) -> list[Violation]:
+    """Scan every blob in the git tree of a revision (what a push actually publishes)."""
+    raw = _git_bytes(root, "ls-tree", "-r", "-z", rev).decode("utf-8", errors="replace")
+    violations: list[Violation] = []
+    for entry in raw.split("\0"):
+        meta, _, rel = entry.partition("\t")
+        if not rel or not meta.startswith(("100644", "100755")) or is_ignored_path(rel):
+            continue
+        data = _git_bytes(root, "show", f"{rev}:{rel}")
+        violations.extend(scan_text(decode_bytes(data, rel), rel, rules))
+    return violations
+
+
 def _scan_commit_msg_file(msg_path: Path, rules: Sequence[Rule]) -> list[Violation]:
     data = msg_path.read_bytes()
     content = decode_bytes(data, str(msg_path))
@@ -467,6 +480,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Scan commit messages across a git revision range (e.g. origin/main..HEAD).",
     )
     parser.add_argument(
+        "--tree",
+        type=str,
+        default=None,
+        help="Scan all file contents in the git tree of a revision (e.g. a pushed SHA).",
+    )
+    parser.add_argument(
         "--redact",
         action="store_true",
         help="Redact matched text in error output (auto-enabled when GITHUB_ACTIONS=true).",
@@ -484,6 +503,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif args.commits is not None:
             violations = scan_commit_range(root, args.commits, rules)
             scanned_desc = f"commit range {args.commits}"
+        elif args.tree is not None:
+            violations = scan_tree(root, args.tree, rules)
+            scanned_desc = f"tree {args.tree}"
         else:
             scanned, violations = _scan_repo_files(root, rules, staged=args.staged)
             scanned_desc = f"{scanned} file(s)"

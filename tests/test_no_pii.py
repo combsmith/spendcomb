@@ -199,3 +199,11 @@ def test_cli_staged_and_commits_with_git(
 
 def test_repository_contains_no_pii() -> None:
     assert main([]) == 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["http://192.168.1.5/admin", "host is 10.0.0.1.", "/home/alice", "C:\\Users\\alice"],
+)
+def test_private_ip_and_home_path_boundaries(text: str) -> None:
+    assert scan_text(text, "x.txt")
