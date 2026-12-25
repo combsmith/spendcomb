@@ -171,6 +171,7 @@ pytest_add_cli_args = [
     "--ignore=tests/test_pinned_dependencies.py",
     "--ignore=tests/test_mutation_thresholds.py",
     "--ignore=tests/test_beancount_atomic_property.py",
+    "--ignore=tests/test_csv_parsing_property.py",
     "--ignore=tests/test_fava_extension.py",
     "--ignore=tests/test_mcp_and_notifiers.py",
     "--ignore=tests/test_ml_detector.py",

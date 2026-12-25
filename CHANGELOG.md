@@ -11,6 +11,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 
 ### Changed
 - Added org idea-to-initiative workflow stubs, research sources, cron offsets, and compliance guards (`#16`), and adopted the `ci.yml` fleet monitor updates (`#13`).
+- Hardened CSV parsing (`#36`) to infer slash date order (`DD/MM/YYYY` vs `MM/DD/YYYY`) and decimal separators (`.` vs `,`) across the whole file, accept optional `date_format` and `decimal_separator` kwargs on `load_csv_transactions` and `CsvAdapter`, and fail closed with `ConfigurationError` (naming column, line number, offending value, and remediation) on ambiguous or conflicting dates/decimals. Fallback `tx_id` hashes stay unchanged for rows that already parsed accurately; rows previously misread (e.g. EU decimals) now produce corrected IDs.
 
 ### Fixed
 - Hardened PII scanner, pre-push/pre-commit hooks, `.gitleaks.toml` allowlist scoping (`condition = "AND"`), and CI commit-range verification (`#50`).
