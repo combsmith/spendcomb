@@ -259,28 +259,33 @@ class PinnedDir:
         except (OSError, ValueError):
             return
 
-    def write_atomic(
+    def _write_temp(
         self,
         name: str,
         write_body: Callable[[IO[str]], Any],
         *,
         mode: int = 0o600,
-    ) -> Path:
-        """Atomically write name via sibling temp file + fsync + os.replace."""
+    ) -> str:
         _check_name(name)
         tmp_name = f".{name}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
         flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC
         fd = os.open(self._target(tmp_name), flags, mode, **self._dir_kw())
         try:
-            try:
-                if hasattr(os, "fchmod"):
-                    os.fchmod(fd, mode)
-                with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
-                    write_body(handle)
-                    handle.flush()
-                    os.fsync(fd)
-            finally:
-                os.close(fd)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, mode)
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as handle:
+                write_body(handle)
+                handle.flush()
+                os.fsync(fd)
+        except BaseException:
+            os.close(fd)
+            self._discard(tmp_name)
+            raise
+        os.close(fd)
+        return tmp_name
+
+    def _replace_temp(self, tmp_name: str, name: str) -> Path:
+        try:
             if self.fd is not None:
                 os.replace(tmp_name, name, src_dir_fd=self.fd, dst_dir_fd=self.fd)
             else:
@@ -289,6 +294,17 @@ class PinnedDir:
             self._discard(tmp_name)
             raise
         return self.path / name
+
+    def write_atomic(
+        self,
+        name: str,
+        write_body: Callable[[IO[str]], Any],
+        *,
+        mode: int = 0o600,
+    ) -> Path:
+        """Atomically write name via sibling temp file + fsync + os.replace."""
+        tmp_name = self._write_temp(name, write_body, mode=mode)
+        return self._replace_temp(tmp_name, name)
 
 
 def _safe_port_value(parsed: urllib.parse.SplitResult) -> int | None:

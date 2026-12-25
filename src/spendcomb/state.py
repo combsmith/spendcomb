@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import datetime
 import hashlib
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
@@ -38,22 +40,28 @@ def _parse_date(val: Any) -> datetime.date | None:
 
 
 def _parse_subscription(item: dict[str, Any]) -> SubscriptionRule:
+    slug = str(item["slug"])
     expected_refund = (
         Decimal(str(item["expected_refund"])) if item.get("expected_refund") is not None else None
     )
-    return SubscriptionRule(
-        slug=str(item["slug"]),
-        merchant_match=str(item["merchant_match"]),
-        account=str(item["account"]),
-        currency=str(item["currency"]),
-        cadence=cast(CadenceType, str(item["cadence"])),
-        expected_amount=Decimal(str(item["expected_amount"])),
-        status=cast(SubStatus, str(item.get("status", "active"))),
-        canceled_at=_parse_date(item.get("canceled_at")),
-        expected_refund=expected_refund,
-        refund_due_by=_parse_date(item.get("refund_due_by")),
-        refund_cleared_at=_parse_date(item.get("refund_cleared_at")),
-    )
+    try:
+        return SubscriptionRule(
+            slug=slug,
+            merchant_match=str(item["merchant_match"]),
+            account=str(item["account"]),
+            currency=str(item["currency"]),
+            cadence=cast(CadenceType, str(item["cadence"])),
+            expected_amount=Decimal(str(item["expected_amount"])),
+            status=cast(SubStatus, str(item.get("status", "active"))),
+            canceled_at=_parse_date(item.get("canceled_at")),
+            expected_refund=expected_refund,
+            refund_due_by=_parse_date(item.get("refund_due_by")),
+            refund_cleared_at=_parse_date(item.get("refund_cleared_at")),
+        )
+    except (ValueError, TypeError) as exc:
+        raise ConfigurationError(
+            f"Invalid subscription rule {slug!r} in state file: {exc}"
+        ) from exc
 
 
 def _dump_subscription(sub: SubscriptionRule) -> dict[str, Any]:
@@ -112,8 +120,7 @@ class StateStore:
             verdicts[rec.tx_id] = rec
         return cls(subscriptions=subs, verdicts=verdicts)
 
-    def save(self, path: Path) -> Path:
-        """Persist state atomically via PinnedDir with mode 0600."""
+    def _serialize(self) -> str:
         payload = {
             "version": 1,
             "subscriptions": [_dump_subscription(s) for s in self.subscriptions.values()],
@@ -129,9 +136,33 @@ class StateStore:
                 for v in self.verdicts.values()
             ],
         }
-        serialized = yaml.safe_dump(payload, sort_keys=False)
+        return yaml.safe_dump(payload, sort_keys=False)
+
+    def save(self, path: Path) -> Path:
+        """Persist state atomically via PinnedDir with mode 0600."""
+        serialized = self._serialize()
         with PinnedDir(path.parent, create=True) as pdir:
             return pdir.write_atomic(path.name, lambda h: h.write(serialized), mode=0o600)
+
+    @contextmanager
+    def staged_save(self, path: Path) -> Iterator[Callable[[], Path]]:
+        """Write and fsync state to a sibling temp file; commit on callback."""
+        serialized = self._serialize()
+        with PinnedDir(path.parent, create=True) as pdir:
+            tmp_name = pdir._write_temp(path.name, lambda h: h.write(serialized), mode=0o600)
+            committed = False
+
+            def _commit() -> Path:
+                nonlocal committed
+                out = pdir._replace_temp(tmp_name, path.name)
+                committed = True
+                return out
+
+            try:
+                yield _commit
+            finally:
+                if not committed:
+                    pdir._discard(tmp_name)
 
     def lookup_verdict(self, tx_id: str, fingerprint: str) -> VerdictRecord | None:
         """Find a verdict by exact tx_id or fallback fingerprint."""

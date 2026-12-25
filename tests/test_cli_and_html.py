@@ -214,3 +214,434 @@ def test_cli_lookback_days_and_active_only(capsys: pytest.CaptureFixture[str]) -
         (datetime.date(2026, 12, 23) - datetime.date.fromisoformat(s["last_date"])).days <= 740
         for s in payload["subscriptions"]
     )
+
+
+def test_html_report_shquote_escapes_single_quotes_control_chars_and_includes_fingerprint(
+    tmp_path: Path,
+) -> None:
+    result = ScanResult(
+        as_of_date=datetime.date(2026, 12, 23),
+        transactions_scanned=1,
+        findings=(
+            Finding(
+                rule_id="mad_outlier",
+                severity="high",
+                title="Odd charge",
+                detail="Detail",
+                account="CardA",
+                currency="USD",
+                amount=Decimal("42.00"),
+                event_date=datetime.date(2026, 12, 1),
+                tx_id="tx'$(id)'\n1",
+                merchant_key="shop",
+                fingerprint="deadbeef0123456789abcdef",
+            ),
+        ),
+    )
+    html = render_html_report(result, state_path=tmp_path / "st'ate.yaml")
+    # In JS source inside HTML, two backslashes survive into JS string "'\\''" -> literal '\''
+    assert r"""replace(/'/g, "'\\''")""" in html
+    assert (
+        r"""replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/g, " ")"""
+        in html
+    )
+    assert '" --state=" + shQuote(data.state_path)' in html
+    assert '" --fingerprint=" + shQuote(f.fingerprint)' in html
+
+
+def test_cli_as_of_determinism_without_flag(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    old_csv = tmp_path / "old.csv"
+    old_csv.write_text(
+        "date,payee,amount\n2024-05-01,Cloud,10.00\n2024-06-01,Cloud,10.00\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["scan", str(old_csv), "--json"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["as_of_date"] == "2024-06-01"
+
+
+def test_cli_refuses_symlinks_before_resolve(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    real_csv = tmp_path / "real.csv"
+    real_csv.write_text("date,payee,amount\n2026-01-01,Shop,5.00\n", encoding="utf-8")
+    link_csv = tmp_path / "link.csv"
+    link_csv.symlink_to(real_csv)
+    assert cli.main(["scan", str(link_csv)]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    link_dir = tmp_path / "link_dir"
+    link_dir.symlink_to(real_dir)
+    assert cli.main(["scan", "--sandbox", "--html", str(link_dir / "out.html")]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    link_state = tmp_path / "link_state.yaml"
+    link_state.symlink_to(tmp_path / "target.yaml")
+    assert cli.main(["verdict", "set", "TX-1", "legit", "--state", str(link_state), "--write"]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    link_cfg = tmp_path / "link_cfg.yaml"
+    link_cfg.symlink_to(tmp_path / "real_cfg.yaml")
+    assert cli.main(["scan", "--sandbox", "--config", str(link_cfg)]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
+    # Symlinked grandparent directory on absolute path must also be refused.
+    gp_nested = real_dir / "nested"
+    gp_nested.mkdir()
+    gp_csv = gp_nested / "a.csv"
+    gp_csv.write_text("date,payee,amount\n2026-01-01,Shop,5.00\n", encoding="utf-8")
+    assert cli.main(["scan", str(link_dir / "nested" / "a.csv")]) == 1
+    assert "symlink" in capsys.readouterr().err.lower()
+
+
+def test_cli_verdict_cancel_creates_rule_and_orders_bean_before_state(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from spendcomb.state import StateStore
+
+    state_file = tmp_path / "state.yaml"
+    # 1. Missing expected_amount and no target must fail loudly instead of silently skipping.
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-C0",
+                "cancel",
+                "--subscription-slug",
+                "new-sub",
+                "--state",
+                str(state_file),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert "expected-amount" in capsys.readouterr().err.lower()
+    assert not state_file.exists()
+
+    # 1b. --merchant-key alone tags verdict without requiring/creating a SubscriptionRule.
+    state_mk = tmp_path / "mk.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-MK",
+                "cancel",
+                "--merchant-key",
+                "streamco",
+                "--state",
+                str(state_mk),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    mk_store = StateStore.load(state_mk)
+    assert mk_store.verdicts["TX-MK"].merchant_key == "streamco"
+    assert mk_store.subscriptions == {}
+
+    # 2. Explicit --expected-amount and --canceled-at creates the canceled rule.
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-C1",
+                "cancel",
+                "--subscription-slug",
+                "new-sub",
+                "--canceled-at",
+                "2026-11-15",
+                "--expected-amount",
+                "14.99",
+                "--state",
+                str(state_file),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    store = StateStore.load(state_file)
+    rule = store.subscriptions["new-sub"]
+    assert rule.status == "canceled"
+    assert rule.canceled_at == datetime.date(2026, 11, 15)
+    assert rule.expected_amount == Decimal("14.99")
+
+    # 3. Deriving amount/account/currency/merchant from --target CSV.
+    csv_src = tmp_path / "subs.csv"
+    csv_src.write_text("date,payee,amount\n2026-11-01,NewsApp,19.99\n", encoding="utf-8")
+    from spendcomb.adapters import load_transactions_auto
+
+    _, txs = load_transactions_auto(csv_src)
+    state_csv = tmp_path / "state_csv.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                txs[0].tx_id,
+                "cancel",
+                "--subscription-slug",
+                "newsapp",
+                "--target",
+                str(csv_src),
+                "--state",
+                str(state_csv),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    csv_rule = StateStore.load(state_csv).subscriptions["newsapp"]
+    assert csv_rule.expected_amount == Decimal("19.99")
+    assert csv_rule.merchant_match == "newsapp"
+    assert csv_rule.status == "canceled"
+
+    # 4. Failing Beancount writeback must NOT leave state.yaml mutated/created.
+    from unittest.mock import patch
+
+    bean_file = tmp_path / "broken.bean"
+    bean_file.write_text("2026-11-01 open Assets:Cash USD\n", encoding="utf-8")
+    state_atomic = tmp_path / "atomic.yaml"
+    with patch(
+        "spendcomb.cli.BeancountAdapter.apply_verdict",
+        side_effect=RuntimeError("bean write failed"),
+    ):
+        with pytest.raises(RuntimeError, match="bean write failed"):
+            cli.main(
+                [
+                    "verdict",
+                    "set",
+                    "TX-1",
+                    "legit",
+                    "--target",
+                    str(bean_file),
+                    "--state",
+                    str(state_atomic),
+                    "--write",
+                ]
+            )
+    assert not state_atomic.exists()
+
+
+def test_cli_filtered_html_and_clean_error_exits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import re
+
+    out_html = tmp_path / "high_only.html"
+    assert (
+        cli.main(
+            [
+                "anomalies",
+                "--sandbox",
+                "--severity",
+                "high",
+                "--html",
+                str(out_html),
+            ]
+        )
+        == 0
+    )
+    text = out_html.read_text(encoding="utf-8")
+    m = re.search(r'<script type="application/json" id="spendcomb-data">(.*?)</script>', text)
+    assert m is not None
+    embedded = json.loads(m.group(1))
+    assert embedded["findings"]
+    assert all(f["severity"] == "high" for f in embedded["findings"])
+
+    assert cli.main(["scan", "--sandbox", "--as-of", "not-a-date"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "sub",
+                "--expected-amount",
+                "nope",
+                "--due-by",
+                "2026-12-30",
+                "--state",
+                str(tmp_path / "s.yaml"),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert "Error:" in capsys.readouterr().err
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("{broken", encoding="utf-8")
+    assert cli.main(["scan", str(bad_json), "--format", "firefly"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    bad_yaml = tmp_path / "bad.yaml"
+    bad_yaml.write_text("price_hike_min_amount: [unclosed\n", encoding="utf-8")
+    assert cli.main(["scan", "--sandbox", "--config", str(bad_yaml)]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    assert cli.main(["scan", "--sandbox", "--config", str(tmp_path / "missing.yaml")]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+    assert cli.main(["scan", "--sandbox", "--lookback-days", "0"]) == 1
+    assert "Error:" in capsys.readouterr().err
+
+
+def test_sanitize_cli_path_expands_darwin_system_symlink(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Simulate macOS top-level alias pointing to /private/<name> without touching /tmp literal.
+    import os
+
+    alias = Path(os.sep) / "aliasdir"
+    orig_realpath = os.path.realpath
+    orig_islink = os.path.islink
+
+    monkeypatch.setattr(cli.sys, "platform", "darwin")
+    monkeypatch.setattr(
+        os.path,
+        "islink",
+        lambda p: True if Path(p) == alias else orig_islink(p),
+    )
+    monkeypatch.setattr(
+        os.path,
+        "realpath",
+        lambda p: f"{os.sep}private{os.sep}aliasdir" if Path(p) == alias else orig_realpath(p),
+    )
+    resolved = cli._sanitize_cli_path(alias / "input.csv")
+    assert resolved == Path(os.sep) / "private" / "aliasdir" / "input.csv"
+
+
+def test_cli_verdict_cancel_validates_merchant_key_and_escapes_derived(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from spendcomb.state import StateStore
+
+    # Invalid regex in --merchant-key must fail cleanly with exit 1.
+    state_bad = tmp_path / "bad_re.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-RE",
+                "cancel",
+                "--subscription-slug",
+                "bad-re",
+                "--expected-amount",
+                "10.00",
+                "--merchant-key",
+                "[unclosed",
+                "--state",
+                str(state_bad),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert "regex" in capsys.readouterr().err.lower()
+    assert not state_bad.exists()
+
+    # Derived slug containing regex metacharacters must be escaped via re.escape.
+    state_esc = tmp_path / "esc.yaml"
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-ESC",
+                "cancel",
+                "--subscription-slug",
+                "app[plus]+",
+                "--expected-amount",
+                "12.00",
+                "--state",
+                str(state_esc),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    rule = StateStore.load(state_esc).subscriptions["app[plus]+"]
+    assert rule.merchant_match == r"app\[plus\]\+"
+
+
+def test_cli_verdict_does_not_mutate_beancount_if_state_dir_unwritable(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root bypasses 0o555 directory permissions")
+    from spendcomb.adapters import BeancountAdapter
+
+    bean = tmp_path / "ledger.bean"
+    bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:Card USD\n"
+        "2026-01-01 open Expenses:Shop USD\n"
+        '2026-11-01 * "Shop" "Purchase"\n'
+        "  Expenses:Shop  25.00 USD\n"
+        "  Liabilities:Card  -25.00 USD\n",
+        encoding="utf-8",
+    )
+    orig_bean = bean.read_text(encoding="utf-8")
+    tx_id = BeancountAdapter(bean).load_transactions()[0].tx_id
+
+    ro_dir = tmp_path / "ro_state"
+    ro_dir.mkdir(mode=0o555)
+    try:
+        rc = cli.main(
+            [
+                "verdict",
+                "set",
+                tx_id,
+                "fraud",
+                "--target",
+                str(bean),
+                "--state",
+                str(ro_dir / "state.yaml"),
+                "--write",
+            ]
+        )
+        assert rc == 1
+        assert "Error:" in capsys.readouterr().err
+        assert bean.read_text(encoding="utf-8") == orig_bean
+    finally:
+        ro_dir.chmod(0o700)
+
+
+def test_html_report_rejects_control_chars_in_state_path() -> None:
+    from spendcomb.exceptions import ConfigurationError
+
+    result = ScanResult(as_of_date=datetime.date(2026, 12, 23), transactions_scanned=0)
+    with pytest.raises(ConfigurationError, match="control"):
+        render_html_report(result, state_path=Path("review\nstate.yaml"))
+
+
+def test_legacy_state_empty_currency_raises_configuration_error(tmp_path: Path) -> None:
+    from spendcomb.exceptions import ConfigurationError
+    from spendcomb.state import StateStore
+
+    legacy = tmp_path / "legacy.yaml"
+    legacy.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: broken-sub\n"
+        "    merchant_match: broken\n"
+        "    account: Liabilities:Card\n"
+        '    currency: ""\n'
+        "    cadence: monthly\n"
+        '    expected_amount: "9.99"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="broken-sub"):
+        StateStore.load(legacy)

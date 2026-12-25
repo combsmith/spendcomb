@@ -5,12 +5,16 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import replace
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import cast
+
+import yaml
 
 from spendcomb import __version__
 from spendcomb.adapters import (
@@ -22,6 +26,7 @@ from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule, VerdictType
+from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import markdown_safe_text, terminal_safe_text, validate_iso_date
 from spendcomb.state import StateStore, tx_fingerprint
@@ -106,8 +111,35 @@ def build_parser() -> argparse.ArgumentParser:
     vset.add_argument("--fingerprint", default="")
     vset.add_argument("--merchant-key", default=None)
     vset.add_argument("--subscription-slug", default=None)
+    vset.add_argument("--canceled-at", default=None)
+    vset.add_argument("--expected-amount", default=None)
+    vset.add_argument("--account", default=None)
+    vset.add_argument("--currency", default=None)
+    vset.add_argument(
+        "--cadence",
+        default="monthly",
+        choices=("weekly", "biweekly", "monthly", "quarterly", "semiannual", "annual"),
+    )
     vset.add_argument("--note", default="")
     vset.add_argument("--reviewed-at", default=None)
+    vset.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
+    vset.add_argument(
+        "--format",
+        dest="fmt",
+        default="auto",
+        choices=(
+            "auto",
+            "csv",
+            "ofx",
+            "plaid",
+            "simplefin",
+            "hledger",
+            "firefly",
+            "actual",
+            "beancount",
+        ),
+        help="Input adapter format for --target (default: auto).",
+    )
     vset.add_argument("--state", type=Path, default=Path("state.yaml"))
     vset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     vset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
@@ -137,6 +169,14 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_darwin_system_symlink(cur: Path) -> bool:
+    if sys.platform != "darwin" or len(cur.parts) != 2 or not os.path.islink(cur):
+        return False
+    # macOS ships top-level aliases (etc, var, tmp) that point into the "private" volume root.
+    target = Path(os.path.realpath(cur))
+    return target.parts[1:2] == ("private",) and target.parts[2:] == cur.parts[1:]
+
+
 def _sanitize_cli_path(raw: str | Path) -> Path:
     text = str(raw)
     if not text or "\x00" in text:
@@ -144,22 +184,46 @@ def _sanitize_cli_path(raw: str | Path) -> Path:
     candidate = Path(text)
     if ".." in candidate.parts:
         raise ConfigurationError(f"Path traversal ('..') is forbidden: {raw!r}")
-    resolved = candidate.resolve()
-    if not candidate.is_absolute() and not resolved.is_relative_to(Path.cwd().resolve()):
-        raise ConfigurationError(f"Relative path escapes working directory: {raw!r}")
-    return resolved
+    cwd_abs = Path(os.path.abspath(os.getcwd()))
+    abs_candidate = Path(os.path.abspath(text))
+    if not candidate.is_absolute():
+        cur = cwd_abs
+        for part in candidate.parts:
+            cur = cur / part
+            if os.path.islink(cur):
+                raise ConfigurationError(f"Refusing symlink path: {raw!r}")
+        if not abs_candidate.is_relative_to(cwd_abs):
+            raise ConfigurationError(f"Relative path escapes working directory: {raw!r}")
+    else:
+        parts = abs_candidate.parts
+        cur = Path(parts[0])
+        for part in parts[1:]:
+            cur = cur / part
+            if _is_darwin_system_symlink(cur):
+                cur = Path(os.path.realpath(cur))
+                continue
+            if os.path.islink(cur):
+                raise ConfigurationError(f"Refusing symlink path: {raw!r}")
+        return cur
+    return abs_candidate
+
+
+def _parse_optional_iso(raw: str | None) -> datetime.date | None:
+    if raw is None:
+        return None
+    return datetime.date.fromisoformat(validate_iso_date(raw))
 
 
 def _parse_iso_or_today(raw: str | None) -> datetime.date:
-    if raw is None:
-        return datetime.date.today()
-    return datetime.date.fromisoformat(validate_iso_date(raw))
+    return _parse_optional_iso(raw) or datetime.date.today()
 
 
 def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Path | None]:
     cfg_path = _sanitize_cli_path(args.config) if args.config is not None else None
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     cfg = load_config(cfg_path)
+    if args.lookback_days is not None and args.lookback_days < 1:
+        raise ConfigurationError(f"--lookback-days must be >= 1, got {args.lookback_days}")
     if args.lookback_days is not None or args.active_only or args.enable_ml:
         cfg = replace(
             cfg,
@@ -190,7 +254,7 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     else:
         _, txs = load_transactions_auto(_sanitize_cli_path(raw_target), fmt=args.fmt, config=cfg)
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    return run_scan(txs, config=cfg, state=store, as_of_date=_parse_iso_or_today(args.as_of))
+    return run_scan(txs, config=cfg, state=store, as_of_date=_parse_optional_iso(args.as_of))
 
 
 def _format_findings_text(findings: Sequence[Finding]) -> str:
@@ -314,24 +378,97 @@ def _write_text_output(
 
 def _emit_scan_command(args: argparse.Namespace, result: ScanResult) -> int:
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
-    if args.html is not None:
-        write_html_report(result, _sanitize_cli_path(args.html), state_path=state_path)
     findings = _filter_findings(args, result)
+    filtered_result = replace(result, findings=tuple(findings))
+    if args.html is not None:
+        write_html_report(filtered_result, _sanitize_cli_path(args.html), state_path=state_path)
     if args.as_json:
-        payload = scan_result_to_dict(result)
-        if args.command in ("anomalies", "verify-refunds"):
-            allowed = {(f.rule_id, f.tx_id, f.event_date.isoformat(), f.account) for f in findings}
-            payload["findings"] = [
-                row
-                for row in payload["findings"]
-                if (row["rule_id"], row["tx_id"], row["event_date"], row["account"]) in allowed
-            ]
+        payload = scan_result_to_dict(filtered_result, state_path=state_path)
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     else:
-        _write_text_output(args, result, findings)
+        _write_text_output(args, filtered_result, findings)
     if args.fail_on_high and any(f.severity == "high" for f in findings):
         return 2
     return 0
+
+
+def _parse_positive_finite_decimal(raw: object, flag: str) -> Decimal:
+    try:
+        dec = Decimal(str(raw))
+    except InvalidOperation as exc:
+        raise ConfigurationError(f"{flag} must be a valid decimal, got {raw!r}") from exc
+    if not dec.is_finite() or dec <= Decimal("0"):
+        raise ConfigurationError(f"{flag} must be a finite positive decimal, got {raw!r}")
+    return dec
+
+
+def _ensure_canceled_rule(
+    store: StateStore,
+    args: argparse.Namespace,
+    *,
+    slug: str,
+    canceled_at: datetime.date,
+    safe_target: Path | None,
+) -> None:
+    expected: Decimal | None = None
+    if args.expected_amount is not None:
+        expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
+    if slug in store.subscriptions:
+        return
+    cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
+    matched_tx = None
+    if safe_target is not None:
+        _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
+        fp_match = None
+        for tx in txs:
+            acct = normalize_account(tx.account, cfg.account_aliases)
+            if tx.tx_id == args.tx_id:
+                # The transaction named by --tx-id is the annotated subject; it wins.
+                matched_tx = replace(tx, account=acct)
+                break
+            if args.fingerprint and fp_match is None:
+                mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
+                fp = tx_fingerprint(acct, tx.currency, tx.posted_date, tx.amount, mkey)
+                if fp == args.fingerprint:
+                    fp_match = replace(tx, account=acct)
+        if matched_tx is None:
+            matched_tx = fp_match
+    if expected is None and matched_tx is not None and abs(matched_tx.amount) > Decimal("0"):
+        expected = abs(matched_tx.amount)
+    if expected is None:
+        raise ConfigurationError(
+            f"Subscription rule {slug!r} does not exist in state.yaml; pass "
+            "--expected-amount or a matching --target transaction to create it."
+        )
+    account = args.account or (
+        matched_tx.account if matched_tx is not None else "Liabilities:Default"
+    )
+    currency = (args.currency or (matched_tx.currency if matched_tx is not None else "USD")).upper()
+    if args.merchant_key:
+        try:
+            re.compile(args.merchant_key, re.IGNORECASE)
+        except re.error as exc:
+            raise ConfigurationError(
+                f"--merchant-key is not a valid regex: {args.merchant_key!r}"
+            ) from exc
+        merchant_match = args.merchant_key
+    else:
+        derived_key = (
+            normalize_merchant(matched_tx.payee, matched_tx.narration, cfg.merchant_aliases)
+            if matched_tx is not None
+            else slug
+        )
+        merchant_match = re.escape(derived_key)
+    store.subscriptions[slug] = SubscriptionRule(
+        slug=slug,
+        merchant_match=merchant_match,
+        account=account,
+        currency=currency,
+        cadence=cast(CadenceType, args.cadence),
+        expected_amount=expected,
+        status="canceled",
+        canceled_at=canceled_at,
+    )
 
 
 def _handle_verdict(args: argparse.Namespace) -> int:
@@ -342,29 +479,42 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         )
         return 1
     state_path = _sanitize_cli_path(args.state)
+    safe_target = _sanitize_cli_path(args.target) if args.target is not None else None
     store = StateStore.load(state_path)
     reviewed_at = _parse_iso_or_today(args.reviewed_at)
+    canceled_at = _parse_optional_iso(args.canceled_at) or reviewed_at
     fp = args.fingerprint or tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), args.tx_id)
+    slug = args.subscription_slug
+    if args.verdict == "cancel" and slug is not None:
+        _ensure_canceled_rule(
+            store,
+            args,
+            slug=slug,
+            canceled_at=canceled_at,
+            safe_target=safe_target,
+        )
     rec = store.record_verdict(
         tx_id=args.tx_id,
         fingerprint=fp,
         verdict=cast(VerdictType, args.verdict),
         reviewed_at=reviewed_at,
         merchant_key=args.merchant_key,
-        subscription_slug=args.subscription_slug,
+        subscription_slug=slug,
+        canceled_at=canceled_at if args.verdict == "cancel" else None,
         note=args.note,
     )
-    store.save(state_path)
-    bean_note = ""
-    if args.target is not None:
-        safe_target = _sanitize_cli_path(args.target)
-        if safe_target.suffix.lower() in (".bean", ".beancount"):
+    # Stage and fsync state.yaml before mutating the Beancount ledger so an
+    # unwritable state directory cannot leave the ledger updated without state.
+    with store.staged_save(state_path) as commit_state:
+        bean_note = ""
+        if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
             annotated = BeancountAdapter(safe_target).apply_verdict(rec, write=True)
             bean_note = (
                 " (beancount updated)"
                 if annotated
                 else " (beancount unchanged; stored in state.yaml only)"
             )
+        commit_state()
     sys.stdout.write(
         f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}{bean_note}.\n"
     )
@@ -380,7 +530,7 @@ def _handle_refund(args: argparse.Namespace) -> int:
     state_path = _sanitize_cli_path(args.state)
     store = StateStore.load(state_path)
     if args.refund_cmd == "set":
-        expected = Decimal(str(args.expected_amount))
+        expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
         due_by = datetime.date.fromisoformat(validate_iso_date(args.due_by))
         if args.slug not in store.subscriptions:
             store.subscriptions[args.slug] = SubscriptionRule(
@@ -423,8 +573,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_refund(args)
         result = _load_scan_result(args)
         return _emit_scan_command(args, result)
-    except SpendCombError as exc:
-        sys.stderr.write(f"Error: {exc}\n")
+    except (
+        SpendCombError,
+        OSError,
+        ValueError,
+        InvalidOperation,
+        json.JSONDecodeError,
+        yaml.YAMLError,
+    ) as exc:
+        sys.stderr.write(f"Error: {terminal_safe_text(str(exc))}\n")
         return 1
 
 
