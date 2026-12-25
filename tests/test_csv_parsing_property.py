@@ -40,8 +40,10 @@ def _format_slash_date(d: datetime.date, order: str) -> str:
                 min_value=datetime.date(2024, 1, 1),
                 max_value=datetime.date(2026, 12, 31),
             ),
-            st.integers(min_value=1, max_value=500000),
-            st.booleans(),
+            st.one_of(
+                st.integers(min_value=1, max_value=500_000_000).map(lambda c: (c, False)),
+                st.integers(min_value=1, max_value=999).map(lambda k: (k * 100_000, True)),
+            ),
         ),
         min_size=1,
         max_size=8,
@@ -50,20 +52,22 @@ def _format_slash_date(d: datetime.date, order: str) -> str:
 def test_csv_date_and_decimal_inference_never_silently_misreads(
     order: str,
     dec_sep: str,
-    rows: list[tuple[datetime.date, int, bool]],
+    rows: list[tuple[datetime.date, tuple[int, bool]]],
 ) -> None:
     lines = ["date,payee,amount"]
     expected: list[tuple[datetime.date, Decimal]] = []
     has_date_evidence = False
     has_dec_evidence = False
-    for d, cents, use_int_thousands in rows:
+    has_ambig_amt = False
+    for d, (cents, use_int_thousands) in rows:
         if d.day > 12:
             has_date_evidence = True
-        if use_int_thousands and cents >= 100000 and cents % 100 == 0:
+        if use_int_thousands:
             # Whole thousands formatted with only a single separator (e.g. "1,234" or "1.234")
             thou_sep = "." if dec_sep == "," else ","
             whole = cents // 100
             amt_str = f"{whole:,}".replace(",", thou_sep)
+            has_ambig_amt = True
             expected.append((d, Decimal(whole)))
         else:
             amt_str = _format_amount(cents, dec_sep)
@@ -77,8 +81,10 @@ def test_csv_date_and_decimal_inference_never_silently_misreads(
         try:
             txs = load_csv_transactions(csv_path)
         except ConfigurationError:
-            assert not (has_date_evidence and has_dec_evidence)
+            assert (not has_date_evidence) or (has_ambig_amt and not has_dec_evidence)
             return
+        assert has_date_evidence
+        assert (not has_ambig_amt) or has_dec_evidence
         actual = [(t.posted_date, t.amount.quantize(Decimal("0.01"))) for t in txs]
         expected_q = [(d, a.quantize(Decimal("0.01"))) for d, a in expected]
         assert actual == expected_q

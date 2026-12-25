@@ -1460,3 +1460,119 @@ def test_csv_issue36_fail_fast_dates_and_decimals(tmp_path: Path) -> None:
     eur_sub.write_text("\n".join(eur_lines) + "\n", encoding="utf-8")
     scan = run_scan(load_csv_transactions(eur_sub))
     assert not any(f.rule_id == "first_time_high" for f in scan.findings)
+
+
+def test_csv_pr64_review_regressions(tmp_path: Path) -> None:
+    # [P1] Signs inside parentheses must fail closed instead of double-negating
+    for raw in ("(-12.50)", "(-$12.50)", "(+12.50)"):
+        p = tmp_path / "paren_sign.csv"
+        p.write_text(f'date,payee,amount\n2026-04-01,Shop,"{raw}"\n', encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=r"line 2.*amount"):
+            load_csv_transactions(p)
+
+    # [P1] Strict thousands grouping prevents 1,000x misread of 0,123 / 0.123 and bad groups
+    for content in (
+        'date,payee,amount\n2026-04-01,Shop,"0,123"\n2026-04-02,Shop,"10.50"\n',
+        'date,payee,amount\n2026-04-01,Shop,"0.123"\n2026-04-02,Shop,"10,50"\n',
+        'date,payee,amount\n2026-04-01,Shop,"1234,567.89"\n',
+        'date,payee,amount\n2026-04-01,Shop,"0,123.45"\n',
+    ):
+        p = tmp_path / "bad_group.csv"
+        p.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=r"line 2.*amount"):
+            load_csv_transactions(p)
+
+    # [P2] Currency symbol outside parens parses; embedded symbols fail closed
+    cur_p = tmp_path / "cur.csv"
+    cur_p.write_text('date,payee,amount\n2026-04-01,Refund,"$(12.50)"\n', encoding="utf-8")
+    assert load_csv_transactions(cur_p)[0].amount == Decimal("-12.50")
+    cur_bad = tmp_path / "cur_bad.csv"
+    cur_bad.write_text('date,payee,amount\n2026-04-01,Shop,"1$2€3.45"\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=r"line 2.*amount"):
+        load_csv_transactions(cur_bad)
+
+    # [P2] Mixed year-first separators & garbage suffixes fail; unpadded 2026-4-3/2026/4/3 work
+    for bad_dt in ("2026-04/03", "2026-04-03Tnot-a-time", "2026-04-03 garbage"):
+        p = tmp_path / "bad_iso.csv"
+        p.write_text(f"date,payee,amount\n{bad_dt},Shop,10.00\n", encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=r"line 2.*date"):
+            load_csv_transactions(p)
+    unpad = tmp_path / "unpad.csv"
+    unpad.write_text(
+        "date,payee,amount\n2026-4-3,Shop,10.00\n2026/4/3,Shop,11.00\n"
+        "2026-04-03T10:15:30Z,Shop,12.00\n2026-04-03T10:15+0200,Shop,13.00\n",
+        encoding="utf-8",
+    )
+    assert [t.posted_date for t in load_csv_transactions(unpad)] == [datetime.date(2026, 4, 3)] * 4
+
+    # [P2] Eager CsvAdapter.__init__ validation, exact whitespace date_format error, trimmed format
+    with pytest.raises(ConfigurationError, match=r"date_format='   '"):
+        load_csv_transactions(unpad, date_format="   ")
+    with pytest.raises(ConfigurationError, match=r"date_format"):
+        CsvAdapter(unpad, date_format="")
+    with pytest.raises(ConfigurationError, match=r"decimal_separator"):
+        CsvAdapter(unpad, decimal_separator=";")  # type: ignore[arg-type]
+    sp_p = tmp_path / "sp_fmt.csv"
+    sp_p.write_text("date,payee,amount\n13/04/2026,Shop,10.00\n", encoding="utf-8")
+    assert load_csv_transactions(sp_p, date_format=" %d/%m/%Y ")[0].posted_date == datetime.date(
+        2026, 4, 13
+    )
+
+    # [P2] _pick_with_col reports actual header alias & skips whitespace-only cells
+    alias_miss = tmp_path / "alias_miss.csv"
+    alias_miss.write_text("transaction_date,payee,amount\n,Shop,10.00\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=r"column 'transaction_date'"):
+        load_csv_transactions(alias_miss)
+    alias_ws = tmp_path / "alias_ws.csv"
+    alias_ws.write_text(
+        "date,posted_date,payee,amount,value\n   ,2026-04-05,Shop,   ,12.50\n",
+        encoding="utf-8",
+    )
+    ws_tx = load_csv_transactions(alias_ws)[0]
+    assert ws_tx.posted_date == datetime.date(2026, 4, 5)
+    assert ws_tx.amount == Decimal("12.50")
+
+    # [P3] Malformed separator blames line 2 (not valid line 3); leading .500 parses as decimal
+    for bad_num in ("1.234.56", "1."):
+        p = tmp_path / "malformed.csv"
+        p.write_text(
+            f'date,payee,amount\n2026-04-01,Shop,"{bad_num}"\n2026-04-02,Shop,"12.50"\n',
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigurationError, match=r"line 2.*amount"):
+            load_csv_transactions(p)
+    lead_dec = tmp_path / "lead_dec.csv"
+    lead_dec.write_text(
+        'date,payee,amount\n2026-04-01,Shop,".500"\n2026-04-02,Shop,"10.00"\n',
+        encoding="utf-8",
+    )
+    assert [t.amount for t in load_csv_transactions(lead_dec)] == [
+        Decimal("0.500"),
+        Decimal("10.00"),
+    ]
+    miss_amt = tmp_path / "miss_amt.csv"
+    miss_amt.write_text("date,payee,amount\n2026-04-01,Shop,\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=r"line 2.*add an amount"):
+        load_csv_transactions(miss_amt)
+
+    # Debit/credit column ambiguity, resolution, and conflict
+    dc_amb = tmp_path / "dc_amb.csv"
+    dc_amb.write_text('date,payee,debit,credit\n2026-04-01,Shop,"1,234",\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=r"line 2.*debit"):
+        load_csv_transactions(dc_amb)
+    dc_res = tmp_path / "dc_res.csv"
+    dc_res.write_text(
+        'date,payee,debit,credit\n2026-04-01,Shop,"1,234",\n2026-04-02,Shop,,"12.50"\n',
+        encoding="utf-8",
+    )
+    assert [t.amount for t in load_csv_transactions(dc_res)] == [
+        Decimal("1234"),
+        Decimal("-12.50"),
+    ]
+    dc_mix = tmp_path / "dc_mix.csv"
+    dc_mix.write_text(
+        'date,payee,debit,credit\n2026-04-01,Shop,"12,50",\n2026-04-02,Shop,,"12.50"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match=r"line 3.*credit"):
+        load_csv_transactions(dc_mix)
