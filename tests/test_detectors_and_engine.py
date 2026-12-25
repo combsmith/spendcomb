@@ -766,22 +766,23 @@ def test_mutation_killing_invariants() -> None:
 
 def test_price_creep_uses_recent_window_and_rounds_half_up() -> None:
     # Earlier $30 charge is outside trailing 12m; future charge is after as_of_date.
+    # 10.00 -> 10.01 -> 10.025 tests ROUND_HALF_UP (0.025 -> 0.03, not 0.02).
     series = SubscriptionSeries(
         merchant_key="reader-app",
         account="Liabilities:CardA",
         currency="USD",
         cadence="monthly",
-        median_amount=Decimal("10.15"),
-        latest_amount=Decimal("10.30"),
-        trailing_12m_total=Decimal("30.45"),
-        annualized_run_rate=Decimal("123.60"),
-        last_date=datetime.date(2026, 12, 1),
+        median_amount=Decimal("10.01"),
+        latest_amount=Decimal("9.00"),
+        trailing_12m_total=Decimal("30.035"),
+        annualized_run_rate=Decimal("120.30"),
+        last_date=datetime.date(2027, 1, 1),
         charge_count=5,
         amounts=(
             Decimal("30.00"),
             Decimal("10.00"),
-            Decimal("10.15"),
-            Decimal("10.30"),
+            Decimal("10.01"),
+            Decimal("10.025"),
             Decimal("9.00"),
         ),
         dates=(
@@ -796,8 +797,39 @@ def test_price_creep_uses_recent_window_and_rounds_half_up() -> None:
     hits = detect_price_creep([series], [], as_of_date=datetime.date(2026, 12, 20))
     assert len(hits) == 1
     assert hits[0].rule_id == "price_creep"
-    assert hits[0].delta_amount == Decimal("0.30")
-    assert hits[0].delta_pct == Decimal("3.00")
+    assert hits[0].delta_amount == Decimal("0.03")
+    assert hits[0].delta_pct == Decimal("0.30")
+    assert hits[0].amount == Decimal("10.025")
+    assert hits[0].event_date == datetime.date(2026, 12, 1)
+    assert hits[0].tx_id == "P3"
+
+    # Zero baseline in recent[0] must not raise DivisionByZero.
+    zero_series = SubscriptionSeries(
+        merchant_key="free-then-paid",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("5.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("15.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 12, 1),
+        charge_count=3,
+        amounts=(Decimal("0.00"), Decimal("5.00"), Decimal("10.00")),
+        dates=(datetime.date(2026, 10, 1), datetime.date(2026, 11, 1), datetime.date(2026, 12, 1)),
+        tx_ids=("Z1", "Z2", "Z3"),
+    )
+    rule_eq = SubscriptionRule(
+        slug="free-then-paid",
+        merchant_match="free-then-paid",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("10.00"),
+    )
+    assert (
+        detect_price_creep([zero_series], [rule_eq], as_of_date=datetime.date(2026, 12, 20)) == []
+    )
 
 
 def test_duplicate_subscriptions_merchant_match_and_card_switch() -> None:
@@ -885,6 +917,120 @@ def test_duplicate_subscriptions_merchant_match_and_card_switch() -> None:
         canceled_at=datetime.date(2026, 12, 10),
     )
     assert len(detect_duplicate_subscriptions([overlap_a, overlap_b], [bad_regex_rule])) == 1
+
+    # 3-account chaining (A overlaps B, B overlaps C, A & C disjoint) must NOT report 3 accounts.
+    s_a = SubscriptionSeries(
+        merchant_key="cloud",
+        account="Liabilities:A",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("30.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 10, 15),
+        charge_count=3,
+        amounts=(Decimal("10.00"), Decimal("10.00"), Decimal("10.00")),
+        dates=(datetime.date(2026, 8, 15), datetime.date(2026, 9, 15), datetime.date(2026, 10, 15)),
+        tx_ids=("A1", "A2", "A3"),
+    )
+    s_b = SubscriptionSeries(
+        merchant_key="cloud",
+        account="Liabilities:B",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("30.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 11, 15),
+        charge_count=3,
+        amounts=(Decimal("10.00"), Decimal("10.00"), Decimal("10.00")),
+        dates=(
+            datetime.date(2026, 9, 15),
+            datetime.date(2026, 10, 15),
+            datetime.date(2026, 11, 15),
+        ),
+        tx_ids=("B1", "B2", "B3"),
+    )
+    s_c = SubscriptionSeries(
+        merchant_key="cloud",
+        account="Liabilities:C",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("20.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 12, 1),
+        charge_count=2,
+        amounts=(Decimal("10.00"), Decimal("10.00")),
+        dates=(datetime.date(2026, 11, 1), datetime.date(2026, 12, 1)),
+        tx_ids=("C1", "C2"),
+    )
+    chain_hits = detect_duplicate_subscriptions([s_a, s_b, s_c], [])
+    assert all("3 accounts" not in h.detail and h.amount == Decimal("240.00") for h in chain_hits)
+    assert len(chain_hits) >= 1
+
+    # Active annual + active monthly overlap via coverage period.
+    ann = SubscriptionSeries(
+        merchant_key="suite",
+        account="Liabilities:A",
+        currency="USD",
+        cadence="annual",
+        median_amount=Decimal("120.00"),
+        latest_amount=Decimal("120.00"),
+        trailing_12m_total=Decimal("120.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 1, 1),
+        charge_count=2,
+        amounts=(Decimal("120.00"), Decimal("120.00")),
+        dates=(datetime.date(2025, 1, 1), datetime.date(2026, 1, 1)),
+        tx_ids=("AN1", "AN2"),
+    )
+    mo = SubscriptionSeries(
+        merchant_key="suite",
+        account="Liabilities:B",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("15.00"),
+        latest_amount=Decimal("15.00"),
+        trailing_12m_total=Decimal("45.00"),
+        annualized_run_rate=Decimal("180.00"),
+        last_date=datetime.date(2026, 12, 1),
+        charge_count=3,
+        amounts=(Decimal("15.00"), Decimal("15.00"), Decimal("15.00")),
+        dates=(datetime.date(2026, 10, 1), datetime.date(2026, 11, 1), datetime.date(2026, 12, 1)),
+        tx_ids=("M1", "M2", "M3"),
+    )
+    assert len(detect_duplicate_subscriptions([ann, mo], [])) == 1
+
+    # Empty dates=() monthly series 61 days apart must NOT false-positive.
+    e_a = SubscriptionSeries(
+        merchant_key="empty-d",
+        account="Liabilities:A",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("20.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 10, 1),
+        charge_count=2,
+    )
+    e_b = SubscriptionSeries(
+        merchant_key="empty-d",
+        account="Liabilities:B",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("20.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 12, 1),
+        charge_count=2,
+    )
+    assert detect_duplicate_subscriptions([e_a, e_b], []) == []
 
 
 def test_refund_overdue_ignores_stale_credits_and_persists_requested_at(tmp_path: Path) -> None:

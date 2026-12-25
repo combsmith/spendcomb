@@ -371,6 +371,14 @@ def test_normalize_merchant_linear_time_and_preserves_allcaps_words() -> None:
     assert normalize_merchant("SQ *COFFEE12") == "coffee12"
     assert normalize_merchant("AMZN MKTP AB12CD34 USA") == "amzn-mktp"
     assert normalize_merchant("SHOP *ABCD12") == "shop"
+    assert normalize_merchant("GOOGLE *CLOUD") == "google-cloud"
+    assert normalize_merchant("GOOGLE *PLAY") == "google-play"
+    assert normalize_merchant("GOOGLE *YOUTUBE") == "google-youtube"
+    assert normalize_merchant("COSTCO WHSE #1042, US") == "costco-whse"
+    assert normalize_merchant("AMZN MKTP AB12CD34!") == "amzn-mktp"
+    assert normalize_merchant("ACME 11/04,") == "acme"
+    assert normalize_merchant("ACME FOOBAR²") == "acme-foobar"
+    assert normalize_merchant("Shop", aliases={"": "oops", "shop": "   "}) == "shop"
     assert normalize_merchant("#12345") == "12345"
 
 
@@ -501,33 +509,101 @@ def test_state_store_strict_dates_null_lists_and_yaml_errors(tmp_path: Path) -> 
             StateStore.load(bad)
 
 
-def test_state_load_invalid_utf8_raises_configuration_error(tmp_path: Path) -> None:
-    path = tmp_path / "state.yaml"
-    path.write_bytes(b"\xff\xfe\x00bad")
+def test_state_store_invalid_utf8_and_datetime_requested_at(tmp_path: Path) -> None:
+    bad_utf8 = tmp_path / "bad_utf8.yaml"
+    bad_utf8.write_bytes(b"\xff\xfe\x00invalid")
     with pytest.raises(ConfigurationError):
-        StateStore.load(path)
+        StateStore.load(bad_utf8)
 
-
-def test_set_refund_datetime_requested_at_round_trips(tmp_path: Path) -> None:
     sub = SubscriptionRule(
-        slug="dt",
-        merchant_match="dt",
+        slug="cloud",
+        merchant_match="cloud",
         account="Liabilities:CardA",
         currency="USD",
         cadence="monthly",
         expected_amount=Decimal("10.00"),
         status="cancel_pending",
     )
-    store = StateStore(subscriptions={"dt": sub})
+    store = StateStore(subscriptions={"cloud": sub})
     updated = store.set_refund(
-        "dt",
+        "cloud",
         expected_refund=Decimal("10.00"),
         refund_due_by=datetime.date(2026, 12, 31),
-        requested_at=datetime.datetime(2026, 12, 1, 9, 30),  # type: ignore[arg-type]
+        requested_at=datetime.datetime(2026, 12, 1, 9, 30),
     )
     assert updated.refund_requested_at == datetime.date(2026, 12, 1)
-    path = tmp_path / "state.yaml"
-    store.save(path)
-    assert StateStore.load(path).subscriptions["dt"].refund_requested_at == datetime.date(
+    rt = tmp_path / "rt.yaml"
+    store.save(rt)
+    assert StateStore.load(rt).subscriptions["cloud"].refund_requested_at == datetime.date(
         2026, 12, 1
     )
+    preserved = store.set_refund(
+        "cloud",
+        expected_refund=Decimal("12.00"),
+        refund_due_by=datetime.date(2027, 1, 10),
+    )
+    assert preserved.refund_requested_at == datetime.date(2026, 12, 1)
+
+
+def test_fuzzy_match_pending_ambiguous_date_order_deterministic() -> None:
+    p_old = Transaction(
+        "p-old",
+        datetime.date(2026, 1, 1),
+        "Liabilities:CardA",
+        "Cafe",
+        "c",
+        Decimal("5.00"),
+        "USD",
+        status="pending",
+    )
+    q_old1 = Transaction(
+        "q-old1",
+        datetime.date(2026, 1, 2),
+        "Liabilities:CardA",
+        "Cafe",
+        "c",
+        Decimal("5.00"),
+        "USD",
+    )
+    q_old2 = Transaction(
+        "q-old2",
+        datetime.date(2026, 1, 3),
+        "Liabilities:CardA",
+        "Cafe",
+        "c",
+        Decimal("5.00"),
+        "USD",
+    )
+    p_new = Transaction(
+        "p-new",
+        datetime.date(2026, 12, 1),
+        "Liabilities:CardA",
+        "Cafe",
+        "c",
+        Decimal("5.00"),
+        "USD",
+        status="pending",
+    )
+    q_new1 = Transaction(
+        "q-new1",
+        datetime.date(2026, 12, 2),
+        "Liabilities:CardA",
+        "Cafe",
+        "c",
+        Decimal("5.00"),
+        "USD",
+    )
+    q_new2 = Transaction(
+        "q-new2",
+        datetime.date(2026, 12, 3),
+        "Liabilities:CardA",
+        "Cafe",
+        "c",
+        Decimal("5.00"),
+        "USD",
+    )
+    r1 = reconcile_transactions([p_old, p_new, q_old1, q_old2, q_new1, q_new2])
+    r2 = reconcile_transactions([p_new, p_old, q_new2, q_new1, q_old2, q_old1])
+    assert r1.ambiguities[0].event_date == datetime.date(2026, 12, 3)
+    assert r2.ambiguities[0].event_date == datetime.date(2026, 12, 3)
+    assert r1.ambiguities[0].detail == r2.ambiguities[0].detail

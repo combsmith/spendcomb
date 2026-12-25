@@ -44,14 +44,16 @@ def _parse_date(val: Any) -> datetime.date | None:
         raise ConfigurationError(f"Invalid ISO date in state file: {val!r}") from exc
 
 
-def _parse_subscription(item: dict[str, Any]) -> SubscriptionRule:
+def _parse_subscription(item: Any) -> SubscriptionRule:
     if not isinstance(item, dict):
         raise ConfigurationError("Subscription entry in state file must be a mapping")
     slug = str(item["slug"])
-    expected_refund = (
-        Decimal(str(item["expected_refund"])) if item.get("expected_refund") is not None else None
-    )
     try:
+        expected_refund = (
+            Decimal(str(item["expected_refund"]))
+            if item.get("expected_refund") is not None
+            else None
+        )
         return SubscriptionRule(
             slug=slug,
             merchant_match=str(item["merchant_match"]),
@@ -66,7 +68,7 @@ def _parse_subscription(item: dict[str, Any]) -> SubscriptionRule:
             refund_cleared_at=_parse_date(item.get("refund_cleared_at")),
             refund_requested_at=_parse_date(item.get("refund_requested_at")),
         )
-    except (ValueError, TypeError) as exc:
+    except (InvalidOperation, ValueError, TypeError) as exc:
         raise ConfigurationError(
             f"Invalid subscription rule {slug!r} in state file: {exc}"
         ) from exc
@@ -254,16 +256,15 @@ class StateStore:
         if slug not in self.subscriptions:
             raise ConfigurationError(f"Unknown subscription slug: {slug}")
         existing = self.subscriptions[slug]
-        if isinstance(requested_at, datetime.datetime):
-            requested_at = requested_at.date()
+        req_date = (
+            requested_at.date() if isinstance(requested_at, datetime.datetime) else requested_at
+        )
         updated = replace(
             existing,
             expected_refund=expected_refund,
             refund_due_by=refund_due_by,
             refund_cleared_at=None,
-            refund_requested_at=(
-                requested_at or existing.refund_requested_at or existing.canceled_at
-            ),
+            refund_requested_at=(req_date or existing.refund_requested_at or existing.canceled_at),
         )
         self.subscriptions[slug] = updated
         return updated

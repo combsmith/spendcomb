@@ -6,16 +6,22 @@ import datetime
 from collections.abc import Sequence
 from decimal import Decimal
 
-from spendcomb.models import Finding, SubscriptionRule, SubscriptionSeries, Transaction
+from spendcomb.models import (
+    CADENCE_MAX_AGE_DAYS,
+    Finding,
+    SubscriptionRule,
+    SubscriptionSeries,
+    Transaction,
+)
 from spendcomb.normalize import merchant_pattern_matches, normalize_merchant
 
-_CADENCE_SPAN_DAYS: dict[str, int] = {
-    "weekly": 21,
-    "biweekly": 35,
-    "monthly": 65,
-    "quarterly": 190,
-    "semiannual": 380,
-    "annual": 740,
+_CADENCE_PERIOD_DAYS: dict[str, int] = {
+    "weekly": 7,
+    "biweekly": 14,
+    "monthly": 31,
+    "quarterly": 92,
+    "semiannual": 183,
+    "annual": 366,
 }
 
 
@@ -176,32 +182,43 @@ def detect_trial_conversions(
     return findings
 
 
-def _series_window(series: SubscriptionSeries) -> tuple[datetime.date, datetime.date]:
-    span = _CADENCE_SPAN_DAYS.get(series.cadence, 380)
-    start = series.dates[0] if series.dates else (series.last_date - datetime.timedelta(days=span))
-    return start, series.last_date
+def _pair_overlaps(a: SubscriptionSeries, b: SubscriptionSeries) -> bool:
+    if a.account == b.account:
+        return False
+    if not a.dates and not b.dates and a.cadence == b.cadence:
+        return abs((a.last_date - b.last_date).days) <= _CADENCE_PERIOD_DAYS.get(a.cadence, 366)
+    span_a = CADENCE_MAX_AGE_DAYS.get(a.cadence, 380)
+    span_b = CADENCE_MAX_AGE_DAYS.get(b.cadence, 380)
+    start_a = a.dates[0] if a.dates else (a.last_date - datetime.timedelta(days=span_a))
+    start_b = b.dates[0] if b.dates else (b.last_date - datetime.timedelta(days=span_b))
+    if a.cadence == b.cadence:
+        end_a, end_b = a.last_date, b.last_date
+    else:
+        end_a = a.last_date + datetime.timedelta(days=_CADENCE_PERIOD_DAYS.get(a.cadence, 31))
+        end_b = b.last_date + datetime.timedelta(days=_CADENCE_PERIOD_DAYS.get(b.cadence, 31))
+    return start_a <= end_b and start_b <= end_a
 
 
-def _overlapping_accounts(items: Sequence[SubscriptionSeries]) -> list[SubscriptionSeries]:
-    if len(items) < 2:
-        return []
-    latest_date = max(s.last_date for s in items)
-    concurrent = [
-        s
-        for s in items
-        if (latest_date - s.last_date).days <= _CADENCE_SPAN_DAYS.get(s.cadence, 380)
-    ]
-    windows = [_series_window(s) for s in concurrent]
-    overlapping: list[SubscriptionSeries] = []
-    for idx, series in enumerate(concurrent):
-        start_a, end_a = windows[idx]
-        if any(
-            other.account != series.account and start_a <= end_b and start_b <= end_a
-            for j, (other, (start_b, end_b)) in enumerate(zip(concurrent, windows, strict=True))
-            if j != idx
-        ):
-            overlapping.append(series)
-    return overlapping
+def _overlapping_cliques(items: Sequence[SubscriptionSeries]) -> list[list[SubscriptionSeries]]:
+    ordered = sorted(items, key=lambda s: (s.last_date, s.account), reverse=True)
+    seen: set[tuple[tuple[str, datetime.date], ...]] = set()
+    cliques: list[list[SubscriptionSeries]] = []
+    for anchor in ordered:
+        clique = [anchor]
+        accounts = {anchor.account}
+        for cand in ordered:
+            if cand.account in accounts:
+                continue
+            if all(_pair_overlaps(cand, member) for member in clique):
+                clique.append(cand)
+                accounts.add(cand.account)
+        if len(clique) < 2:
+            continue
+        key = tuple(sorted((s.account, s.last_date) for s in clique))
+        if key not in seen:
+            seen.add(key)
+            cliques.append(clique)
+    return cliques
 
 
 def detect_duplicate_subscriptions(
@@ -223,26 +240,24 @@ def detect_duplicate_subscriptions(
 
     findings: list[Finding] = []
     for (mkey, currency), items in sorted(by_merchant.items()):
-        active_items = _overlapping_accounts(items)
-        accounts = sorted({item.account for item in active_items})
-        if len(accounts) < 2:
-            continue
-        latest = max(active_items, key=lambda s: s.last_date)
-        total = sum((item.annualized_run_rate for item in active_items), Decimal("0.00"))
-        findings.append(
-            Finding(
-                rule_id="duplicate_subscription",
-                severity="medium",
-                title=f"Overlapping subscription across accounts: {mkey}",
-                detail=(
-                    f"{mkey} ({currency}) appears active on {len(accounts)} accounts "
-                    f"({', '.join(accounts)}); combined annualized burn {total} {currency}."
-                ),
-                account=latest.account,
-                currency=currency,
-                amount=total,
-                event_date=latest.last_date,
-                merchant_key=mkey,
+        for clique in _overlapping_cliques(items):
+            accounts = sorted({item.account for item in clique})
+            latest = max(clique, key=lambda s: s.last_date)
+            total = sum((item.annualized_run_rate for item in clique), Decimal("0.00"))
+            findings.append(
+                Finding(
+                    rule_id="duplicate_subscription",
+                    severity="medium",
+                    title=f"Overlapping subscription across accounts: {mkey}",
+                    detail=(
+                        f"{mkey} ({currency}) appears active on {len(accounts)} accounts "
+                        f"({', '.join(accounts)}); combined annualized burn {total} {currency}."
+                    ),
+                    account=latest.account,
+                    currency=currency,
+                    amount=total,
+                    event_date=latest.last_date,
+                    merchant_key=mkey,
+                )
             )
-        )
     return findings

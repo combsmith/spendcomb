@@ -150,6 +150,7 @@ def build_parser() -> argparse.ArgumentParser:
     rset.add_argument("slug")
     rset.add_argument("--expected-amount", required=True)
     rset.add_argument("--due-by", required=True)
+    rset.add_argument("--requested-at", default=None)
     rset.add_argument("--merchant-match", default=None)
     rset.add_argument("--account", default="Liabilities:Default")
     rset.add_argument("--currency", default="USD")
@@ -542,7 +543,12 @@ def _handle_refund(args: argparse.Namespace) -> int:
                 expected_amount=expected,
                 status="cancel_pending",
             )
-        updated = store.set_refund(args.slug, expected_refund=expected, refund_due_by=due_by)
+        updated = store.set_refund(
+            args.slug,
+            expected_refund=expected,
+            refund_due_by=due_by,
+            requested_at=_parse_optional_iso(args.requested_at),
+        )
         if args.merchant_match:
             store.subscriptions[args.slug] = replace(updated, merchant_match=args.merchant_match)
         store.save(state_path)

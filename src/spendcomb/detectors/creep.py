@@ -40,11 +40,14 @@ def _baseline_for_series(
     )
 
 
-def _recent_amounts(series: SubscriptionSeries, as_of_date: datetime.date) -> list[Decimal]:
+def _recent_points(
+    series: SubscriptionSeries, as_of_date: datetime.date
+) -> list[tuple[datetime.date, Decimal, str]]:
     cutoff = as_of_date - datetime.timedelta(days=365)
+    tx_ids = series.tx_ids if len(series.tx_ids) == len(series.dates) else ("",) * len(series.dates)
     return [
-        amt
-        for dt, amt in zip(series.dates, series.amounts, strict=True)
+        (dt, amt, tid)
+        for dt, amt, tid in zip(series.dates, series.amounts, tx_ids, strict=True)
         if cutoff <= dt <= as_of_date
     ]
 
@@ -96,10 +99,15 @@ def detect_price_creep(
                 )
             )
         else:
-            recent = _recent_amounts(series, as_of_date)
+            recent_pts = _recent_points(series, as_of_date)
+            recent = [amt for _, amt, _ in recent_pts]
             if _is_monotonic_creep(recent):
-                total_delta = (recent[-1] - recent[0]).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
-                total_pct = ((total_delta / recent[0]) * Decimal("100")).quantize(
+                first_amt = recent[0]
+                if first_amt <= Decimal("0"):
+                    continue
+                last_dt, last_amt, last_tx_id = recent_pts[-1]
+                total_delta = (last_amt - first_amt).quantize(_TWO_PLACES, rounding=ROUND_HALF_UP)
+                total_pct = ((total_delta / first_amt) * Decimal("100")).quantize(
                     _TWO_PLACES, rounding=ROUND_HALF_UP
                 )
                 findings.append(
@@ -109,14 +117,14 @@ def detect_price_creep(
                         title=f"Multi-step price creep: {series.merchant_key}",
                         detail=(
                             f"{series.merchant_key} stepped up repeatedly over 12 months "
-                            f"from {recent[0]} to {recent[-1]} {series.currency} "
+                            f"from {first_amt} to {last_amt} {series.currency} "
                             f"(+{total_delta}, +{total_pct}%)."
                         ),
                         account=series.account,
                         currency=series.currency,
-                        amount=series.latest_amount,
-                        event_date=series.last_date,
-                        tx_id=series.tx_ids[-1],
+                        amount=last_amt,
+                        event_date=last_dt,
+                        tx_id=last_tx_id or None,
                         merchant_key=series.merchant_key,
                         delta_amount=total_delta,
                         delta_pct=total_pct,

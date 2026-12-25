@@ -21,19 +21,17 @@ from spendcomb.detectors import (
     detect_trial_conversions,
     detect_zombie_renewals,
 )
-from spendcomb.models import Finding, ScanResult, SubscriptionSeries, Transaction
+from spendcomb.models import (
+    CADENCE_MAX_AGE_DAYS,
+    Finding,
+    ScanResult,
+    SubscriptionSeries,
+    Transaction,
+)
 from spendcomb.normalize import normalize_merchant, reconcile_transactions
 from spendcomb.state import StateStore, tx_fingerprint
 
 _TWO_PLACES = Decimal("0.01")
-_ACTIVE_MAX_AGE_DAYS: dict[str, int] = {
-    "weekly": 21,
-    "biweekly": 35,
-    "monthly": 65,
-    "quarterly": 190,
-    "semiannual": 380,
-    "annual": 740,
-}
 
 
 def _filter_active_series(
@@ -43,7 +41,7 @@ def _filter_active_series(
     return [
         s
         for s in series_list
-        if (as_of_date - s.last_date).days <= _ACTIVE_MAX_AGE_DAYS.get(s.cadence, 380)
+        if (as_of_date - s.last_date).days <= CADENCE_MAX_AGE_DAYS.get(s.cadence, 380)
     ]
 
 

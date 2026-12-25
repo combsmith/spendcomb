@@ -13,6 +13,15 @@ VerdictType = Literal["legit", "cancel", "fraud", "ignore"]
 CadenceType = Literal["weekly", "biweekly", "monthly", "quarterly", "semiannual", "annual"]
 SeverityType = Literal["low", "medium", "high"]
 
+CADENCE_MAX_AGE_DAYS: dict[str, int] = {
+    "weekly": 21,
+    "biweekly": 35,
+    "monthly": 65,
+    "quarterly": 190,
+    "semiannual": 380,
+    "annual": 740,
+}
+
 
 def _require_decimal(value: Decimal, field_name: str) -> Decimal:
     if isinstance(value, bool) or not isinstance(value, Decimal):
