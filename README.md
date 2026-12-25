@@ -62,7 +62,7 @@ spendcomb verdict set --write --state state.yaml --target path/to/main.bean -- "
 spendcomb refund set --write --state state.yaml streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD
 ```
 
-Built-in `--csv-preset` values: `chase`, `amex`, `capital-one`, `ing-de`, `sparkasse-camt`, or `auto` (plus custom entries under `csv_profiles:` in `spendcomb.yaml`). If `>= 5` CSV rows and `> 80%` parse as credits, SpendComb prints a single sign-inversion warning to stderr without changing amounts or exit codes.
+Built-in `--csv-preset` values: `chase`, `amex`, `capital-one`, `ing-de`, `sparkasse-camt`, or `auto` (plus custom entries under `csv_profiles:` in `spendcomb.yaml`). If `>= 5` CSV rows and `> 80%` parse as credits, SpendComb prints a single sign-inversion warning to stderr without changing amounts or exit codes. Notes: `card_suffix` maps to `"Card Ending <suffix>"` (use `account_aliases` to distinguish matching suffixes across issuers), `amount_sign` applies only to single-column `amount` exports (not `debit`/`credit` presets), and `thousands_separator: " "`/`"\u00a0"` tolerates both ASCII space and NBSP grouping.
 
 ### Fava Extension
 

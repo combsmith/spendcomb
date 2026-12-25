@@ -171,7 +171,12 @@ def _csv_profiles(raw: dict[str, Any]) -> dict[str, CsvProfile]:
     for key, profile_raw in val.items():
         if not isinstance(key, str):
             raise ConfigurationError("csv_profiles keys must be strings")
-        out[key.strip()] = parse_csv_profile(key, profile_raw)
+        clean_key = key.strip()
+        if clean_key in out:
+            raise ConfigurationError(
+                f"Duplicate csv_profiles key after trimming whitespace: {clean_key!r}"
+            )
+        out[clean_key] = parse_csv_profile(key, profile_raw)
     return out
 
 

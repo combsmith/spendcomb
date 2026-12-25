@@ -5,6 +5,8 @@ from __future__ import annotations
 import codecs
 import csv
 import io
+import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
@@ -17,6 +19,8 @@ AmountSign = Literal["outflow_positive", "outflow_negative"]
 DecimalSeparator = Literal[".", ","]
 
 MAX_PREAMBLE_ROWS = 25
+_INVALID_DELIMITERS = frozenset({"\n", "\r", '"', "\x00"})
+_VALID_THOUSANDS_SEPS = frozenset({"", ".", ",", " ", "\u00a0"})
 
 _ALLOWED_PROFILE_KEYS = frozenset(
     {
@@ -68,6 +72,55 @@ class CsvProfile:
     expected_headers: tuple[tuple[str, ...], ...] = ()
     search_preamble: bool = False
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.delimiter, str) or len(self.delimiter) != 1:
+            raise ConfigurationError("CsvProfile.delimiter must be a single character")
+        if self.delimiter in _INVALID_DELIMITERS:
+            raise ConfigurationError(f"CsvProfile.delimiter cannot be {self.delimiter!r}")
+        if isinstance(self.skip_rows, bool) or not isinstance(self.skip_rows, int):
+            raise ConfigurationError("CsvProfile.skip_rows must be an integer >= 0")
+        if self.skip_rows < 0:
+            raise ConfigurationError("CsvProfile.skip_rows must be an integer >= 0")
+        if self.decimal_separator not in (None, ".", ","):
+            raise ConfigurationError("CsvProfile.decimal_separator must be '.', ',', or None")
+        if self.thousands_separator is not None and (
+            not isinstance(self.thousands_separator, str)
+            or self.thousands_separator not in _VALID_THOUSANDS_SEPS
+        ):
+            raise ConfigurationError(
+                "CsvProfile.thousands_separator must be '', '.', ',', space, or None"
+            )
+        if (
+            self.decimal_separator is not None
+            and self.thousands_separator == self.decimal_separator
+        ):
+            raise ConfigurationError(
+                "CsvProfile.thousands_separator cannot equal decimal_separator"
+            )
+        _validate_encoding("CsvProfile", self.encoding)
+        col_keys = [k for k, _ in self.columns]
+        if "account" in col_keys and "card_suffix" in col_keys:
+            raise ConfigurationError(
+                "CsvProfile.columns cannot combine 'account' and 'card_suffix'"
+            )
+        if "amount" in col_keys and ("debit" in col_keys or "credit" in col_keys):
+            raise ConfigurationError(
+                "CsvProfile.columns cannot combine 'amount' with 'debit'/'credit'"
+            )
+        for key, spec in self.columns:
+            if isinstance(spec, bool) or not isinstance(spec, (int, str)):
+                raise ConfigurationError(
+                    f"CsvProfile.columns.{key} must be a non-empty string or 0-based index"
+                )
+            if isinstance(spec, int) and spec < 0:
+                raise ConfigurationError(f"CsvProfile.columns.{key} index must be >= 0, got {spec}")
+            if isinstance(spec, str) and (not spec.strip() or not self.has_header):
+                raise ConfigurationError(
+                    f"CsvProfile.columns.{key} must be a 0-based index when has_header=False"
+                    if not self.has_header
+                    else f"CsvProfile.columns.{key} must be a non-empty string or index"
+                )
+
     def column_map(self) -> dict[str, str | int]:
         """Return a mutable copy of the configured logical-field to column mapping."""
         return dict(self.columns)
@@ -78,13 +131,25 @@ def _validate_encoding(name: str, raw: Any) -> str:
         raise ConfigurationError(f"csv_profiles.{name}.encoding must be a non-empty string")
     cleaned = raw.strip()
     try:
-        codecs.lookup(cleaned)
-    except LookupError as exc:
-        raise ConfigurationError(f"csv_profiles.{name}.encoding is unknown: {cleaned!r}") from exc
+        info = codecs.lookup(cleaned)
+        if not getattr(info, "_is_text_encoding", True):
+            raise ConfigurationError(
+                f"csv_profiles.{name}.encoding is not a text encoding: {cleaned!r}"
+            )
+        "a".encode(cleaned)
+    except (LookupError, TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            f"csv_profiles.{name}.encoding is unknown or not a text encoding: {cleaned!r}"
+        ) from exc
     return cleaned
 
 
-def _validate_columns(name: str, raw: Any) -> tuple[tuple[str, str | int], ...]:
+def _validate_columns(
+    name: str,
+    raw: Any,
+    *,
+    has_header: bool = True,
+) -> tuple[tuple[str, str | int], ...]:
     if not isinstance(raw, dict) or not raw:
         raise ConfigurationError(f"csv_profiles.{name}.columns must be a non-empty mapping")
     unknown = sorted(set(raw) - _ALLOWED_COLUMN_KEYS)
@@ -119,6 +184,11 @@ def _validate_columns(name: str, raw: Any) -> tuple[tuple[str, str | int], ...]:
                 )
             entries.append((key, val))
         elif isinstance(val, str) and val.strip():
+            if not has_header:
+                raise ConfigurationError(
+                    f"csv_profiles.{name}.columns.{key} must be a 0-based index "
+                    "when has_header is false"
+                )
             entries.append((key, val.strip()))
         else:
             raise ConfigurationError(
@@ -145,8 +215,10 @@ def parse_csv_profile(name: str, raw: Any) -> CsvProfile:
         )
 
     delimiter = raw.get("delimiter", ",")
-    if not isinstance(delimiter, str) or len(delimiter) != 1:
-        raise ConfigurationError(f"csv_profiles.{clean_name}.delimiter must be a single character")
+    if not isinstance(delimiter, str) or len(delimiter) != 1 or delimiter in _INVALID_DELIMITERS:
+        raise ConfigurationError(
+            f"csv_profiles.{clean_name}.delimiter must be a single valid character"
+        )
     encoding = _validate_encoding(clean_name, raw.get("encoding", "utf-8"))
     skip_rows = raw.get("skip_rows", 0)
     if isinstance(skip_rows, bool) or not isinstance(skip_rows, int) or skip_rows < 0:
@@ -154,7 +226,7 @@ def parse_csv_profile(name: str, raw: Any) -> CsvProfile:
     has_header = raw.get("has_header", True)
     if not isinstance(has_header, bool):
         raise ConfigurationError(f"csv_profiles.{clean_name}.has_header must be a boolean")
-    columns = _validate_columns(clean_name, raw.get("columns"))
+    columns = _validate_columns(clean_name, raw.get("columns"), has_header=has_header)
 
     date_format_raw = raw.get("date_format")
     date_format: str | None = None
@@ -207,8 +279,16 @@ def parse_csv_profile(name: str, raw: Any) -> CsvProfile:
         raise ConfigurationError(
             f"csv_profiles.{clean_name}.default_account must be a non-empty string"
         )
+    if "default_currency" in raw:
+        cur_raw = raw["default_currency"]
+        if not isinstance(cur_raw, str):
+            raise ConfigurationError(
+                f"csv_profiles.{clean_name}.default_currency must be a 3-letter ISO code string"
+            )
+    else:
+        cur_raw = "USD"
     try:
-        default_currency = validate_currency(str(raw.get("default_currency", "USD")))
+        default_currency = validate_currency(cur_raw)
     except ValueError as exc:
         raise ConfigurationError(
             f"csv_profiles.{clean_name}.default_currency is invalid: {exc}"
@@ -409,6 +489,12 @@ def resolve_csv_profile(
     raise ConfigurationError(f"Unknown CSV preset {preset_name!r}; available: {opts}")
 
 
+def _header_sym_diff(cleaned: tuple[str, ...], variant: tuple[str, ...]) -> int:
+    c_got = Counter(cleaned)
+    c_exp = Counter(variant)
+    return sum((c_exp - c_got).values()) + sum((c_got - c_exp).values())
+
+
 def match_preset_headers(
     header: Sequence[str],
     preset: CsvProfile,
@@ -419,9 +505,17 @@ def match_preset_headers(
     for variant in preset.expected_headers:
         if cleaned == variant:
             return variant
-    reference = preset.expected_headers[0]
-    missing = [col for col in reference if col not in cleaned]
-    unexpected = [col for col in cleaned if col not in reference]
+    reference = min(preset.expected_headers, key=lambda v: _header_sym_diff(cleaned, v))
+    c_got = Counter(cleaned)
+    c_exp = Counter(reference)
+    missing = list((c_exp - c_got).elements())
+    unexpected = list((c_got - c_exp).elements())
+    if not missing and not unexpected:
+        raise ConfigurationError(
+            f"CSV header does not match preset {preset_name!r}: column order mismatch "
+            f"(got {list(cleaned)}; expected {list(reference)}; "
+            "missing: none; unexpected: none)."
+        )
     raise ConfigurationError(
         f"CSV header does not match preset {preset_name!r} "
         f"(missing: {missing or 'none'}; unexpected: {unexpected or 'none'})."
@@ -443,38 +537,66 @@ def find_header_row_index(
     return None
 
 
+_RAW_LINE_RE = re.compile(rb"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+
+
+def _bounded_sample_bytes(raw_bytes: bytes, encoding: str) -> bytes:
+    """Slice a bounded line prefix for ASCII-compatible encodings to avoid full-file decodes."""
+    if encoding.lower().replace("_", "-").startswith(("utf-16", "utf-32")):
+        return raw_bytes
+    kept: list[bytes] = []
+    non_empty = 0
+    for match in _RAW_LINE_RE.finditer(raw_bytes):
+        line = match.group(0)
+        kept.append(line)
+        if line.strip():
+            non_empty += 1
+            if non_empty >= MAX_PREAMBLE_ROWS:
+                break
+    return b"".join(kept)
+
+
 def detect_csv_preset(raw_bytes: bytes) -> tuple[str, CsvProfile, int]:
     """Auto-detect exactly one built-in CSV preset from bounded raw bytes."""
     matches: list[tuple[str, CsvProfile, int]] = []
     observed_headers: list[str] = []
+    observed_multi: list[str] = []
     for name, preset in BUILTIN_CSV_PRESETS.items():
+        sample_bytes = _bounded_sample_bytes(raw_bytes, preset.encoding)
         try:
-            text = raw_bytes.decode(preset.encoding)
+            text = sample_bytes.decode(preset.encoding)
         except (UnicodeDecodeError, LookupError):
             continue
-        reader = csv.reader(io.StringIO(text), delimiter=preset.delimiter)
-        sample_rows: list[list[str]] = []
-        for row in reader:
-            if not any(cell.strip() for cell in row):
-                continue
-            sample_rows.append(row)
-            if len(sample_rows) >= MAX_PREAMBLE_ROWS:
-                break
-        if sample_rows and not observed_headers:
-            observed_headers = [c.lstrip("\ufeff").strip() for c in sample_rows[0]]
-        idx = find_header_row_index(sample_rows, preset, max_scan=MAX_PREAMBLE_ROWS)
+        try:
+            reader = csv.reader(io.StringIO(text, newline=""), delimiter=preset.delimiter)
+            sample_rows: list[list[str]] = []
+            for row in reader:
+                if not any(cell.strip() for cell in row):
+                    continue
+                sample_rows.append(row)
+                if len(sample_rows) >= MAX_PREAMBLE_ROWS:
+                    break
+        except csv.Error:
+            continue
+        if sample_rows:
+            first_hdr = [c.lstrip("\ufeff").strip() for c in sample_rows[0]]
+            if not observed_headers:
+                observed_headers = first_hdr
+            if len(first_hdr) > 1 and not observed_multi:
+                observed_multi = first_hdr
+        scan_limit = MAX_PREAMBLE_ROWS if preset.search_preamble else 1
+        idx = find_header_row_index(sample_rows, preset, max_scan=scan_limit)
         if idx is not None:
             matches.append((name, preset, idx))
+    display_headers = observed_multi or observed_headers
     if len(matches) == 1:
         return matches[0]
     if len(matches) > 1:
         cands = ", ".join(m[0] for m in matches)
-        raise ConfigurationError(
-            f"Multiple CSV presets matched headers {observed_headers}: {cands}"
-        )
+        raise ConfigurationError(f"Multiple CSV presets matched headers {display_headers}: {cands}")
     cands = ", ".join(sorted(BUILTIN_CSV_PRESETS))
     raise ConfigurationError(
-        f"No built-in CSV preset matched headers {observed_headers}; tried: {cands}"
+        f"No built-in CSV preset matched headers {display_headers}; tried: {cands}"
     )
 
 

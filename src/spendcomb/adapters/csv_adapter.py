@@ -259,6 +259,7 @@ def _classify_decimal_evidence(
     raw: str,
     line_no: int,
     col: str,
+    thousands_separator: str | None = None,
 ) -> Literal[".", ",", "ambig", "none"]:
     has_dot = "." in digits
     has_comma = "," in digits
@@ -270,6 +271,11 @@ def _classify_decimal_evidence(
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r}; "
                 "pass decimal_separator='.' or ','."
+            )
+        if thousands_separator is not None and thou_sep != thousands_separator:
+            raise ConfigurationError(
+                f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r} "
+                f"for thousands_separator={thousands_separator!r}; pass decimal_separator."
             )
         return dec_sep
     if not has_dot and not has_comma:
@@ -290,13 +296,30 @@ def _classify_decimal_evidence(
         )
     if digits.count(sep) > 1:
         multi_re = rf"^[1-9]\d{{0,2}}(?:{re.escape(sep)}\d{{3}})+$"
-        if not re.fullmatch(multi_re, digits):
+        if (
+            thousands_separator == ""
+            or (thousands_separator in (".", ",") and sep != thousands_separator)
+            or not re.fullmatch(multi_re, digits)
+        ):
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r}; "
                 "pass decimal_separator='.' or ','."
             )
         return other
-    return "ambig" if len(digits.split(sep)[1]) == 3 else sep
+    if len(digits.split(sep)[1]) == 3:
+        if thousands_separator == "":
+            return sep
+        if thousands_separator == sep:
+            if not re.fullmatch(rf"^[1-9]\d{{0,2}}{re.escape(sep)}\d{{3}}$", digits):
+                raise ConfigurationError(
+                    f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r}; "
+                    "pass decimal_separator='.' or ','."
+                )
+            return "none"
+        if thousands_separator is not None:
+            return sep
+        return "ambig"
+    return sep
 
 
 def _infer_decimal_separator(
@@ -335,7 +358,13 @@ def _infer_decimal_separator(
                         f"grouping {raw!r}; pass decimal_separator='.' or ','."
                     )
                 digits = digits.replace(" ", "").replace("\u00a0", "")
-            kind = _classify_decimal_evidence(digits, raw=raw, line_no=line_no, col=col)
+            kind = _classify_decimal_evidence(
+                digits,
+                raw=raw,
+                line_no=line_no,
+                col=col,
+                thousands_separator=thousands_separator,
+            )
             if kind == "none":
                 continue
             if kind == "ambig":
@@ -613,44 +642,65 @@ def _load_with_profile(
     text = _decode_csv_bytes(raw_bytes, encoding=active_profile.encoding, strict=True).lstrip(
         "\ufeff"
     )
-    reader = csv.reader(io.StringIO(text), delimiter=active_profile.delimiter)
-    all_rows: list[tuple[int, list[str]]] = []
-    for raw_row in reader:
-        if not any(cell.strip() for cell in raw_row):
-            continue
-        all_rows.append((reader.line_num, raw_row))
-    if not all_rows:
+    physical_rows: list[tuple[int, list[str]]] = []
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=active_profile.delimiter)
+        for raw_row in reader:
+            physical_rows.append((reader.line_num, raw_row))
+    except csv.Error as exc:
+        raise ConfigurationError(
+            f"Malformed CSV input for profile {active_label!r}: {exc}"
+        ) from exc
+    non_empty_all = [
+        (line_no, raw_row)
+        for line_no, raw_row in physical_rows
+        if any(cell.strip() for cell in raw_row)
+    ]
+    if not non_empty_all:
         return []
 
     if detected_idx is not None:
-        header_idx = detected_idx
-        data_start = detected_idx + 1
-        header_row: list[str] | None = all_rows[header_idx][1]
+        header_row: list[str] | None = non_empty_all[detected_idx][1]
+        data_rows = non_empty_all[detected_idx + 1 :]
     elif active_profile.search_preamble and active_profile.expected_headers:
         found = find_header_row_index(
-            [r for _, r in all_rows],
+            [r for _, r in non_empty_all],
             active_profile,
             max_scan=MAX_PREAMBLE_ROWS,
         )
         if found is None:
-            match_preset_headers(all_rows[0][1], active_profile, active_label)
-            return []
-        header_idx = found
-        header_row = all_rows[header_idx][1]
-        data_start = header_idx + 1
-    elif active_profile.has_header:
-        if active_profile.skip_rows >= len(all_rows):
             raise ConfigurationError(
-                f"CSV skip_rows={active_profile.skip_rows} skips all {len(all_rows)} non-empty rows"
+                f"CSV header matching preset {active_label!r} not found within the first "
+                f"{MAX_PREAMBLE_ROWS} non-empty rows."
             )
-        header_idx = active_profile.skip_rows
-        header_row = all_rows[header_idx][1]
+        header_row = non_empty_all[found][1]
+        data_rows = non_empty_all[found + 1 :]
+    elif active_profile.has_header:
+        after_skip = physical_rows[active_profile.skip_rows :]
+        non_empty_after = [
+            (line_no, raw_row)
+            for line_no, raw_row in after_skip
+            if any(cell.strip() for cell in raw_row)
+        ]
+        if not non_empty_after:
+            raise ConfigurationError(
+                f"CSV skip_rows={active_profile.skip_rows} skips all {len(physical_rows)} rows"
+            )
+        header_row = non_empty_after[0][1]
         if active_profile.expected_headers:
             match_preset_headers(header_row, active_profile, active_label)
-        data_start = header_idx + 1
+        data_rows = non_empty_after[1:]
     else:
+        if active_profile.skip_rows >= len(physical_rows):
+            raise ConfigurationError(
+                f"CSV skip_rows={active_profile.skip_rows} skips all {len(physical_rows)} rows"
+            )
         header_row = None
-        data_start = active_profile.skip_rows
+        data_rows = [
+            (line_no, raw_row)
+            for line_no, raw_row in physical_rows[active_profile.skip_rows :]
+            if any(cell.strip() for cell in raw_row)
+        ]
 
     indices = _resolve_profile_indices(
         header_row,
@@ -660,7 +710,7 @@ def _load_with_profile(
     )
     rows: list[tuple[int, dict[str, str]]] = [
         (line_no, _profile_row_to_dict(raw_row, indices, line_no=line_no))
-        for line_no, raw_row in all_rows[data_start:]
+        for line_no, raw_row in data_rows
     ]
     if not rows:
         return []
@@ -673,11 +723,17 @@ def _load_with_profile(
         if decimal_separator_override is not None
         else active_profile.decimal_separator
     )
+    if eff_dec is not None and active_profile.thousands_separator == eff_dec:
+        raise ConfigurationError(
+            f"CSV profile {active_label!r} has conflicting decimal_separator={eff_dec!r} "
+            f"and thousands_separator={active_profile.thousands_separator!r}."
+        )
     eff_sign = amount_sign_override or active_profile.amount_sign
     eff_acct = default_account_override or active_profile.default_account
     eff_cur = default_currency_override or active_profile.default_currency
 
     inferred_order = None if eff_fmt is not None else _infer_date_order(rows)
+    default_dec: DecimalSeparator = "," if active_profile.thousands_separator == "." else "."
     resolved_sep: DecimalSeparator = (
         eff_dec
         if eff_dec is not None
@@ -686,7 +742,7 @@ def _load_with_profile(
                 rows,
                 thousands_separator=active_profile.thousands_separator,
             )
-            or "."
+            or default_dec
         )
     )
     seen_ids: dict[str, int] = {}
@@ -722,6 +778,10 @@ def load_csv_transactions(
     normalized_fmt = _validate_format_options(date_format, decimal_separator)
     raw_bytes = read_bounded_bytes(path)
     _enforce_line_cap(raw_bytes)
+    if profile is None and preset_name is not None and preset_name != "auto":
+        raise ConfigurationError(
+            f"preset_name={preset_name!r} requires profile=CsvProfile (or preset_name='auto')."
+        )
     if profile is not None or preset_name == "auto":
         return _load_with_profile(
             raw_bytes,
@@ -733,20 +793,31 @@ def load_csv_transactions(
             date_format_override=normalized_fmt,
             decimal_separator_override=decimal_separator,
         )
-    text = _decode_csv_bytes(raw_bytes, encoding="utf-8", strict=False).lstrip("\ufeff")
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        return []
+    text = _decode_csv_bytes(raw_bytes, encoding="utf-8", strict=True).lstrip("\ufeff")
     rows: list[tuple[int, dict[str, str]]] = []
-    for raw_row in reader:
-        normalized = {
-            k.lstrip("\ufeff").strip().lower().replace(" ", "_"): (v if v is not None else "")
-            for k, v in raw_row.items()
-            if k is not None
-        }
-        if not any(v.strip() for v in normalized.values()):
-            continue
-        rows.append((reader.line_num, normalized))
+    try:
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        if not reader.fieldnames:
+            return []
+        norm_names = [
+            f.lstrip("\ufeff").strip().lower().replace(" ", "_") for f in reader.fieldnames
+        ]
+        dups = sorted({n for n in norm_names if n and norm_names.count(n) > 1})
+        if dups:
+            raise ConfigurationError(
+                f"CSV header contains duplicate column(s) {dups}; use --csv-preset or csv_profiles."
+            )
+        for raw_row in reader:
+            normalized = {
+                k.lstrip("\ufeff").strip().lower().replace(" ", "_"): (v if v is not None else "")
+                for k, v in raw_row.items()
+                if k is not None
+            }
+            if not any(v.strip() for v in normalized.values()):
+                continue
+            rows.append((reader.line_num, normalized))
+    except csv.Error as exc:
+        raise ConfigurationError(f"Malformed CSV input: {exc}") from exc
     if not rows:
         return []
     inferred_order = None if normalized_fmt is not None else _infer_date_order(rows)
@@ -790,6 +861,15 @@ class CsvAdapter:
         preset_name: str | None = None,
     ) -> None:
         normalized_fmt = _validate_format_options(date_format, decimal_separator)
+        if (
+            profile is not None
+            and decimal_separator is not None
+            and profile.thousands_separator == decimal_separator
+        ):
+            raise ConfigurationError(
+                f"CSV profile decimal_separator={decimal_separator!r} conflicts with "
+                f"thousands_separator={profile.thousands_separator!r}."
+            )
         self.path = path
         self.amount_sign = amount_sign
         self.default_account = default_account

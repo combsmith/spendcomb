@@ -82,7 +82,7 @@ def load_transactions_bundle(
     """Load transactions plus optional removed_ids for single-pass reconciliation."""
     cfg = config or SpendCombConfig()
     resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
-    if cfg.csv_preset and resolved_fmt != "csv":
+    if cfg.csv_preset is not None and resolved_fmt != "csv":
         raise ConfigurationError(
             f"--csv-preset is only valid for CSV inputs, got format {resolved_fmt!r}"
         )
@@ -101,7 +101,7 @@ def load_transactions_bundle(
                 load_csv_transactions(path, preset_name="auto", amount_sign=sign_override),
                 frozenset(),
             )
-        if cfg.csv_preset:
+        if cfg.csv_preset is not None:
             profile = resolve_csv_profile(cfg.csv_preset, cfg.csv_profiles)
             return (
                 resolved_fmt,

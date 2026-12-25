@@ -229,7 +229,7 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
-        if cfg.csv_preset:
+        if cfg.csv_preset is not None:
             raise ConfigurationError("--csv-preset cannot be used with --sandbox")
         txs, store, default_as_of = sandbox_dataset()
         if state_path is not None:
@@ -241,7 +241,7 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     raw_target = str(args.target)
     removed_ids: frozenset[str] = frozenset()
     if raw_target.lower().startswith(("https://", "http://")):
-        if cfg.csv_preset:
+        if cfg.csv_preset is not None:
             raise ConfigurationError("--csv-preset is only valid for CSV inputs")
         if args.fmt not in ("auto", "simplefin"):
             raise ConfigurationError("URL targets are only supported for --format simplefin")
