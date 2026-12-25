@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import hashlib
 import json
+import os
 import shutil
 import subprocess
 from decimal import Decimal
@@ -156,10 +157,12 @@ def load_hledger_transactions(path: Path) -> list[Transaction]:
         raise ConfigurationError(
             "hledger binary not found; export JSON with `hledger print -O json` first"
         )
+    # Pass the journal via LEDGER_FILE so no user-derived value is part of argv.
     resolved = checked
     try:
         res = subprocess.run(  # noqa: S603
-            [binary, f"--file={resolved}", "print", "-O", "json"],
+            [binary, "print", "-O", "json"],
+            env={**os.environ, "LEDGER_FILE": str(resolved)},
             capture_output=True,
             text=False,
             timeout=30,

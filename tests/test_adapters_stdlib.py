@@ -711,7 +711,7 @@ def test_pr3_review_fixes_pagination_sgml_eof_query_and_hledger_args(tmp_path: P
         == "https://bridge.example/simplefin/accounts?start-date=123"
     )
 
-    # 4. hledger rejects traversal and passes --file=<resolved>.
+    # 4. hledger rejects traversal and passes LEDGER_FILE=<resolved> via env.
     with pytest.raises(ConfigurationError, match="Unsafe hledger path"):
         load_hledger_transactions(Path("../escape.journal"))
     journal = tmp_path / "ok.journal"
@@ -722,8 +722,8 @@ def test_pr3_review_fixes_pagination_sgml_eof_query_and_hledger_args(tmp_path: P
     ):
         run_mock.return_value.stdout = "[]"
         assert load_hledger_transactions(journal) == []
-        called_args = run_mock.call_args.args[0]
-        assert called_args[1] == f"--file={journal.resolve()}"
+        assert run_mock.call_args.args[0] == ["/usr/bin/hledger", "print", "-O", "json"]
+        assert run_mock.call_args.kwargs["env"]["LEDGER_FILE"] == str(journal.resolve())
 
 
 def test_cubic_regressions_across_adapters(tmp_path: Path) -> None:
