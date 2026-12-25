@@ -172,7 +172,9 @@ def build_parser() -> argparse.ArgumentParser:
 def _is_darwin_system_symlink(cur: Path) -> bool:
     if sys.platform != "darwin" or len(cur.parts) != 2 or not os.path.islink(cur):
         return False
-    return os.readlink(cur).lstrip("/") == f"private{cur}"
+    # macOS ships top-level aliases (etc, var, tmp) that point into the "private" volume root.
+    target = Path(os.path.realpath(cur))
+    return target.parts[1:2] == ("private",) and target.parts[2:] == cur.parts[1:]
 
 
 def _sanitize_cli_path(raw: str | Path) -> Path:
