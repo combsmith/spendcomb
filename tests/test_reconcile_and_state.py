@@ -10,10 +10,14 @@ from pathlib import Path
 import pytest
 
 from spendcomb.config import load_config
-from spendcomb.exceptions import ConfigurationError
+from spendcomb.exceptions import (
+    AmbiguousTransactionError,
+    ConfigurationError,
+    TransactionNotFoundError,
+)
 from spendcomb.models import SubscriptionRule, Transaction
 from spendcomb.normalize import normalize_merchant, reconcile_transactions
-from spendcomb.state import StateStore, tx_fingerprint
+from spendcomb.state import StateStore, resolve_target_transaction, tx_fingerprint
 
 
 def test_transaction_rejects_float_and_non_finite() -> None:
@@ -607,3 +611,98 @@ def test_fuzzy_match_pending_ambiguous_date_order_deterministic() -> None:
     assert r1.ambiguities[0].event_date == datetime.date(2026, 12, 3)
     assert r2.ambiguities[0].event_date == datetime.date(2026, 12, 3)
     assert r1.ambiguities[0].detail == r2.ambiguities[0].detail
+
+
+def test_resolve_target_transaction_all_branches() -> None:
+    d = datetime.date(2026, 11, 1)
+    t1 = Transaction(
+        "tx-1", d, " Liabilities:OldCard ", "AMZN*Shop", "order", Decimal("18.99"), "USD"
+    )
+    t2 = Transaction("tx-2", d, "Liabilities:Card", "StreamCo", "plan", Decimal("18.99"), "USD")
+    t3 = Transaction("tx-3", d, "Liabilities:Card", "StreamCo", "plan", Decimal("18.99"), "USD")
+    sub = SubscriptionRule(
+        slug="stream-alias",
+        merchant_match="streamco",
+        account="Liabilities:Card",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("18.99"),
+        status="canceled",
+        canceled_at=datetime.date(2026, 10, 1),
+    )
+    wrong_acct_sub = SubscriptionRule(
+        slug="wrong-acct",
+        merchant_match="streamco",
+        account="Liabilities:Other",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("18.99"),
+    )
+    wrong_cur_sub = SubscriptionRule(
+        slug="wrong-cur",
+        merchant_match="streamco",
+        account="Liabilities:Card",
+        currency="EUR",
+        cadence="monthly",
+        expected_amount=Decimal("18.99"),
+    )
+    wrong_pat_sub = SubscriptionRule(
+        slug="wrong-pat",
+        merchant_match="nomatch",
+        account="Liabilities:Card",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("18.99"),
+    )
+
+    # Exact tx_id wins even when duplicate charges share fingerprint
+    fp_exact, mkey_exact, tx_exact = resolve_target_transaction(
+        [t2, t3], tx_id="tx-3", supplied_fp=""
+    )
+    assert tx_exact.tx_id == "tx-3"
+    assert mkey_exact == "streamco"
+    assert fp_exact == tx_fingerprint("Liabilities:Card", "USD", d, Decimal("18.99"), "streamco")
+
+    # Canonical fingerprint + account_aliases (with whitespace clean_text) + merchant_aliases
+    aliased_fp = tx_fingerprint("Liabilities:Card", "USD", d, Decimal("18.99"), "amazon")
+    fp_a, mkey_a, tx_a = resolve_target_transaction(
+        [t1],
+        tx_id="stale",
+        supplied_fp=aliased_fp,
+        account_aliases={"Liabilities:OldCard": "Liabilities:Card"},
+        merchant_aliases={r"amzn\*shop": "amazon"},
+    )
+    assert (fp_a, mkey_a, tx_a.tx_id) == (aliased_fp, "amazon", "tx-1")
+
+    # dormant_account fallback matches when unique
+    dorm_fp = tx_fingerprint("Liabilities:Card", "USD", d, Decimal("18.99"), "dormant_account")
+    _, _, tx_dorm = resolve_target_transaction([t2], tx_id="stale", supplied_fp=dorm_fp)
+    assert tx_dorm.tx_id == "tx-2"
+
+    # SubscriptionRule.slug fallback matches only when account, currency, and pattern all match
+    sub_fp = tx_fingerprint("Liabilities:Card", "USD", d, Decimal("18.99"), "stream-alias")
+    _, mkey_sub, tx_sub = resolve_target_transaction(
+        [t2],
+        tx_id="stale",
+        supplied_fp=sub_fp,
+        subscriptions=(wrong_acct_sub, wrong_cur_sub, wrong_pat_sub, sub),
+    )
+    assert (mkey_sub, tx_sub.tx_id) == ("streamco", "tx-2")
+
+    for bad_slug in ("wrong-acct", "wrong-cur", "wrong-pat"):
+        bad_fp = tx_fingerprint("Liabilities:Card", "USD", d, Decimal("18.99"), bad_slug)
+        with pytest.raises(TransactionNotFoundError):
+            resolve_target_transaction(
+                [t2],
+                tx_id="stale",
+                supplied_fp=bad_fp,
+                subscriptions=(wrong_acct_sub, wrong_cur_sub, wrong_pat_sub),
+            )
+
+    # Ambiguous duplicate fingerprint raises AmbiguousTransactionError
+    with pytest.raises(AmbiguousTransactionError):
+        resolve_target_transaction([t2, t3], tx_id="stale", supplied_fp=fp_exact)
+
+    # Missing with empty supplied_fp raises TransactionNotFoundError
+    with pytest.raises(TransactionNotFoundError):
+        resolve_target_transaction([t2], tx_id="missing", supplied_fp="")

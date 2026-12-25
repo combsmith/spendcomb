@@ -4,22 +4,57 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import json
+import math
 import urllib.error
 import urllib.request
 from collections.abc import Sequence
+from typing import Any
 
 from spendcomb._safe_io import (
     build_safe_opener,
     read_bounded_response,
     resolve_pinned_address,
 )
-from spendcomb.exceptions import InputLimitError
+from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.models import Finding, SeverityType
 from spendcomb.state import tx_fingerprint
 from spendcomb.ui.html_report import DISCLAIMER
 
 _SEVERITY_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3}
+_TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError)
+
+
+def validate_notifier_timeout(timeout: float) -> float:
+    """Validate that a notifier request timeout is a finite positive number."""
+    if isinstance(timeout, bool):
+        raise ConfigurationError("Notifier timeout must be a finite positive number")
+    try:
+        val = float(timeout)
+    except (TypeError, ValueError) as exc:
+        raise ConfigurationError("Notifier timeout must be a finite positive number") from exc
+    if not math.isfinite(val) or val <= 0.0:
+        raise ConfigurationError("Notifier timeout must be a finite positive number")
+    return val
+
+
+def send_pinned_request(opener: Any, req: urllib.request.Request, *, timeout: float) -> int | None:
+    """Send a pinned HTTP request and return status; swallow post-status drain errors."""
+    status: int | None = None
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            status = int(getattr(resp, "status", resp.getcode()))
+            # Drain best-effort; oversized bodies or post-status disconnects must not
+            # discard a delivery that already succeeded (it would be resent).
+            try:
+                read_bounded_response(resp, limit=65536)
+            except (InputLimitError, *_TRANSPORT_ERRORS):
+                pass
+    except _TRANSPORT_ERRORS:
+        if status is None:
+            return None
+    return status
 
 
 def finding_fingerprint(finding: Finding) -> str:
@@ -49,7 +84,7 @@ def filter_new_findings(
         if _SEVERITY_RANK.get(finding.severity, 0) < floor:
             continue
         fp = finding_fingerprint(finding)
-        dedup_key = f"{fp}|{finding.tx_id}" if finding.tx_id else fp
+        dedup_key = f"{finding.rule_id}|{fp}|{finding.tx_id or ''}"
         if dedup_key in seen_fingerprints or dedup_key in batch_keys:
             continue
         batch_keys.add(dedup_key)
@@ -100,10 +135,10 @@ class WebhookNotifier:
         self.allow_local_targets = allow_local_targets
         self.min_severity = min_severity
         self._seen: set[str] = set() if seen_fingerprints is None else seen_fingerprints
-        self.timeout = timeout
+        self.timeout = validate_notifier_timeout(timeout)
 
     def notify(self, findings: Sequence[Finding]) -> int:
-        """POST unsent findings >= min_severity; record fingerprints only after 2xx."""
+        """POST unsent findings >= min_severity; record dedup keys only after 2xx."""
         batch = filter_new_findings(
             findings,
             min_severity=self.min_severity,
@@ -114,7 +149,7 @@ class WebhookNotifier:
         payload = {
             "disclaimer": DISCLAIMER,
             "count": len(batch),
-            "findings": [_serialize_finding(f, fp) for fp, f in batch],
+            "findings": [_serialize_finding(f, finding_fingerprint(f)) for _, f in batch],
         }
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
         headers = {"Content-Type": "application/json", "User-Agent": "SpendComb-Notifier/1.0"}
@@ -127,19 +162,9 @@ class WebhookNotifier:
         opener = build_safe_opener(
             allow_local_targets=self.allow_local_targets, pinned_address=pinned
         )
-        try:
-            with opener.open(req, timeout=self.timeout) as resp:
-                status = int(getattr(resp, "status", resp.getcode()))
-                # Drain best-effort; an oversized body must not discard a
-                # delivery that already succeeded (it would be resent).
-                try:
-                    read_bounded_response(resp, limit=65536)
-                except InputLimitError:
-                    pass
-        except (urllib.error.URLError, TimeoutError):
-            return 0
-        if 200 <= status < 300:
-            for fp, _ in batch:
-                self._seen.add(fp)
+        status = send_pinned_request(opener, req, timeout=self.timeout)
+        if status is not None and 200 <= status < 300:
+            for dedup_key, _ in batch:
+                self._seen.add(dedup_key)
             return len(batch)
         return 0

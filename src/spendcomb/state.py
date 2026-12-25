@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import datetime
 import hashlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
@@ -14,8 +14,20 @@ from typing import Any, cast
 import yaml
 
 from spendcomb._safe_io import PinnedDir, load_bounded_yaml
-from spendcomb.exceptions import ConfigurationError
-from spendcomb.models import CadenceType, SubscriptionRule, SubStatus, VerdictRecord, VerdictType
+from spendcomb.exceptions import (
+    AmbiguousTransactionError,
+    ConfigurationError,
+    TransactionNotFoundError,
+)
+from spendcomb.models import (
+    CadenceType,
+    SubscriptionRule,
+    SubStatus,
+    Transaction,
+    VerdictRecord,
+    VerdictType,
+)
+from spendcomb.normalize import merchant_pattern_matches, normalize_account, normalize_merchant
 from spendcomb.sanitizers import validate_iso_date
 
 
@@ -29,6 +41,54 @@ def tx_fingerprint(
     """Build deterministic SHA-256 fallback fingerprint for verdict matching."""
     raw = f"{account}|{currency.upper()}|{posted_date.isoformat()}|{amount}|{merchant_key}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def resolve_target_transaction(
+    transactions: Sequence[Transaction],
+    *,
+    tx_id: str,
+    supplied_fp: str = "",
+    account_aliases: dict[str, str] | None = None,
+    merchant_aliases: dict[str, str] | None = None,
+    subscriptions: Sequence[SubscriptionRule] = (),
+) -> tuple[str, str, Transaction]:
+    """Resolve exact tx_id first, else require an unambiguous finding fingerprint match."""
+    merch_map = merchant_aliases or {}
+    fp_matches: list[tuple[str, str, Transaction]] = []
+    for tx in transactions:
+        canonical_acct = normalize_account(tx.account, account_aliases)
+        canonical_mkey = normalize_merchant(tx.payee, tx.narration, merch_map)
+        canonical_fp = tx_fingerprint(
+            canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey
+        )
+        if tx.tx_id == tx_id:
+            return canonical_fp, canonical_mkey, tx
+        if not supplied_fp:
+            continue
+        candidates = {
+            canonical_fp,
+            tx_fingerprint(
+                canonical_acct, tx.currency, tx.posted_date, tx.amount, "dormant_account"
+            ),
+        }
+        for sub in subscriptions:
+            if (
+                sub.account == canonical_acct
+                and sub.currency == tx.currency
+                and merchant_pattern_matches(sub.merchant_match, canonical_mkey)
+            ):
+                candidates.add(
+                    tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, sub.slug)
+                )
+        if supplied_fp in candidates:
+            fp_matches.append((canonical_fp, canonical_mkey, tx))
+    if len(fp_matches) == 1:
+        return fp_matches[0]
+    if len(fp_matches) > 1:
+        raise AmbiguousTransactionError(
+            "Ambiguous transaction fingerprint matches multiple transactions"
+        )
+    raise TransactionNotFoundError("Transaction not found in target dataset")
 
 
 def _parse_date(val: Any) -> datetime.date | None:

@@ -160,20 +160,50 @@ def test_fava_extension_post_security_rejections(tmp_path: Path) -> None:
     resp_list = client.post(url, json=["bad"], headers={"X-SpendComb-CSRF": csrf})
     assert resp_list.status_code == 400
 
-    # 7. Read-only extension config -> 403
+    # 7. Read-only extension config -> 403 and no live CSRF token or dotfiles created
     ro_dir = tmp_path / "ro"
     ro_dir.mkdir()
     ro_app, ro_slug = _build_app(ro_dir, ext_cfg="{'state_path': 'state.yaml', 'read_only': True}")
     ro_client = ro_app.test_client()
-    ro_csrf = _extract_csrf(
-        ro_client.get(f"/{ro_slug}/extension/SpendCombExtension/").get_data(as_text=True)
-    )
+    ro_html = ro_client.get(f"/{ro_slug}/extension/SpendCombExtension/").get_data(as_text=True)
+    ro_match = re.search(r'data-csrf="([^"]*)"', ro_html)
+    assert ro_match is not None and ro_match.group(1) == ""
+    assert not (ro_dir / ".state.yaml.csrf").exists()
+    assert not (ro_dir / ".state.yaml.lock").exists()
     resp_ro = ro_client.post(
         f"/{ro_slug}/extension/SpendCombExtension/verdict",
         json={"tx_id": "tx-xss-1", "verdict": "legit"},
-        headers={"X-SpendComb-CSRF": ro_csrf},
+        headers={"X-SpendComb-CSRF": "ignored"},
     )
     assert resp_ro.status_code == 403
+
+    # 8. Flask READ_ONLY on an unwritable 0o500 directory creates no dotfiles
+    mount_dir = tmp_path / "ro_mount"
+    mount_dir.mkdir()
+    mount_bean = mount_dir / "main.bean"
+    mount_bean.write_text(
+        _LEDGER_TEMPLATE.format(ext_cfg="{'state_path': 'state.yaml'}"), encoding="utf-8"
+    )
+    mount_dir.chmod(0o500)
+    try:
+        mount_app = create_app([mount_bean], load=True)
+        mount_app.config["TESTING"] = True
+        mount_app.config["READ_ONLY"] = True
+        mount_client = mount_app.test_client()
+        mount_root = mount_client.get("/", follow_redirects=False)
+        mount_slug = (
+            mount_root.headers["Location"].strip("/").split("/")[0]
+            if mount_root.status_code == 302
+            else "spendcomb-test"
+        )
+        mount_html = mount_client.get(f"/{mount_slug}/extension/SpendCombExtension/").get_data(
+            as_text=True
+        )
+        assert 'data-csrf=""' in mount_html
+        assert not (mount_dir / ".state.yaml.csrf").exists()
+        assert not (mount_dir / ".state.yaml.lock").exists()
+    finally:
+        mount_dir.chmod(0o700)
 
 
 def test_fava_extension_env_read_only_and_active_only_override(
@@ -193,13 +223,12 @@ def test_fava_extension_env_read_only_and_active_only_override(
     assert scan_active.get_json()["subscriptions"] == []
 
     monkeypatch.setenv("SPENDCOMB_READ_ONLY", "1")
-    csrf = _extract_csrf(
-        client.get(f"/{slug}/extension/SpendCombExtension/").get_data(as_text=True)
-    )
+    html = client.get(f"/{slug}/extension/SpendCombExtension/").get_data(as_text=True)
+    assert 'data-csrf=""' in html
     resp = client.post(
         f"/{slug}/extension/SpendCombExtension/verdict",
         json={"tx_id": "tx-xss-1", "verdict": "legit"},
-        headers={"X-SpendComb-CSRF": csrf},
+        headers={"X-SpendComb-CSRF": "ignored"},
     )
     assert resp.status_code == 403
 
@@ -418,3 +447,228 @@ def test_fava_extension_helpers_reject_bad_inputs(tmp_path: Path) -> None:
         _parse_decimal("NaN", "expected_amount")
     with pytest.raises(ConfigurationError):
         _parse_decimal("abc", "expected_amount")
+
+
+def test_fava_issue54_hardening_regressions(tmp_path: Path) -> None:
+    from spendcomb.models import SubscriptionRule
+
+    ledger_text = """option "title" "SpendComb Issue54"
+option "operating_currency" "USD"
+
+2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'state.yaml'}"
+
+2026-01-01 open Liabilities:Card USD
+2026-01-01 open Liabilities:Dormant USD
+2026-01-01 open Expenses:Shopping USD
+2026-01-01 open Expenses:Software USD
+
+2026-06-01 * "DupShop" "Identical charge A"
+  Expenses:Shopping      42.00 USD
+  Liabilities:Card      -42.00 USD
+
+2026-06-01 * "DupShop" "Identical charge B"
+  Expenses:Shopping      42.00 USD
+  Liabilities:Card      -42.00 USD
+
+2026-01-10 * "QuietVendor" "Old charge"
+  Expenses:Shopping      10.00 USD
+  Liabilities:Dormant   -10.00 USD
+
+2026-10-15 * "WakeVendor" "After dormancy"
+  Expenses:Shopping      25.00 USD
+  Liabilities:Dormant   -25.00 USD
+
+2026-11-01 * "StreamCo" "Post-cancel charge"
+  Expenses:Software      18.99 USD
+  Liabilities:Card      -18.99 USD
+"""
+    bean = tmp_path / "main.bean"
+    bean.write_text(ledger_text, encoding="utf-8")
+    app = create_app([bean], load=True)
+    app.config["TESTING"] = True
+    client = app.test_client()
+    root_resp = client.get("/", follow_redirects=False)
+    slug = (
+        root_resp.headers["Location"].strip("/").split("/")[0]
+        if root_resp.status_code == 302
+        else "spendcomb-issue54"
+    )
+
+    # 1. GET /scan omits full host state_path and exposes state_name
+    scan_json = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10").get_json()
+    assert "state_path" not in scan_json
+    assert scan_json["state_name"] == "state.yaml"
+
+    csrf = _extract_csrf(
+        client.get(f"/{slug}/extension/SpendCombExtension/?as_of=2026-11-10").get_data(as_text=True)
+    )
+    headers = {"X-SpendComb-CSRF": csrf}
+
+    # 2. Whitespace-only due_by is rejected with 400
+    bad_due = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "streamco",
+            "account": "Liabilities:Card",
+            "currency": "USD",
+            "expected_amount": "18.99",
+            "due_by": "   ",
+        },
+        headers=headers,
+    )
+    assert bad_due.status_code == 400
+
+    # 3. Unknown tx_id -> 404 and does not create state.yaml
+    missing = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": "nonexistent-id", "verdict": "legit"},
+        headers=headers,
+    )
+    assert missing.status_code == 404
+    assert not (tmp_path / "state.yaml").exists()
+
+    # 4. Ambiguous stale tx_id + duplicate fingerprint -> 409 and no state.yaml write
+    dup_fp = tx_fingerprint(
+        "Liabilities:Card", "USD", datetime.date(2026, 6, 1), Decimal("42.00"), "dupshop"
+    )
+    amb = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": "stale-dup-id", "fingerprint": dup_fp, "verdict": "legit"},
+        headers=headers,
+    )
+    assert amb.status_code == 409
+    assert not (tmp_path / "state.yaml").exists()
+
+    # 5. Stale tx_id recovers for dormant_account (merchant_key=None) and zombie_renewal slug alias
+    seed = StateStore(
+        subscriptions={
+            "old-stream-alias": SubscriptionRule(
+                slug="old-stream-alias",
+                merchant_match="streamco",
+                account="Liabilities:Card",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("18.99"),
+                status="canceled",
+                canceled_at=datetime.date(2026, 10, 1),
+            )
+        }
+    )
+    seed.save(tmp_path / "state.yaml")
+    scan2 = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10").get_json()
+    dormant_f = next(f for f in scan2["findings"] if f["rule_id"] == "dormant_account")
+    zombie_f = next(f for f in scan2["findings"] if f["rule_id"] == "zombie_renewal")
+
+    r_dorm = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={
+            "tx_id": "stale-dormant-id",
+            "fingerprint": dormant_f["fingerprint"],
+            "verdict": "legit",
+            "reviewed_at": "2026-11-10",
+        },
+        headers=headers,
+    )
+    assert r_dorm.status_code == 200
+    assert r_dorm.get_json()["tx_id"] == dormant_f["tx_id"]
+
+    r_zomb = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={
+            "tx_id": "stale-zombie-id",
+            "fingerprint": zombie_f["fingerprint"],
+            "verdict": "ignore",
+            "reviewed_at": "2026-11-10",
+        },
+        headers=headers,
+    )
+    assert r_zomb.status_code == 200
+    # Prior dormant verdict inserted metadata above StreamCo, shifting its line-hashed tx_id.
+    shifted_zomb_id = r_zomb.get_json()["tx_id"]
+    assert shifted_zomb_id != zombie_f["tx_id"]
+
+    store_after = StateStore.load(tmp_path / "state.yaml")
+    assert store_after.verdicts[shifted_zomb_id].fingerprint == tx_fingerprint(
+        "Liabilities:Card", "USD", datetime.date(2026, 11, 1), Decimal("18.99"), "streamco"
+    )
+    scan3 = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-11-10").get_json()
+    assert not any(f["rule_id"] in ("dormant_account", "zombie_renewal") for f in scan3["findings"])
+
+    # 6. JS client guards non-JSON responses and disables controls across root until reload
+    js_src = (
+        Path(__file__).resolve().parent.parent
+        / "src"
+        / "spendcomb"
+        / "fava"
+        / "SpendCombExtension.js"
+    ).read_text(encoding="utf-8")
+    assert "try {" in js_src and "resp.json()" in js_src
+    assert "let reloading = false;" in js_src
+    assert "if (!reloading)" in js_src
+    assert "button[data-refund-clear]" in js_src
+
+    # 7. Non-string / null tx_id -> 400 (not 404)
+    null_tx = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": None, "verdict": "legit"},
+        headers=headers,
+    )
+    assert null_tx.status_code == 400
+
+    # 8. Cancel verdict with caller-supplied rule slug merchant_key still matches canonical sub
+    cancel_dir = tmp_path / "cancel_alias"
+    cancel_dir.mkdir()
+    c_bean = cancel_dir / "main.bean"
+    c_bean.write_text(
+        """option "title" "Cancel Alias"
+option "operating_currency" "USD"
+2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'state.yaml'}"
+2026-01-01 open Liabilities:Card USD
+2026-01-01 open Expenses:Software USD
+2026-11-01 * "StreamCo" "Renewal"
+  spendcomb_id: "tx-stream-1"
+  Expenses:Software  18.99 USD
+  Liabilities:Card  -18.99 USD
+""",
+        encoding="utf-8",
+    )
+    StateStore(
+        subscriptions={
+            "stream-alias": SubscriptionRule(
+                slug="stream-alias",
+                merchant_match="streamco",
+                account="Liabilities:Card",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("18.99"),
+                status="cancel_pending",
+            )
+        }
+    ).save(cancel_dir / "state.yaml")
+    c_app = create_app([c_bean], load=True)
+    c_app.config["TESTING"] = True
+    c_client = c_app.test_client()
+    c_root = c_client.get("/", follow_redirects=False)
+    c_slug = (
+        c_root.headers["Location"].strip("/").split("/")[0]
+        if c_root.status_code == 302
+        else "cancel-alias"
+    )
+    c_csrf = _extract_csrf(
+        c_client.get(f"/{c_slug}/extension/SpendCombExtension/").get_data(as_text=True)
+    )
+    r_cancel = c_client.post(
+        f"/{c_slug}/extension/SpendCombExtension/verdict",
+        json={
+            "tx_id": "tx-stream-1",
+            "verdict": "cancel",
+            "merchant_key": "stream-alias",
+            "reviewed_at": "2026-11-10",
+        },
+        headers={"X-SpendComb-CSRF": c_csrf},
+    )
+    assert r_cancel.status_code == 200
+    c_store = StateStore.load(cancel_dir / "state.yaml")
+    assert c_store.subscriptions["stream-alias"].status == "canceled"
+    assert c_store.verdicts["tx-stream-1"].merchant_key == "streamco"

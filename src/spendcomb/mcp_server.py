@@ -16,18 +16,23 @@ from pathlib import Path
 from typing import Any, cast
 
 from spendcomb import __version__
-from spendcomb._safe_io import PinnedDir
+from spendcomb._safe_io import PinnedDir, read_bounded_bytes
 from spendcomb.adapters import BeancountAdapter, load_transactions_bundle
 from spendcomb.cli import _sanitize_cli_path
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.detectors.creep import _merchant_matches
 from spendcomb.engine import run_scan
-from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, SpendCombError
+from spendcomb.exceptions import (
+    AmbiguousTransactionError,
+    ConfigurationError,
+    LedgerRollbackError,
+    SpendCombError,
+    TransactionNotFoundError,
+)
 from spendcomb.models import ScanResult, Transaction, VerdictType
-from spendcomb.normalize import normalize_merchant
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import validate_iso_date
-from spendcomb.state import StateStore, tx_fingerprint
+from spendcomb.state import StateStore, resolve_target_transaction
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,10 @@ _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
 def _env_read_only() -> bool:
     return os.environ.get("SPENDCOMB_READ_ONLY", "").strip().lower() in ("1", "true", "yes")
+
+
+def _env_sandbox() -> bool:
+    return os.environ.get("SPENDCOMB_SANDBOX", "").strip().lower() in ("1", "true", "yes")
 
 
 @contextmanager
@@ -91,36 +100,6 @@ def _import_mcp_server_class() -> Any:
         raise ConfigurationError(
             "MCP extra not installed. Install with: pip install 'spendcomb[mcp]'"
         ) from exc
-
-
-def _matches_tx_fingerprint(
-    tx: Transaction,
-    target_fp: str,
-    cfg: SpendCombConfig,
-) -> tuple[bool, str, str]:
-    canonical_acct = cfg.account_aliases.get(tx.account, tx.account)
-    canonical_mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
-    fp = tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey)
-    return fp == target_fp, fp, canonical_mkey
-
-
-def _resolve_tx_context(
-    transactions: Sequence[Transaction],
-    tx_id: str,
-    supplied_fp: str,
-    cfg: SpendCombConfig,
-    supplied_mkey: str | None,
-) -> tuple[str, str | None, Transaction]:
-    fp_match: tuple[str, str | None, Transaction] | None = None
-    for tx in transactions:
-        matched, fp, canonical_mkey = _matches_tx_fingerprint(tx, supplied_fp, cfg)
-        if tx.tx_id == tx_id:
-            return fp, supplied_mkey or canonical_mkey, tx
-        if supplied_fp and fp_match is None and matched:
-            fp_match = (fp, supplied_mkey or canonical_mkey, tx)
-    if fp_match is not None:
-        return fp_match
-    raise ConfigurationError("Transaction not found in target dataset")
 
 
 def _match_sub_slug(
@@ -238,40 +217,52 @@ def _persist_verdict(
         if reviewed_at_raw
         else datetime.date.today()
     )
-    txs, default_store, cfg, _, _ = _load_runtime_data(
-        sandbox=sandbox,
-        target_path=target_path,
-        fmt=fmt,
-        config_path=config_path,
-        state_path=state_path,
-        as_of=None,
+    fmt_lower = fmt.lower()
+    will_write_bean = (
+        not sandbox
+        and target_path is not None
+        and (
+            fmt_lower == "beancount"
+            or (fmt_lower == "auto" and target_path.suffix.lower() in (".bean", ".beancount"))
+        )
     )
-    fp, resolved_mkey, matched_tx = _resolve_tx_context(
-        txs, tx_id, fingerprint.strip(), cfg, merchant_key
-    )
-    effective_tx_id = matched_tx.tx_id
     with _state_lock(state_path):
-        prior_state_bytes: bytes | None = state_path.read_bytes() if state_path.exists() else None
-        store = StateStore.load(state_path) if state_path.exists() else default_store
+        prior_state_bytes: bytes | None = (
+            read_bounded_bytes(state_path) if will_write_bean and state_path.exists() else None
+        )
+        txs, store, cfg, _, removed_ids = _load_runtime_data(
+            sandbox=sandbox,
+            target_path=target_path,
+            fmt=fmt,
+            config_path=config_path,
+            state_path=state_path,
+            as_of=None,
+        )
+        live_txs = [tx for tx in txs if tx.tx_id not in removed_ids]
+        fp, canonical_mkey, matched_tx = resolve_target_transaction(
+            live_txs,
+            tx_id=tx_id,
+            supplied_fp=fingerprint.strip(),
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+            subscriptions=tuple(store.subscriptions.values()),
+        )
+        effective_tx_id = matched_tx.tx_id
         slug = subscription_slug
         if verdict == "cancel" and not slug:
-            slug = _match_sub_slug(store, matched_tx, resolved_mkey, cfg.account_aliases)
+            slug = _match_sub_slug(store, matched_tx, canonical_mkey, cfg.account_aliases)
         rec = store.record_verdict(
             tx_id=effective_tx_id,
             fingerprint=fp,
             verdict=cast(VerdictType, verdict),
             reviewed_at=reviewed_at,
-            merchant_key=resolved_mkey,
+            merchant_key=canonical_mkey,
             subscription_slug=slug,
             note=note,
         )
         store.save(state_path)
         bean_updated = False
-        if (
-            not sandbox
-            and target_path is not None
-            and target_path.suffix.lower() in (".bean", ".beancount")
-        ):
+        if will_write_bean and target_path is not None:
             adapter = BeancountAdapter(
                 target_path,
                 flag_transactions=cfg.flag_transactions,
@@ -280,7 +271,7 @@ def _persist_verdict(
             )
             try:
                 bean_updated = adapter.apply_verdict(rec, write=True)
-            except Exception:
+            except BaseException:
                 _restore_mcp_state(state_path, prior_state_bytes)
                 raise
     return {
@@ -293,7 +284,9 @@ def _persist_verdict(
 
 
 def _verdict_error_message(exc: ConfigurationError) -> str:
-    if "Transaction not found" in str(exc):
+    if isinstance(exc, AmbiguousTransactionError):
+        return "Ambiguous transaction fingerprint"
+    if isinstance(exc, TransactionNotFoundError):
         return "Transaction not found in target dataset"
     return "Invalid verdict request"
 
@@ -365,6 +358,7 @@ def create_mcp_server(
     """Create a SpendComb MCP server pinned to startup-validated filesystem paths."""
     if fmt.lower() not in _VALID_FORMATS:
         raise ConfigurationError(f"Unsupported adapter format: {fmt!r}")
+    effective_sandbox = sandbox or _env_sandbox()
     server_cls = _import_mcp_server_class()
     server = server_cls(
         name="spendcomb",
@@ -385,7 +379,7 @@ def create_mcp_server(
         """Run a read-only SpendComb scan and return summary metrics and counts."""
         data = _run_scan_payload(
             tool_name="scan_summary",
-            sandbox=sandbox,
+            sandbox=effective_sandbox,
             target_path=pinned_target,
             fmt=fmt,
             config_path=pinned_config,
@@ -415,7 +409,7 @@ def create_mcp_server(
         """Return detected recurring subscriptions and annualized run-rates."""
         data = _run_scan_payload(
             tool_name="list_subscriptions",
-            sandbox=sandbox,
+            sandbox=effective_sandbox,
             target_path=pinned_target,
             fmt=fmt,
             config_path=pinned_config,
@@ -440,7 +434,7 @@ def create_mcp_server(
             return {"ok": False, "error": "Invalid severity level", "disclaimer": DISCLAIMER}
         data = _run_scan_payload(
             tool_name="list_anomalies",
-            sandbox=sandbox,
+            sandbox=effective_sandbox,
             target_path=pinned_target,
             fmt=fmt,
             config_path=pinned_config,
@@ -458,7 +452,7 @@ def create_mcp_server(
         """Return overdue refund expectations from tracked canceled subscriptions."""
         data = _run_scan_payload(
             tool_name="verify_refunds",
-            sandbox=sandbox,
+            sandbox=effective_sandbox,
             target_path=pinned_target,
             fmt=fmt,
             config_path=pinned_config,
@@ -496,7 +490,7 @@ def create_mcp_server(
                 subscription_slug=subscription_slug,
                 merchant_key=merchant_key,
                 reviewed_at_raw=reviewed_at,
-                sandbox=sandbox,
+                sandbox=effective_sandbox,
                 target_path=pinned_target,
                 fmt=fmt,
                 config_path=pinned_config,

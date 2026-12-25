@@ -21,16 +21,38 @@ async function postJson(root, endpoint, body) {
     },
     body: JSON.stringify(body),
   });
-  const data = await resp.json();
-  if (!resp.ok || !data.ok) {
-    throw new Error(data.error || "HTTP " + resp.status);
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (_err) {
+    data = null;
+  }
+  if (!resp.ok || !data || !data.ok) {
+    throw new Error((data && data.error) || "HTTP " + resp.status);
   }
   return data;
+}
+
+function allMutatingControls(root) {
+  return Array.from(
+    root.querySelectorAll(
+      "button[data-verdict], button[data-refund-clear], #spendcomb-refund-form button[type='submit']"
+    )
+  );
+}
+
+function setDisabled(buttons, disabled) {
+  buttons.forEach(function (el) {
+    el.disabled = disabled;
+  });
 }
 
 function bindVerdictButtons(root) {
   root.querySelectorAll("button[data-verdict]").forEach(function (btn) {
     btn.addEventListener("click", async function () {
+      const controls = allMutatingControls(root);
+      let reloading = false;
+      setDisabled(controls, true);
       try {
         const payload = {
           tx_id: btn.dataset.txId,
@@ -52,9 +74,14 @@ function bindVerdictButtons(root) {
         } catch (_err) {
           // Ignore storage restrictions
         }
+        reloading = true;
         window.location.reload();
       } catch (err) {
         showStatus(root, "Error: " + err.message);
+      } finally {
+        if (!reloading) {
+          setDisabled(controls, false);
+        }
       }
     });
   });
@@ -63,13 +90,21 @@ function bindVerdictButtons(root) {
 function bindRefundControls(root) {
   root.querySelectorAll("button[data-refund-clear]").forEach(function (btn) {
     btn.addEventListener("click", async function () {
+      const controls = allMutatingControls(root);
+      let reloading = false;
+      setDisabled(controls, true);
       try {
         const slug = btn.dataset.refundClear;
         await postJson(root, "refund", { action: "clear", slug: slug });
         showStatus(root, "Cleared refund expectation for " + slug + ".");
+        reloading = true;
         window.location.reload();
       } catch (err) {
         showStatus(root, "Error: " + err.message);
+      } finally {
+        if (!reloading) {
+          setDisabled(controls, false);
+        }
       }
     });
   });
@@ -80,6 +115,9 @@ function bindRefundControls(root) {
   }
   form.addEventListener("submit", async function (ev) {
     ev.preventDefault();
+    const controls = allMutatingControls(root);
+    let reloading = false;
+    setDisabled(controls, true);
     const formData = new FormData(form);
     try {
       const payload = {
@@ -93,9 +131,14 @@ function bindRefundControls(root) {
       };
       await postJson(root, "refund", payload);
       showStatus(root, "Saved expected refund for " + payload.slug + ".");
+      reloading = true;
       window.location.reload();
     } catch (err) {
       showStatus(root, "Error: " + err.message);
+    } finally {
+      if (!reloading) {
+        setDisabled(controls, false);
+      }
     }
   });
 }

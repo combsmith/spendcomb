@@ -4,18 +4,20 @@ from __future__ import annotations
 
 import json
 import re
-import urllib.error
 import urllib.request
 from collections.abc import Sequence
 
 from spendcomb._safe_io import (
     build_safe_opener,
-    read_bounded_response,
     resolve_pinned_address,
 )
-from spendcomb.exceptions import ConfigurationError, InputLimitError
+from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Finding, SeverityType
-from spendcomb.notifiers.webhook import filter_new_findings
+from spendcomb.notifiers.webhook import (
+    filter_new_findings,
+    send_pinned_request,
+    validate_notifier_timeout,
+)
 from spendcomb.sanitizers import terminal_safe_text
 from spendcomb.ui.html_report import DISCLAIMER
 
@@ -56,7 +58,7 @@ class HomeAssistantNotifier:
         self.allow_local_targets = allow_local_targets
         self.min_severity = min_severity
         self._seen: set[str] = set() if seen_fingerprints is None else seen_fingerprints
-        self.timeout = timeout
+        self.timeout = validate_notifier_timeout(timeout)
 
     def _service_url(self) -> str:
         if self.service == "persistent_notification":
@@ -104,19 +106,9 @@ class HomeAssistantNotifier:
             allow_local_targets=self.allow_local_targets,
             pinned_address=pinned,
         )
-        try:
-            with opener.open(req, timeout=self.timeout) as resp:
-                status = int(getattr(resp, "status", resp.getcode()))
-                # Drain best-effort; an oversized body must not discard a
-                # delivery that already succeeded (it would be resent).
-                try:
-                    read_bounded_response(resp, limit=65536)
-                except InputLimitError:
-                    pass
-        except (urllib.error.URLError, TimeoutError):
-            return 0
-        if 200 <= status < 300:
-            for fp, _ in batch:
-                self._seen.add(fp)
+        status = send_pinned_request(opener, req, timeout=self.timeout)
+        if status is not None and 200 <= status < 300:
+            for dedup_key, _ in batch:
+                self._seen.add(dedup_key)
             return len(batch)
         return 0

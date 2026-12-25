@@ -230,3 +230,211 @@ def test_ml_detector_real_sklearn_scipy_ecod() -> None:
         model_factory=lambda c: IsolationForest(contamination=c, random_state=42),
     )
     assert any(f.tx_id == "tx-spike" for f in iso_findings)
+
+
+def test_ml_issue54_baseline_and_non_finite_scores() -> None:
+    base = datetime.date(2026, 1, 1)
+    # Normal baseline at CloudHost ($25) + 6 prior confirmed-fraud spikes ($500)
+    # Without verdict filtering, merchant median would be $500 and suppress new-spike ($400).
+    txs: list[Transaction] = [
+        Transaction(
+            tx_id=f"legit-{i}",
+            posted_date=base + datetime.timedelta(days=i * 7),
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="Monthly",
+            amount=Decimal("25.00"),
+            currency="USD",
+        )
+        for i in range(5)
+    ]
+    for i in range(6):
+        txs.append(
+            Transaction(
+                tx_id=f"prior-fraud-{i}",
+                posted_date=base + datetime.timedelta(days=(5 + i) * 7),
+                account="Liabilities:Card",
+                payee="CloudHost",
+                narration="Prior fraud",
+                amount=Decimal("500.00"),
+                currency="USD",
+                verdict="fraud",
+            )
+        )
+    # Subsequent spike ($400 < $500) must NOT be suppressed by fraud charges poisoning median
+    txs.append(
+        Transaction(
+            tx_id="new-spike",
+            posted_date=base + datetime.timedelta(days=90),
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="New fraud",
+            amount=Decimal("400.00"),
+            currency="USD",
+        )
+    )
+    # Two equal anomalous charges at a brand-new merchant must NOT self-suppress
+    for i in range(2):
+        txs.append(
+            Transaction(
+                tx_id=f"new-merch-{i}",
+                posted_date=base + datetime.timedelta(days=80 + i),
+                account="Liabilities:Card",
+                payee="OneOffShop",
+                narration="High charge",
+                amount=Decimal("999.00"),
+                currency="USD",
+            )
+        )
+
+    class _FlagAllECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _FlagAllECOD:
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [0.9] * len(rows)
+            return self
+
+    findings = detect_ml_outliers(txs, min_samples=5, model_factory=_FlagAllECOD)
+    flagged_ids = {f.tx_id for f in findings}
+    assert "new-spike" in flagged_ids
+    assert "new-merch-0" in flagged_ids
+    assert "new-merch-1" in flagged_ids
+
+    # Non-finite scores (NaN / Inf) from custom model_factory are skipped safely
+    class _NonFiniteECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _NonFiniteECOD:
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [
+                float("nan") if i % 2 == 0 else float("inf") for i in range(len(rows))
+            ]
+            return self
+
+    assert detect_ml_outliers(txs, min_samples=5, model_factory=_NonFiniteECOD) == []
+
+
+def test_ml_issue54_review_regressions() -> None:
+    import math
+    import time
+
+    base = datetime.date(2026, 1, 1)
+    # 1. Non-baseline fraud burst gaps (1d) must NOT poison overall gap imputation (30.0d)
+    txs: list[Transaction] = [
+        Transaction(
+            tx_id="legit-a",
+            posted_date=base,
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="m1",
+            amount=Decimal("25.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="legit-b",
+            posted_date=base + datetime.timedelta(days=30),
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="m2",
+            amount=Decimal("25.00"),
+            currency="USD",
+        ),
+    ]
+    for i in range(5):
+        txs.append(
+            Transaction(
+                tx_id=f"fraud-burst-{i}",
+                posted_date=base + datetime.timedelta(days=31 + i),
+                account="Liabilities:Card",
+                payee="CloudHost",
+                narration="burst",
+                amount=Decimal("500.00"),
+                currency="USD",
+                verdict="fraud",
+            )
+        )
+    # Single-charge new merchant gets overall=30.0, fallback median=25.00, Decimal diff
+    txs.append(
+        Transaction(
+            tx_id="solo-new",
+            posted_date=base + datetime.timedelta(days=60),
+            account="Liabilities:Card",
+            payee="SoloShop",
+            narration="spike",
+            amount=Decimal("40.10"),
+            currency="USD",
+        )
+    )
+
+    captured_rows: list[list[float]] = []
+
+    class _CaptureECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _CaptureECOD:
+            captured_rows.extend(rows)
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [0.75] * len(rows)
+            return self
+
+    findings = detect_ml_outliers(txs, min_samples=3, model_factory=_CaptureECOD)
+    # solo-new is the last chronological tx
+    solo_row = captured_rows[-1]
+    assert solo_row[1] == pytest.approx(math.log1p(0.0))
+    assert solo_row[2] == pytest.approx(math.log1p(float(Decimal("40.10") - Decimal("25.00"))))
+    assert solo_row[3] == pytest.approx(30.0)
+    solo_f = next(f for f in findings if f.tx_id == "solo-new")
+    assert "currency baseline median 25.00" in solo_f.detail
+
+    # 2. All-fraud partition (baseline_all empty) works without crashing
+    all_fraud = [
+        Transaction(
+            tx_id=f"af-{i}",
+            posted_date=base + datetime.timedelta(days=i),
+            account="Liabilities:Card",
+            payee=f"Fraud{i}",
+            narration="f",
+            amount=Decimal("100.00"),
+            currency="USD",
+            verdict="fraud",
+        )
+        for i in range(4)
+    ]
+    assert len(detect_ml_outliers(all_fraud, min_samples=2, model_factory=_CaptureECOD)) == 4
+
+    # 3. Huge finite score (1e30) does not raise InvalidOperation in .quantize()
+    class _HugeScoreECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _HugeScoreECOD:
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [1e30] * len(rows)
+            return self
+
+    assert detect_ml_outliers(txs, min_samples=3, model_factory=_HugeScoreECOD) == []
+
+    # 4. O(n log n) pre-sorted leave-one-out median stays fast on 2,000 distinct merchants
+    many = [
+        Transaction(
+            tx_id=f"m-{i}",
+            posted_date=base + datetime.timedelta(days=i % 365),
+            account="Liabilities:Card",
+            payee=f"Merchant{i}",
+            narration="one-off",
+            amount=Decimal(f"{10 + (i % 50)}.00"),
+            currency="USD",
+        )
+        for i in range(2000)
+    ]
+    t0 = time.monotonic()
+    detect_ml_outliers(many, min_samples=10, model_factory=_FakeECOD)
+    assert time.monotonic() - t0 < 1.5
