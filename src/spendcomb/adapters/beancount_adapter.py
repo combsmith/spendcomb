@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from spendcomb._safe_io import PinnedDir, read_bounded_bytes
-from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, UnsafeEndpointError
+from spendcomb.exceptions import ConfigurationError, InputLimitError, LedgerRollbackError, UnsafeEndpointError
 from spendcomb.models import (
     SubscriptionSeries,
     Transaction,
@@ -54,7 +54,7 @@ def _import_beancount() -> tuple[Any, Any]:
 def _read_utf8_strict(path: Path) -> str:
     try:
         raw = read_bounded_bytes(path)
-    except OSError as exc:
+    except (OSError, InputLimitError) as exc:
         raise ConfigurationError(f"Unable to read Beancount ledger {path}: {exc}") from exc
     try:
         return raw.decode("utf-8")

@@ -123,6 +123,10 @@ def load_hledger_transactions(path: Path) -> list[Transaction]:
         raise ConfigurationError(f"Unsafe hledger path: {path!r}")
     if os.path.islink(path):
         raise ConfigurationError(f"Refusing symlink hledger path: {path}")
+    abs_path = Path(os.path.abspath(str(path)))
+    for parent in abs_path.parents:
+        if os.path.islink(parent):
+            raise ConfigurationError(f"Refusing symlink in parent directory: {parent}")
     resolved = path.resolve()
     if resolved.suffix.lower() == ".json":
         try:

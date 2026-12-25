@@ -127,6 +127,7 @@ def _read_sqlite(db_path: Path, currency: str) -> list[Transaction]:
             posted_date = _parse_actual_date(raw_date)
             # Actual stores integer minor units (negative = outflow).
             amount = -Decimal(int(raw_amount)) / Decimal(100)
+            cleared_int = int(cleared)
         except (ValueError, TypeError) as exc:
             raise ConfigurationError(f"Malformed Actual row {row_id!r}: {exc}") from exc
         payee = clean_text(str(payee_name))
@@ -140,7 +141,7 @@ def _read_sqlite(db_path: Path, currency: str) -> list[Transaction]:
                 narration=narration,
                 amount=amount.quantize(Decimal("0.01")),
                 currency=currency.upper(),
-                status="posted" if int(cleared) != 0 else "pending",
+                status="posted" if cleared_int != 0 else "pending",
                 adapter="actual",
             )
         )
