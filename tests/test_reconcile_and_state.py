@@ -53,29 +53,34 @@ def test_merchant_normalization_and_config(tmp_path: Path) -> None:
     assert load_config(None).flag_transactions is False
 
 
-def test_load_config_strict_bool_decimal_int_and_null_guards(tmp_path: Path) -> None:
-    for raw_yaml in (
-        'allow_local_targets: "false"\n',
-        'flag_transactions: "false"\n',
-        "price_hike_min_amount: .nan\n",
-        "price_hike_min_amount: .inf\n",
-        'price_hike_min_amount: "abc"\n',
-        "mad_min_history: true\n",
-        "lookback_days: true\n",
-        "mad_min_history: 0\n",
-        "mad_epsilon: 0\n",
-        "mad_z_threshold: -1\n",
-        "price_hike_min_amount: -1\n",
-        "trial_convert_min_days: 50\ntrial_convert_max_days: 10\n",
-        "account_aliases: [1]\n",
-        "account_aliases:\n  Assets:A: null\n",
-        "dormant_accounts:\n  - 123\n",
-    ):
-        bad = tmp_path / "bad_cfg.yaml"
-        bad.write_text(raw_yaml, encoding="utf-8")
-        with pytest.raises(ConfigurationError):
-            load_config(bad)
+_INVALID_CONFIG_YAML = (
+    'allow_local_targets: "false"\n',
+    'flag_transactions: "false"\n',
+    "price_hike_min_amount: .nan\n",
+    "price_hike_min_amount: .inf\n",
+    'price_hike_min_amount: "abc"\n',
+    "mad_min_history: true\n",
+    "lookback_days: true\n",
+    "mad_min_history: 0\n",
+    "mad_epsilon: 0\n",
+    "mad_z_threshold: -1\n",
+    "price_hike_min_amount: -1\n",
+    "trial_convert_min_days: 50\ntrial_convert_max_days: 10\n",
+    "account_aliases: [1]\n",
+    "account_aliases:\n  Assets:A: null\n",
+    "dormant_accounts:\n  - 123\n",
+)
 
+
+@pytest.mark.parametrize("raw_yaml", _INVALID_CONFIG_YAML)
+def test_load_config_rejects_invalid_values(tmp_path: Path, raw_yaml: str) -> None:
+    bad = tmp_path / "bad_cfg.yaml"
+    bad.write_text(raw_yaml, encoding="utf-8")
+    with pytest.raises(ConfigurationError):
+        load_config(bad)
+
+
+def test_load_config_null_defaults(tmp_path: Path) -> None:
     nulls = tmp_path / "null_cfg.yaml"
     nulls.write_text(
         "account_aliases: null\nmerchant_aliases: null\ndormant_accounts: null\n"

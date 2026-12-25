@@ -419,17 +419,20 @@ def _ensure_canceled_rule(
     matched_tx = None
     if safe_target is not None:
         _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
+        fp_match = None
         for tx in txs:
             acct = normalize_account(tx.account, cfg.account_aliases)
-            mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
             if tx.tx_id == args.tx_id:
+                # The transaction named by --tx-id is the annotated subject; it wins.
                 matched_tx = replace(tx, account=acct)
                 break
-            if args.fingerprint:
+            if args.fingerprint and fp_match is None:
+                mkey = normalize_merchant(tx.payee, tx.narration, cfg.merchant_aliases)
                 fp = tx_fingerprint(acct, tx.currency, tx.posted_date, tx.amount, mkey)
                 if fp == args.fingerprint:
-                    matched_tx = replace(tx, account=acct)
-                    break
+                    fp_match = replace(tx, account=acct)
+        if matched_tx is None:
+            matched_tx = fp_match
     if expected is None and matched_tx is not None and abs(matched_tx.amount) > Decimal("0"):
         expected = abs(matched_tx.amount)
     if expected is None:
