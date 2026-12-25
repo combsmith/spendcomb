@@ -26,8 +26,12 @@ repos:
         always_run: true
         stages: [commit-msg]
       - id: no-pii-pre-push
-        name: no-PII check (tracked repository)
-        entry: python3 scripts/check_no_pii.py
+        name: no-PII check (pushed commits and tip tree)
+        entry: >-
+          sh -c 'set -eu;
+          if [ -n "${PRE_COMMIT_FROM_REF:-}" ] && [ -n "${PRE_COMMIT_TO_REF:-}" ];
+          then python3 scripts/check_no_pii.py --commits "$PRE_COMMIT_FROM_REF..$PRE_COMMIT_TO_REF"; fi;
+          python3 scripts/check_no_pii.py --tree "${PRE_COMMIT_TO_REF:-HEAD}"'
         language: system
         pass_filenames: false
         always_run: true

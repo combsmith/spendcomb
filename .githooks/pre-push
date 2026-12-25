@@ -34,7 +34,9 @@ while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
   if [ "$has_remote" -eq 1 ]; then
     python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --commits "${remote_sha}..${commit_sha}"
   else
-    git -C "$repo_root" rev-list "$commit_sha" --not --remotes="$remote_name" \
+    # Capture rev-list first: a pipeline would mask its failure under `set -e`.
+    new_commits=$(git -C "$repo_root" rev-list "$commit_sha" --not --remotes="$remote_name")
+    printf '%s\n' "$new_commits" \
       | python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --stdin-commits
   fi
   python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --tree "$commit_sha"
