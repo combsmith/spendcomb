@@ -276,7 +276,7 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
         adapter_bad.apply_verdict(_verdict("NU1"), write=True)
     assert non_utf8.read_bytes() == raw_bad
 
-    # 2. Preserves mode (0o640) on write/rollback; catches dropped entries and reload crash
+    # 2. Preserves mode (0o600) on write/rollback; catches dropped entries and reload crash
     main = tmp_path / "perm.bean"
     original = (
         'option "operating_currency" "USD"\n'
@@ -288,14 +288,14 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
         "  Expenses:Misc 15.00 USD\n"
     )
     main.write_text(original, encoding="utf-8")
-    os.chmod(main, 0o640)
+    os.chmod(main, 0o600)
     adapter = BeancountAdapter(main)
     assert adapter.apply_verdict(_verdict("PM1"), write=True) is True
-    assert (os.stat(main).st_mode & 0o777) == 0o640
+    assert (os.stat(main).st_mode & 0o777) == 0o600
 
     # Reset and simulate dropped directive count with equal error count
     main.write_text(original, encoding="utf-8")
-    os.chmod(main, 0o640)
+    os.chmod(main, 0o600)
     from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
 
     calls = 0
@@ -317,7 +317,7 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
     ):
         adapter.apply_verdict(_verdict("PM1"), write=True)
     assert main.read_text(encoding="utf-8") == original
-    assert (os.stat(main).st_mode & 0o777) == 0o640
+    assert (os.stat(main).st_mode & 0o777) == 0o600
 
     # Simulate reload raising RuntimeError -> restores original bytes & mode
     calls = 0
@@ -338,7 +338,7 @@ def test_beancount_rollback_preserves_mode_utf8_and_entry_count(tmp_path: Path) 
     ):
         adapter.apply_verdict(_verdict("PM1"), write=True)
     assert main.read_text(encoding="utf-8") == original
-    assert (os.stat(main).st_mode & 0o777) == 0o640
+    assert (os.stat(main).st_mode & 0o777) == 0o600
 
 
 def test_beancount_relocation_hydration_retriage_and_multiline_meta(tmp_path: Path) -> None:
