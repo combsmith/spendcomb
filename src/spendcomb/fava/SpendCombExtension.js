@@ -21,16 +21,30 @@ async function postJson(root, endpoint, body) {
     },
     body: JSON.stringify(body),
   });
-  const data = await resp.json();
-  if (!resp.ok || !data.ok) {
-    throw new Error(data.error || "HTTP " + resp.status);
+  let data = null;
+  try {
+    data = await resp.json();
+  } catch (_err) {
+    data = null;
+  }
+  if (!resp.ok || !data || !data.ok) {
+    throw new Error((data && data.error) || "HTTP " + resp.status);
   }
   return data;
+}
+
+function setDisabled(buttons, disabled) {
+  buttons.forEach(function (el) {
+    el.disabled = disabled;
+  });
 }
 
 function bindVerdictButtons(root) {
   root.querySelectorAll("button[data-verdict]").forEach(function (btn) {
     btn.addEventListener("click", async function () {
+      const group = btn.closest(".spendcomb-actions");
+      const buttons = group ? Array.from(group.querySelectorAll("button")) : [btn];
+      setDisabled(buttons, true);
       try {
         const payload = {
           tx_id: btn.dataset.txId,
@@ -55,6 +69,8 @@ function bindVerdictButtons(root) {
         window.location.reload();
       } catch (err) {
         showStatus(root, "Error: " + err.message);
+      } finally {
+        setDisabled(buttons, false);
       }
     });
   });
@@ -63,6 +79,7 @@ function bindVerdictButtons(root) {
 function bindRefundControls(root) {
   root.querySelectorAll("button[data-refund-clear]").forEach(function (btn) {
     btn.addEventListener("click", async function () {
+      btn.disabled = true;
       try {
         const slug = btn.dataset.refundClear;
         await postJson(root, "refund", { action: "clear", slug: slug });
@@ -70,6 +87,8 @@ function bindRefundControls(root) {
         window.location.reload();
       } catch (err) {
         showStatus(root, "Error: " + err.message);
+      } finally {
+        btn.disabled = false;
       }
     });
   });
@@ -80,6 +99,10 @@ function bindRefundControls(root) {
   }
   form.addEventListener("submit", async function (ev) {
     ev.preventDefault();
+    const submitBtn = form.querySelector("button[type='submit']");
+    if (submitBtn) {
+      submitBtn.disabled = true;
+    }
     const formData = new FormData(form);
     try {
       const payload = {
@@ -96,6 +119,10 @@ function bindRefundControls(root) {
       window.location.reload();
     } catch (err) {
       showStatus(root, "Error: " + err.message);
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+      }
     }
   });
 }

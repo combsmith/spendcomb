@@ -21,3 +21,11 @@ class LedgerRollbackError(SpendCombError):
 
 class UnsafeEndpointError(SpendCombError):
     """A remote endpoint URL failed SSRF, scheme, or redirect safety checks."""
+
+
+class TransactionNotFoundError(ConfigurationError):
+    """No transaction matched the requested tx_id or fingerprint."""
+
+
+class AmbiguousTransactionError(ConfigurationError):
+    """Multiple transactions matched a fallback fingerprint without an exact tx_id."""

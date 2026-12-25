@@ -28,38 +28,42 @@ def _build_feature_rows(
     transactions: Sequence[Transaction],
     merchant_aliases: dict[str, str] | None,
 ) -> tuple[list[Transaction], list[str], list[Decimal], list[list[float]]]:
-    """Build 4D log-scaled feature rows for single-currency positive outflows."""
+    """Build 4D log-scaled feature rows using non-fraud baseline stats and Decimal deltas."""
     eligible = sorted(transactions, key=lambda t: (t.posted_date, t.tx_id))
-    amounts_by_key: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
+    baseline_by_key: dict[tuple[str, str], list[tuple[int, Decimal]]] = defaultdict(list)
+    baseline_all: list[tuple[int, Decimal]] = []
     mkeys: list[str] = []
-    for tx in eligible:
+    for idx, tx in enumerate(eligible):
         mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
         mkeys.append(mkey)
-        amounts_by_key[(tx.account, mkey)].append(tx.amount)
+        if tx.verdict in (None, "legit"):
+            baseline_by_key[(tx.account, mkey)].append((idx, tx.amount))
+            baseline_all.append((idx, tx.amount))
 
-    medians_by_key: dict[tuple[str, str], Decimal] = {
-        k: _decimal_median(vals) for k, vals in amounts_by_key.items()
-    }
-    counts_by_key: dict[tuple[str, str], int] = {k: len(vals) for k, vals in amounts_by_key.items()}
     last_seen: dict[tuple[str, str], datetime.date] = {}
     rows: list[list[float]] = []
     medians: list[Decimal] = []
     gaps: list[float | None] = []
     gap_keys: list[tuple[str, str]] = []
-    for tx, mkey in zip(eligible, mkeys, strict=True):
+    for idx, (tx, mkey) in enumerate(zip(eligible, mkeys, strict=True)):
         key = (tx.account, mkey)
-        med = medians_by_key[key]
+        non_self_key = [amt for j, amt in baseline_by_key[key] if j != idx]
+        if len(non_self_key) >= 2:
+            med = _decimal_median(non_self_key)
+        else:
+            non_self_all = [amt for j, amt in baseline_all if j != idx]
+            med = _decimal_median(non_self_all) if non_self_all else Decimal("0")
         prev_date = last_seen.get(key)
         gap_days = float((tx.posted_date - prev_date).days) if prev_date is not None else None
-        last_seen[key] = tx.posted_date
+        if tx.verdict in (None, "legit"):
+            last_seen[key] = tx.posted_date
         gaps.append(gap_days)
         gap_keys.append(key)
-        amt_f = float(tx.amount)
         rows.append(
             [
-                math.log1p(amt_f),
-                math.log1p(float(counts_by_key[key])),
-                math.log1p(abs(amt_f - float(med))),
+                math.log1p(float(tx.amount)),
+                math.log1p(float(len(non_self_key))),
+                math.log1p(float(abs(tx.amount - med))),
                 0.0,
             ]
         )
@@ -69,8 +73,8 @@ def _build_feature_rows(
     known = sorted(g for g in gaps if g is not None)
     overall = known[len(known) // 2] if known else 0.0
     per_key: dict[tuple[str, str], list[float]] = defaultdict(list)
-    for g, k in zip(gaps, gap_keys, strict=True):
-        if g is not None:
+    for tx, g, k in zip(eligible, gaps, gap_keys, strict=True):
+        if g is not None and tx.verdict in (None, "legit"):
             per_key[k].append(g)
     for row, g, k in zip(rows, gaps, gap_keys, strict=True):
         if g is None:
@@ -148,7 +152,7 @@ def _score_currency_partition(
 
     findings: list[Finding] = []
     for tx, mkey, med, label, score in zip(eligible, mkeys, medians, labels, scores, strict=True):
-        if label != 1 or tx.amount <= med:
+        if not math.isfinite(score) or label != 1 or tx.amount <= med:
             continue
         score_dec = Decimal(str(score)).quantize(_FOUR_PLACES, rounding=ROUND_HALF_UP)
         findings.append(

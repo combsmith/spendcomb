@@ -16,7 +16,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 
-from spendcomb._safe_io import PinnedDir
+from spendcomb._safe_io import PinnedDir, read_bounded_bytes
 from spendcomb.adapters.beancount_adapter import (
     BeancountAdapter,
     _confine_path,
@@ -27,15 +27,16 @@ from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.detectors.creep import _merchant_matches
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import (
+    AmbiguousTransactionError,
     ConfigurationError,
     LedgerRollbackError,
     SpendCombError,
+    TransactionNotFoundError,
     UnsafeEndpointError,
 )
 from spendcomb.models import CadenceType, ScanResult, SubscriptionRule, Transaction, VerdictType
-from spendcomb.normalize import normalize_merchant
 from spendcomb.sanitizers import validate_currency, validate_iso_date
-from spendcomb.state import StateStore, tx_fingerprint
+from spendcomb.state import StateStore, resolve_target_transaction
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -288,7 +289,7 @@ def _apply_refund_action(
     if action == "set":
         expected = _parse_decimal(payload.get("expected_amount"), "expected_amount")
         due_raw = payload.get("due_by")
-        if not due_raw:
+        if due_raw is None or str(due_raw).strip() == "":
             raise ConfigurationError("due_by (YYYY-MM-DD) is required")
         due_by = _parse_iso_or_today(due_raw)
         req_raw = payload.get("requested_at")
@@ -344,11 +345,19 @@ class SpendCombExtension(FavaExtensionBase):
             bool(opts["active_only"]) if "active_only" in opts else None
         )
         raw_tok = str(opts.get("csrf_token") or "").strip()
-        self.csrf_token = (
-            raw_tok
-            if raw_tok and raw_tok.isascii()
-            else _load_or_create_csrf_token(self.state_path, read_only=self.is_read_only())
-        )
+        self._explicit_csrf_token: str | None = raw_tok if raw_tok and raw_tok.isascii() else None
+        self._cached_csrf_token: str | None = None
+
+    @property
+    def csrf_token(self) -> str:
+        """Lazily load or persist the CSRF token only when the extension is writable."""
+        if self.is_read_only():
+            return ""
+        if self._explicit_csrf_token is not None:
+            return self._explicit_csrf_token
+        if self._cached_csrf_token is None:
+            self._cached_csrf_token = _load_or_create_csrf_token(self.state_path, read_only=False)
+        return self._cached_csrf_token
 
     def is_read_only(self) -> bool:
         """Return True if env var, extension config, or Fava app enforces read-only mode."""
@@ -377,65 +386,6 @@ class SpendCombExtension(FavaExtensionBase):
             txs.extend(_entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data))
         result = run_scan(txs, config=cfg, state=store, as_of_date=as_of)
         return result, store, cfg
-
-    @staticmethod
-    def _matches_fp(
-        tx: Transaction,
-        supplied_fp: str,
-        acct_aliases: dict[str, str],
-        merch_aliases: dict[str, str],
-    ) -> bool:
-        canonical_acct = acct_aliases.get(tx.account, tx.account)
-        mkey = normalize_merchant(tx.payee, tx.narration, merch_aliases)
-        return (
-            tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, mkey)
-            == supplied_fp
-        )
-
-    def _find_loaded_tx(
-        self,
-        tx_id: str,
-        *,
-        supplied_fp: str = "",
-        cfg: SpendCombConfig | None = None,
-    ) -> Transaction | None:
-        _, bc_data = _import_beancount()
-        acct_aliases = cfg.account_aliases if cfg is not None else {}
-        merch_aliases = cfg.merchant_aliases if cfg is not None else {}
-        fp_matches: list[Transaction] = []
-        for entry in self.ledger.all_entries:
-            for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
-                if tx.tx_id == tx_id:
-                    return tx
-                if supplied_fp and self._matches_fp(tx, supplied_fp, acct_aliases, merch_aliases):
-                    fp_matches.append(tx)
-        return fp_matches[0] if len(fp_matches) == 1 else None
-
-    def _resolve_verdict_identity(
-        self,
-        *,
-        tx_id: str,
-        supplied_fp: str,
-        supplied_mkey: str | None,
-        cfg: SpendCombConfig,
-        reviewed_at: datetime.date,
-    ) -> tuple[str, str | None, Transaction | None]:
-        matched_tx = self._find_loaded_tx(tx_id, supplied_fp=supplied_fp, cfg=cfg)
-        if matched_tx is not None:
-            canonical_acct = cfg.account_aliases.get(matched_tx.account, matched_tx.account)
-            canonical_mkey = normalize_merchant(
-                matched_tx.payee, matched_tx.narration, cfg.merchant_aliases
-            )
-            canonical_fp = tx_fingerprint(
-                canonical_acct,
-                matched_tx.currency,
-                matched_tx.posted_date,
-                matched_tx.amount,
-                canonical_mkey,
-            )
-            return canonical_fp, supplied_mkey or canonical_mkey, matched_tx
-        fp = supplied_fp or tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), tx_id)
-        return fp, supplied_mkey, None
 
     def _safe_as_of_arg(self) -> datetime.date | None:
         raw = request.args.get("as_of")
@@ -490,25 +440,45 @@ class SpendCombExtension(FavaExtensionBase):
         except SpendCombError as exc:
             logger.warning("SpendComb Fava scan error: %s", type(exc).__name__)
             return jsonify({"ok": False, "error": "Invalid scan parameters or configuration"}), 400
-        return jsonify(scan_result_to_dict(result, state_path=self.state_path))
+        payload = scan_result_to_dict(result)
+        payload.pop("state_path", None)
+        payload["state_name"] = self.state_path.name
+        return jsonify(payload)
 
     def _persist_verdict_locked(
         self,
         *,
-        effective_tx_id: str,
-        fp: str,
+        tx_id: str,
+        supplied_fp: str,
+        supplied_mkey: str | None,
         verdict_raw: str,
         reviewed_at: datetime.date,
-        merchant_key: str | None,
-        matched_tx: Transaction | None,
         slug_raw: Any,
         note: str,
         cfg: SpendCombConfig,
-    ) -> tuple[bool, str]:
-        store = StateStore.load(self.state_path)
+    ) -> tuple[str, bool, str]:
         prior_state_bytes: bytes | None = (
-            self.state_path.read_bytes() if self.state_path.exists() else None
+            read_bounded_bytes(self.state_path) if self.state_path.exists() else None
         )
+        store = StateStore.load(self.state_path)
+        adapter = BeancountAdapter(
+            self.main_bean,
+            ledger_root=self.ledger_root,
+            flag_transactions=cfg.flag_transactions,
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+        )
+        fresh_txs = adapter.load_transactions()
+        fp, canonical_mkey, matched_tx = resolve_target_transaction(
+            fresh_txs,
+            tx_id=tx_id,
+            supplied_fp=supplied_fp,
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+            subscriptions=tuple(store.subscriptions.values()),
+        )
+        merchant_key = supplied_mkey or canonical_mkey
+        effective_tx_id = matched_tx.tx_id
         resolved_slug = str(slug_raw) if slug_raw else None
         if verdict_raw == "cancel" and resolved_slug is None:
             resolved_slug = _match_subscription_slug(
@@ -525,14 +495,7 @@ class SpendCombExtension(FavaExtensionBase):
         )
         store.save(self.state_path)
         if not self.write_beancount:
-            return False, "disabled"
-        adapter = BeancountAdapter(
-            self.main_bean,
-            ledger_root=self.ledger_root,
-            flag_transactions=cfg.flag_transactions,
-            account_aliases=cfg.account_aliases,
-            merchant_aliases=cfg.merchant_aliases,
-        )
+            return effective_tx_id, False, "disabled"
         try:
             bean_updated = adapter.apply_verdict(rec, write=True)
         except Exception:
@@ -540,7 +503,7 @@ class SpendCombExtension(FavaExtensionBase):
             raise
         if bean_updated:
             self.ledger.load_file()
-        return bean_updated, ("updated" if bean_updated else "skipped")
+        return effective_tx_id, bean_updated, ("updated" if bean_updated else "skipped")
 
     def _restore_state_bytes(self, prior_state_bytes: bytes | None) -> None:
         if prior_state_bytes is None:
@@ -576,26 +539,21 @@ class SpendCombExtension(FavaExtensionBase):
             cfg = load_config(self.config_path)
             supplied_fp = str(payload.get("fingerprint") or "").strip()
             supplied_mkey = str(payload["merchant_key"]) if payload.get("merchant_key") else None
-            fp, merchant_key, matched_tx = self._resolve_verdict_identity(
-                tx_id=tx_id,
-                supplied_fp=supplied_fp,
-                supplied_mkey=supplied_mkey,
-                cfg=cfg,
-                reviewed_at=reviewed_at,
-            )
-            effective_tx_id = matched_tx.tx_id if matched_tx is not None else tx_id
             with _state_lock(self.state_path):
-                bean_updated, beancount_status = self._persist_verdict_locked(
-                    effective_tx_id=effective_tx_id,
-                    fp=fp,
+                effective_tx_id, bean_updated, beancount_status = self._persist_verdict_locked(
+                    tx_id=tx_id,
+                    supplied_fp=supplied_fp,
+                    supplied_mkey=supplied_mkey,
                     verdict_raw=verdict_raw,
                     reviewed_at=reviewed_at,
-                    merchant_key=merchant_key,
-                    matched_tx=matched_tx,
                     slug_raw=payload.get("subscription_slug"),
                     note=str(payload.get("note", "")),
                     cfg=cfg,
                 )
+        except TransactionNotFoundError:
+            return jsonify({"ok": False, "error": "Transaction not found"}), 404
+        except AmbiguousTransactionError:
+            return jsonify({"ok": False, "error": "Ambiguous transaction fingerprint"}), 409
         except LedgerRollbackError:
             logger.warning("SpendComb Beancount rollback during verdict update")
             return jsonify({"ok": False, "error": "Ledger annotation rolled back"}), 500

@@ -230,3 +230,90 @@ def test_ml_detector_real_sklearn_scipy_ecod() -> None:
         model_factory=lambda c: IsolationForest(contamination=c, random_state=42),
     )
     assert any(f.tx_id == "tx-spike" for f in iso_findings)
+
+
+def test_ml_issue54_baseline_and_non_finite_scores() -> None:
+    base = datetime.date(2026, 1, 1)
+    # Normal baseline at CloudHost ($25) + 6 prior confirmed-fraud spikes ($500)
+    # Without verdict filtering, merchant median would be $500 and suppress new-spike ($400).
+    txs: list[Transaction] = [
+        Transaction(
+            tx_id=f"legit-{i}",
+            posted_date=base + datetime.timedelta(days=i * 7),
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="Monthly",
+            amount=Decimal("25.00"),
+            currency="USD",
+        )
+        for i in range(5)
+    ]
+    for i in range(6):
+        txs.append(
+            Transaction(
+                tx_id=f"prior-fraud-{i}",
+                posted_date=base + datetime.timedelta(days=(5 + i) * 7),
+                account="Liabilities:Card",
+                payee="CloudHost",
+                narration="Prior fraud",
+                amount=Decimal("500.00"),
+                currency="USD",
+                verdict="fraud",
+            )
+        )
+    # Subsequent spike ($400 < $500) must NOT be suppressed by fraud charges poisoning median
+    txs.append(
+        Transaction(
+            tx_id="new-spike",
+            posted_date=base + datetime.timedelta(days=90),
+            account="Liabilities:Card",
+            payee="CloudHost",
+            narration="New fraud",
+            amount=Decimal("400.00"),
+            currency="USD",
+        )
+    )
+    # Two equal anomalous charges at a brand-new merchant must NOT self-suppress
+    for i in range(2):
+        txs.append(
+            Transaction(
+                tx_id=f"new-merch-{i}",
+                posted_date=base + datetime.timedelta(days=80 + i),
+                account="Liabilities:Card",
+                payee="OneOffShop",
+                narration="High charge",
+                amount=Decimal("999.00"),
+                currency="USD",
+            )
+        )
+
+    class _FlagAllECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _FlagAllECOD:
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [0.9] * len(rows)
+            return self
+
+    findings = detect_ml_outliers(txs, min_samples=5, model_factory=_FlagAllECOD)
+    flagged_ids = {f.tx_id for f in findings}
+    assert "new-spike" in flagged_ids
+    assert "new-merch-0" in flagged_ids
+    assert "new-merch-1" in flagged_ids
+
+    # Non-finite scores (NaN / Inf) from custom model_factory are skipped safely
+    class _NonFiniteECOD:
+        def __init__(self, contamination: float = 0.05) -> None:
+            self.labels_: list[int] = []
+            self.decision_scores_: list[float] = []
+
+        def fit(self, rows: list[list[float]]) -> _NonFiniteECOD:
+            self.labels_ = [1] * len(rows)
+            self.decision_scores_ = [
+                float("nan") if i % 2 == 0 else float("inf") for i in range(len(rows))
+            ]
+            return self
+
+    assert detect_ml_outliers(txs, min_samples=5, model_factory=_NonFiniteECOD) == []

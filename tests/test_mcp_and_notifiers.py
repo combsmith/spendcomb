@@ -129,6 +129,10 @@ def test_webhook_notifier_hmac_filter_dedup_and_ssrf() -> None:
         decoded = json.loads(raw_body.decode("utf-8"))
         assert decoded["count"] == 2
         assert "Software Utility Only" in decoded["disclaimer"]
+        import re
+
+        for item in decoded["findings"]:
+            assert re.fullmatch(r"[0-9a-f]{24}", item["fingerprint"])
 
         # Duplicate batch sends zero HTTP requests
         assert notifier.notify(findings) == 0
@@ -402,3 +406,199 @@ def test_mcp_server_beancount_target_writeback(tmp_path: Path) -> None:
     asyncio.run(_run())
     assert "#anomaly" in bean.read_text(encoding="utf-8")
     assert StateStore.load(state_file).verdicts
+
+
+def test_notifiers_issue54_regressions() -> None:
+    import http.client
+
+    # 1. Invalid / non-finite / bool timeouts raise ConfigurationError on both notifiers
+    for bad_timeout in (0, -1, float("nan"), float("inf"), True):
+        with pytest.raises(ConfigurationError):
+            WebhookNotifier(
+                "http://127.0.0.1:8080/hook",
+                allow_local_targets=True,
+                timeout=bad_timeout,  # type: ignore[arg-type]
+            )
+        with pytest.raises(ConfigurationError):
+            HomeAssistantNotifier(
+                "http://127.0.0.1:8123",
+                "tok",
+                allow_local_targets=True,
+                timeout=bad_timeout,  # type: ignore[arg-type]
+            )
+
+    # 2. Multi-rule findings on the same tx_id are both delivered (no dedup collision)
+    same_tx = [
+        Finding(
+            rule_id="mad_outlier",
+            severity="high",
+            title="MAD outlier",
+            detail="d1",
+            account="Liabilities:Card",
+            currency="USD",
+            amount=Decimal("200.00"),
+            event_date=datetime.date(2026, 11, 5),
+            tx_id="tx-same",
+            merchant_key="shop",
+        ),
+        Finding(
+            rule_id="first_time_high",
+            severity="medium",
+            title="First-time high",
+            detail="d2",
+            account="Liabilities:Card",
+            currency="USD",
+            amount=Decimal("200.00"),
+            event_date=datetime.date(2026, 11, 5),
+            tx_id="tx-same",
+            merchant_key="shop",
+        ),
+    ]
+    opener = _FakeOpener(status=200)
+    wh = WebhookNotifier("http://127.0.0.1:8080/hook", allow_local_targets=True)
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="127.0.0.1"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
+    ):
+        assert wh.notify(same_tx) == 2
+        assert wh.notify(same_tx) == 0
+
+    # 3. RemoteDisconnected / OSError before status returns 0 without marking seen
+    class _PreStatusFailOpener:
+        def open(self, req: Any, timeout: float = 10.0) -> Any:
+            raise http.client.RemoteDisconnected("closed early")
+
+    seen_fail: set[str] = set()
+    wh_fail = WebhookNotifier(
+        "http://127.0.0.1:8080/hook", allow_local_targets=True, seen_fingerprints=seen_fail
+    )
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="127.0.0.1"),
+        patch(
+            "spendcomb.notifiers.webhook.build_safe_opener",
+            return_value=_PreStatusFailOpener(),
+        ),
+    ):
+        assert wh_fail.notify(same_tx) == 0
+    assert seen_fail == set()
+
+    # 4. Post-2xx drain OSError/TimeoutError still records seen and returns count
+    class _PostStatusFailResp(_FakeResponse):
+        def read(self, size: int = -1) -> bytes:
+            raise TimeoutError("slow drain")
+
+    class _PostStatusOpener:
+        def open(self, req: Any, timeout: float = 10.0) -> _PostStatusFailResp:
+            return _PostStatusFailResp(status=200)
+
+    seen_ok: set[str] = set()
+    ha_ok = HomeAssistantNotifier(
+        "http://127.0.0.1:8123",
+        "tok",
+        allow_local_targets=True,
+        min_severity="medium",
+        seen_fingerprints=seen_ok,
+    )
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_PostStatusOpener(),
+        ),
+    ):
+        assert ha_ok.notify(same_tx) == 2
+        assert ha_ok.notify(same_tx) == 0
+    assert len(seen_ok) == 2
+
+
+def test_mcp_issue54_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from spendcomb.state import tx_fingerprint
+
+    # 1. SPENDCOMB_SANDBOX=1 enables sandbox mode without --sandbox
+    monkeypatch.setenv("SPENDCOMB_SANDBOX", "1")
+    sbx_srv = mcp_server.create_mcp_server()
+
+    async def _check_sbx() -> None:
+        out = await sbx_srv.call_tool("scan_summary", {})
+        assert "true" in str(out).lower()
+
+    asyncio.run(_check_sbx())
+    monkeypatch.delenv("SPENDCOMB_SANDBOX", raising=False)
+
+    # 2. Ambiguous duplicate fingerprint fails closed without mutating state.yaml
+    bean = tmp_path / "ledger.txt"
+    bean.write_text(
+        """option "operating_currency" "USD"
+2026-01-01 open Liabilities:Card USD
+2026-01-01 open Liabilities:Dormant USD
+2026-01-01 open Expenses:Shopping USD
+
+2026-06-01 * "DupShop" "Charge A"
+  Expenses:Shopping   42.00 USD
+  Liabilities:Card   -42.00 USD
+
+2026-06-01 * "DupShop" "Charge B"
+  Expenses:Shopping   42.00 USD
+  Liabilities:Card   -42.00 USD
+
+2026-01-10 * "QuietVendor" "Old"
+  Expenses:Shopping   10.00 USD
+  Liabilities:Dormant -10.00 USD
+
+2026-10-15 * "WakeVendor" "After dormancy"
+  Expenses:Shopping   25.00 USD
+  Liabilities:Dormant -25.00 USD
+""",
+        encoding="utf-8",
+    )
+    state_file = tmp_path / "mcp-state.yaml"
+    dup_fp = tx_fingerprint(
+        "Liabilities:Card", "USD", datetime.date(2026, 6, 1), Decimal("42.00"), "dupshop"
+    )
+    srv = mcp_server.create_mcp_server(
+        target_path=bean,
+        fmt="beancount",
+        state_path=state_file,
+        allow_write=True,
+    )
+
+    async def _run_mcp() -> None:
+        amb = await srv.call_tool(
+            "record_verdict",
+            {"tx_id": "stale-dup", "fingerprint": dup_fp, "verdict": "legit"},
+        )
+        assert "Ambiguous transaction fingerprint" in str(amb)
+        assert not state_file.exists()
+
+        # 3. dormant_account stale tx_id recovers via finding fingerprint + .txt writeback
+        anoms = await srv.call_tool("list_anomalies", {"severity": "high", "as_of": "2026-11-10"})
+        assert "dormant_account" in str(anoms)
+        dorm_fp = tx_fingerprint(
+            "Liabilities:Dormant",
+            "USD",
+            datetime.date(2026, 10, 15),
+            Decimal("25.00"),
+            "dormant_account",
+        )
+        ok = await srv.call_tool(
+            "record_verdict",
+            {
+                "tx_id": "stale-dorm",
+                "fingerprint": dorm_fp,
+                "verdict": "fraud",
+                "reviewed_at": "2026-11-10",
+            },
+        )
+        assert (
+            '"beancount_updated": true' in str(ok).lower()
+            or "'beancount_updated': true" in str(ok).lower()
+        )
+
+    asyncio.run(_run_mcp())
+    assert "#anomaly" in bean.read_text(encoding="utf-8")
