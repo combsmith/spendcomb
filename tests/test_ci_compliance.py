@@ -116,12 +116,11 @@ def _find_duplicate_headings_in_text(text: str, label: str) -> list[str]:
 def test_no_duplicate_markdown_headings() -> None:
     duplicates: list[str] = []
     for path in sorted(ROOT.rglob("*.md")):
-        if any(part in _EXCLUDED_MD_DIRS for part in path.parts):
+        rel = path.relative_to(ROOT)
+        if any(part in _EXCLUDED_MD_DIRS for part in rel.parts):
             continue
         duplicates.extend(
-            _find_duplicate_headings_in_text(
-                path.read_text(encoding="utf-8"), str(path.relative_to(ROOT))
-            )
+            _find_duplicate_headings_in_text(path.read_text(encoding="utf-8"), str(rel))
         )
     assert duplicates == [], "\n".join(duplicates)
 
@@ -150,8 +149,8 @@ def test_publish_workflow_structure_and_hash_locked_build() -> None:
     jobs = data["jobs"]
     expected_jobs = {"prepare", "build", "publish", "dry-run", "release"}
     assert expected_jobs <= set(jobs)
-    for job_name in expected_jobs:
-        assert jobs[job_name].get("timeout-minutes") == 10, f"{job_name} missing timeout-minutes"
+    for job_name, job in jobs.items():
+        assert job.get("timeout-minutes") == 10, f"{job_name} missing timeout-minutes"
     assert jobs["publish"]["permissions"] == {"id-token": "write"}
     for job_name, job in jobs.items():
         if job_name != "publish":
@@ -164,6 +163,9 @@ def test_publish_workflow_structure_and_hash_locked_build() -> None:
     prepare_runs = "\n".join(step.get("run", "") for step in jobs["prepare"]["steps"])
     assert "$(git tag)" not in prepare_runs
     assert "git tag |" in prepare_runs
+    assert 'GITHUB_REF}" != "refs/heads/main"' in prepare_runs
+    assert 'if [ "${VERSION}" = "0.0.1" ]; then' in prepare_runs
+    assert "should_publish=false" in prepare_runs.split('echo "should_publish=true"', 1)[0]
 
 
 def test_minute_zero_cron_detector_variants() -> None:
@@ -176,6 +178,10 @@ def test_minute_zero_cron_detector_variants() -> None:
         "0-5 * * * *",
         "0/20 * * * *",
         "17 6 * *",
+        "² * * * *",
+        "5-0 * * * *",
+        "59-5 * * * *",
+        "60 * * * *",
     ):
         assert _cron_fires_at_minute_zero(bad), f"expected minute-0 match for {bad!r}"
     for good in ("17 6 * * 0", "5-55/10 * * * *", "15,45 * * * *"):
@@ -188,6 +194,10 @@ def test_duplicate_heading_detector_handles_nested_fences() -> None:
     assert dups == ["doc.md:9: real"]
 
 
+def _is_ascii_uint(value: str) -> bool:
+    return bool(value) and value.isascii() and value.isdigit()
+
+
 def _cron_fires_at_minute_zero(cron: str) -> bool:
     parts = cron.split()
     if len(parts) != 5:
@@ -198,7 +208,7 @@ def _cron_fires_at_minute_zero(cron: str) -> bool:
             return True
         if "/" in item:
             pieces = item.split("/")
-            if len(pieces) != 2 or not pieces[1].isdigit() or int(pieces[1]) <= 0:
+            if len(pieces) != 2 or not _is_ascii_uint(pieces[1]) or int(pieces[1]) <= 0:
                 return True
             base = pieces[0]
         else:
@@ -207,12 +217,17 @@ def _cron_fires_at_minute_zero(cron: str) -> bool:
             return True
         if "-" in base:
             bounds = base.split("-")
-            if len(bounds) != 2 or not bounds[0].isdigit() or not bounds[1].isdigit():
+            if len(bounds) != 2 or not _is_ascii_uint(bounds[0]) or not _is_ascii_uint(bounds[1]):
                 return True
-            if int(bounds[0]) <= 0 <= int(bounds[1]):
+            lo, hi = int(bounds[0]), int(bounds[1])
+            if not (0 <= lo <= hi <= 59) or lo == 0:
                 return True
-        elif not base.isdigit() or int(base) == 0:
+        elif not _is_ascii_uint(base):
             return True
+        else:
+            val = int(base)
+            if val == 0 or val > 59:
+                return True
     return False
 
 

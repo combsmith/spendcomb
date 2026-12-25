@@ -9,6 +9,9 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 ### Security
 - Achieved Zero-PII protection parity with `google-app-scripts` (`scripts/check_no_pii.py` base + custom rules, `--staged`/`--commit-msg-file`/`--commits`/`--tree`/`--redact`, `.githooks/{pre-commit,commit-msg,pre-push}`, `.pre-commit-config.yaml`, `.gitleaks.toml`, L2 `.gitignore`, and step-scoped CI commit-range scanning).
 
+### Changed
+- Added org idea-to-initiative workflow stubs, research sources, cron offsets, and compliance guards (`#16`), and adopted the `ci.yml` fleet monitor updates (`#13`).
+
 ### Fixed
 - Hardened PII scanner, pre-push/pre-commit hooks, `.gitleaks.toml` allowlist scoping (`condition = "AND"`), and CI commit-range verification (`#50`).
 - Corrected `mutmut` 3.8.1 exit-code classification in `scripts/check_mutation_thresholds.py` (`{1,3}` killed, `{36,-24,24,152,255}` timeout, `{0}` survived, `{5,33}` no-tests, other/unrun excluded from denominator).

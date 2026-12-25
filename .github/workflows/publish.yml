@@ -47,6 +47,7 @@ jobs:
         id: check_version
         env:
           EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
           DRY_RUN_INPUT: ${{ github.event.inputs.dry_run }}
           GH_TOKEN: ${{ github.token }}
@@ -61,28 +62,37 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            echo "should_publish=true" >> "$GITHUB_OUTPUT"
             if [ "${DRY_RUN_INPUT}" = "false" ]; then
-              echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
-              if ! git fetch --tags origin; then
-                echo "::error::Failed to fetch tags from origin."
+              if [ "${GITHUB_REF}" != "refs/heads/main" ]; then
+                echo "::error::Non-dry-run workflow_dispatch must run on refs/heads/main (got '${GITHUB_REF}')."
                 exit 1
               fi
+              echo "is_dry_run=false" >> "$GITHUB_OUTPUT"
               if [ "${VERSION}" = "0.0.1" ]; then
+                echo "Skipping publish for placeholder version ${VERSION}."
+                echo "should_publish=false" >> "$GITHUB_OUTPUT"
                 echo "create_release=false" >> "$GITHUB_OUTPUT"
-              elif git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
-                echo "Tag ${TAG} already exists."
-                echo "create_release=false" >> "$GITHUB_OUTPUT"
-              elif gh release view "${TAG}" >/dev/null 2>/tmp/gh_release_err; then
-                echo "Release ${TAG} already exists."
-                echo "create_release=false" >> "$GITHUB_OUTPUT"
-              elif grep -qi "release not found" /tmp/gh_release_err; then
-                echo "create_release=true" >> "$GITHUB_OUTPUT"
               else
-                echo "::error::Failed to query GitHub release ${TAG}: $(cat /tmp/gh_release_err)"
-                exit 1
+                echo "should_publish=true" >> "$GITHUB_OUTPUT"
+                if ! git fetch --tags origin; then
+                  echo "::error::Failed to fetch tags from origin."
+                  exit 1
+                fi
+                if git rev-parse --verify "refs/tags/${TAG}" >/dev/null 2>&1; then
+                  echo "Tag ${TAG} already exists."
+                  echo "create_release=false" >> "$GITHUB_OUTPUT"
+                elif gh release view "${TAG}" >/dev/null 2>/tmp/gh_release_err; then
+                  echo "Release ${TAG} already exists."
+                  echo "create_release=false" >> "$GITHUB_OUTPUT"
+                elif grep -qi "release not found" /tmp/gh_release_err; then
+                  echo "create_release=true" >> "$GITHUB_OUTPUT"
+                else
+                  echo "::error::Failed to query GitHub release ${TAG}: $(cat /tmp/gh_release_err)"
+                  exit 1
+                fi
               fi
             else
+              echo "should_publish=true" >> "$GITHUB_OUTPUT"
               echo "is_dry_run=true" >> "$GITHUB_OUTPUT"
               echo "create_release=false" >> "$GITHUB_OUTPUT"
             fi

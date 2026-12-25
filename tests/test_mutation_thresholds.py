@@ -68,6 +68,7 @@ def test_mutmut3_exit_code_classification(tmp_path: Path) -> None:
                 "exit_code_by_key": {
                     "k1": 1,
                     "k2": 3,
+                    "k3": 37,
                     "t1": 36,
                     "t2": -24,
                     "t3": 24,
@@ -88,11 +89,11 @@ def test_mutmut3_exit_code_classification(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
-    # killed=2, survived=1, timeout=5, no_tests=2, other=7
-    assert load_stats(tmp_path) == (2, 1, 5, 2, 7)
-    # detected = 2 + 5 = 7, decided = 7 + 1 + 2 = 10 -> 70.0%
-    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "70"]) == 0
-    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "71"]) == 1
+    # killed=3, survived=1, timeout=5, no_tests=2, other=7
+    assert load_stats(tmp_path) == (3, 1, 5, 2, 7)
+    # detected = 3 + 5 = 8, decided = 8 + 1 + 2 = 11 -> 72.73%
+    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "72"]) == 0
+    assert main(["--mutants-dir", str(tmp_path), "--min-kill-rate", "73"]) == 1
 
 
 def test_mutmut3_only_other_codes_fails_closed(tmp_path: Path) -> None:
@@ -106,3 +107,11 @@ def test_mutmut3_only_other_codes_fails_closed(tmp_path: Path) -> None:
     assert load_stats(tmp_path) == (0, 0, 0, 0, 4)
     assert main(["--mutants-dir", str(tmp_path)]) == 1
     assert main(["--mutants-dir", str(tmp_path), "--report-only"]) == 0
+
+
+def test_stats_json_other_key_respected(tmp_path: Path) -> None:
+    from scripts.check_mutation_thresholds import load_stats
+
+    (tmp_path / "mutmut-stats.json").write_text(json.dumps({"other": 3}), encoding="utf-8")
+    assert load_stats(tmp_path) == (0, 0, 0, 0, 3)
+    assert main(["--mutants-dir", str(tmp_path)]) == 1

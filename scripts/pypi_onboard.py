@@ -98,6 +98,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--build", action="store_true", help="Build and twine-check artifacts.")
     args = parser.parse_args(argv)
+    if args.check_pypi and not args.dry_run:
+        parser.error("--check-pypi requires --dry-run")
 
     root_dir = Path(__file__).resolve().parent.parent
     pyproject_path = root_dir / "pyproject.toml"

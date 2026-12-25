@@ -9,7 +9,7 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-_KILLED_CODES = frozenset({1, 3})
+_KILLED_CODES = frozenset({1, 3, 37})
 _SURVIVED_CODES = frozenset({0})
 _TIMEOUT_CODES = frozenset({36, -24, 24, 152, 255})
 _NO_TESTS_CODES = frozenset({5, 33})
@@ -20,7 +20,7 @@ def load_stats(mutants_dir: Path) -> tuple[int, int, int, int, int]:
     stats_file = mutants_dir / "mutmut-stats.json"
     if stats_file.is_file():
         data = json.loads(stats_file.read_text(encoding="utf-8"))
-        if any(k in data for k in ("killed", "survived", "timeout", "no_tests")):
+        if any(k in data for k in ("killed", "survived", "timeout", "no_tests", "other")):
             return (
                 int(data.get("killed", 0)),
                 int(data.get("survived", 0)),

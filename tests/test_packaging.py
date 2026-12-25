@@ -9,6 +9,10 @@ import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+from packaging.requirements import Requirement
+from packaging.version import Version
+
 import spendcomb
 from scripts.pypi_onboard import (
     PACKAGE_NAME,
@@ -25,7 +29,10 @@ PYPROJECT_PATH = ROOT / "pyproject.toml"
 
 def test_pyproject_metadata_and_urls() -> None:
     data = tomllib.loads(PYPROJECT_PATH.read_text(encoding="utf-8"))
-    assert "setuptools>=77.0" in data["build-system"]["requires"]
+    reqs = {Requirement(r).name.lower(): Requirement(r) for r in data["build-system"]["requires"]}
+    assert "setuptools" in reqs
+    min_specs = [s for s in reqs["setuptools"].specifier if s.operator in (">=", "==")]
+    assert any(Version(s.version) >= Version("77.0") for s in min_specs)
     project = data["project"]
     assert project["name"] == "spendcomb"
     assert project["license"] == "MIT"
@@ -138,3 +145,6 @@ def test_pypi_onboard_dry_run_and_check_pypi() -> None:
     ):
         assert main(["--dry-run", "--check-pypi"]) == 0
         mock_status.assert_called_once_with(PACKAGE_NAME)
+    with pytest.raises(SystemExit) as exc:
+        main(["--check-pypi"])
+    assert exc.value.code == 2
