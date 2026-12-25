@@ -11,7 +11,7 @@ from spendcomb.models import ScanResult
 
 DISCLAIMER = "Software Utility Only — Not Financial, Tax, Accounting, or Legal Advice"
 
-_HTML_TEMPLATE = """<!doctype html>
+_HTML_TEMPLATE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -168,7 +168,7 @@ _HTML_TEMPLATE = """<!doctype html>
   });
 
   function shQuote(val) {
-    return "'" + String(val).replace(/'/g, "'\\''") + "'";
+    return "'" + String(val).replace(/[\u0000-\u001f\u007f]/g, " ").replace(/'/g, "'\\''") + "'";
   }
 
   function renderFindings() {
@@ -205,8 +205,14 @@ _HTML_TEMPLATE = """<!doctype html>
       const tdCmd = el("td");
       if (f.tx_id) {
         const stateArg = data.state_path ? " --state " + shQuote(data.state_path) : "";
+        const fpArg = f.fingerprint ? " --fingerprint " + shQuote(f.fingerprint) : "";
         const cmd =
-          "spendcomb verdict set --write" + stateArg + " -- " + shQuote(f.tx_id) + " legit";
+          "spendcomb verdict set --write" +
+          stateArg +
+          fpArg +
+          " -- " +
+          shQuote(f.tx_id) +
+          " legit";
         tdCmd.appendChild(el("code", "", cmd));
       } else {
         tdCmd.appendChild(el("span", "muted", "—"));
