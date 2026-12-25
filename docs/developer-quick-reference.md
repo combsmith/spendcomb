@@ -12,6 +12,7 @@
 ## Common Commands (Python 3.12)
 
 ```bash
+git config core.hooksPath .githooks
 pip install --require-hashes --only-binary :all: -r requirements/ci/requirements.txt
 pip install --no-deps --no-build-isolation -e .
 ruff check .

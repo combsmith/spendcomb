@@ -55,7 +55,9 @@ jobs:
         run: mypy
 
       - name: Zero-PII check
-        run: python scripts/check_no_pii.py
+        env:
+          PII_CUSTOM_RULES_JSON: ${{ secrets.PII_CUSTOM_RULES_JSON }}
+        run: python scripts/check_no_pii.py --redact
 
       - name: Run unit and compliance tests
         run: pytest -q

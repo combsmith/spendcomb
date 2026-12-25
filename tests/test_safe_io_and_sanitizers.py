@@ -92,9 +92,9 @@ def test_pinned_dir_atomic_write_and_symlink_refusal(tmp_path: Path) -> None:
 
 
 def test_basic_auth_extraction_and_redaction() -> None:
-    raw = "https://alice:s3cr3t@beta-bridge.simplefin.org/simplefin/accounts"
+    raw = "https://alice:s3cr3t@bridge.example.com/simplefin/accounts"
     clean, header = extract_basic_auth_from_url(raw)
-    assert clean == "https://beta-bridge.simplefin.org/simplefin/accounts"
+    assert clean == "https://bridge.example.com/simplefin/accounts"
     assert header is not None and header.startswith("Basic ")
     assert "s3cr3t" not in redact_url(raw)
     assert redact_url("https://example.com/a") == "https://example.com/a"
@@ -121,7 +121,7 @@ def test_ssrf_and_redirect_guards() -> None:
         validate_endpoint_url("http://127.0.0.1:8123/api", allow_local_targets=True)
         == "http://127.0.0.1:8123/api"
     )
-    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.0.2.1", 443))]):
         with pytest.raises(UnsafeEndpointError):
             validate_endpoint_url("https://rebind.example/api")
 
@@ -257,7 +257,7 @@ def test_resolve_pinned_address_and_pinned_handlers() -> None:
     with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 80))]):
         with pytest.raises(UnsafeEndpointError, match="Plaintext HTTP"):
             resolve_pinned_address("http://example.com/hook", allow_local_targets=True)
-    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 443))]):
+    with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("192.0.2.1", 443))]):
         with pytest.raises(UnsafeEndpointError):
             resolve_pinned_address("https://rebind.example/hook", allow_local_targets=False)
     with patch("socket.getaddrinfo", return_value=[]):

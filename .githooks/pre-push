@@ -1,0 +1,22 @@
+#!/bin/sh
+set -eu
+repo_root=$(git rev-parse --show-toplevel)
+zero_oid="0000000000000000000000000000000000000000"
+while IFS=' ' read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${local_sha:-}" ] && continue
+  [ "$local_sha" = "$zero_oid" ] && continue
+  if [ "${remote_sha:-$zero_oid}" = "$zero_oid" ]; then
+    if git -C "$repo_root" rev-parse --verify --quiet origin/main >/dev/null; then
+      range="origin/main..$local_sha"
+    else
+      range="$local_sha"
+    fi
+  else
+    range="$remote_sha..$local_sha"
+  fi
+  python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root" --commits "$range"
+done
+python3 "$repo_root/scripts/check_no_pii.py" --root "$repo_root"
+if command -v gitleaks >/dev/null 2>&1; then
+  gitleaks git --config "$repo_root/.gitleaks.toml" --redact --no-banner "$repo_root"
+fi

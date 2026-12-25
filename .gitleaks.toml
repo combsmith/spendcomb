@@ -2,16 +2,26 @@ title = "gitleaks config"
 
 # REQUIRED: inherit gitleaks' built-in ruleset. A custom config passed via
 # --config replaces the defaults entirely, so without this block the scan
-# runs with ZERO rules and always passes (issue #1395). Only add allowlist
-# entries below — never remove this block.
+# runs with ZERO rules and always passes (issue #1395).
 [extend]
 useDefault = true
 
-# Add repo-specific allowlists below.
-# Common false-positive paths:
-#   '''_bmad/'''  — BMAD knowledge/config files (not application secrets)
-[allowlist]
-description = "Allowlisted paths"
+# gitleaks >= 8.25.0 reads global allowlists from the plural `[[allowlists]]`
+# array; the singular `[allowlist]` table is no longer applied. Scope the _bmad/
+# allowlist strictly to documentation/config extensions so secrets placed under
+# `_bmad/.env` or `*.pem` are still caught.
+[[allowlists]]
+description = "Allowlisted documentation paths"
 paths = [
-  '''_bmad/''',
+  '''^_bmad/.*\.(md|markdown|ya?ml|json|jsonc|txt|csv)$''',
 ]
+
+[[rules]]
+id = "plaid-access-token"
+description = "Plaid production or development access token"
+regex = '''\baccess-(?:production|development)-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b'''
+
+[[rules]]
+id = "simplefin-access-url"
+description = "SimpleFIN Bridge access URL containing embedded credentials"
+regex = '''https://[A-Za-z0-9._~-]{12,}:[A-Za-z0-9._~-]{12,}@[a-z0-9.-]*simplefin\.org/[^\s"']+'''
