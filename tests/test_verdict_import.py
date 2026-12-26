@@ -650,24 +650,7 @@ def test_beancount_dry_run_allowed_write_and_source_refused(
     assert rc_src == 1
     assert "--source" in capsys.readouterr().err
 
-    # Beancount --target --write -> refused
-    rc_write = cli.main(
-        [
-            "verdict",
-            "import",
-            str(patch_path),
-            "--target",
-            str(bean_path),
-            "--state",
-            str(tmp_path / "s.yaml"),
-            "--allow-stale",
-            "--write",
-        ]
-    )
-    assert rc_write == 1
-    assert "not supported" in capsys.readouterr().err
-
-    # Beancount --target dry-run works and checks subscriptions.bean owner without copying
+    # Beancount --target dry-run works, prints planned ledger edits, and writes nothing.
     bean_patch = _write_patch(
         tmp_path / "bp.yaml",
         {
@@ -675,13 +658,16 @@ def test_beancount_dry_run_allowed_write_and_source_refused(
             "verdicts": [
                 {
                     "tx_id": "bc-placeholder",
-                    "fingerprint": _fp("2026-10-01", "gym monthly", "30.00"),
+                    "fingerprint": _fp("2026-10-01", "gym", "30.00"),
                     "verdict": "cancel",
                     "subscription_slug": "gym",
+                    "reviewed_at": "2026-10-05",
                 }
             ],
         },
     )
+    bean_before = bean_path.read_bytes()
+    subs_before = subs_path.read_bytes()
     rc_dry = cli.main(
         [
             "verdict",
@@ -691,11 +677,369 @@ def test_beancount_dry_run_allowed_write_and_source_refused(
             str(bean_path),
             "--state",
             str(tmp_path / "s.yaml"),
-            "--allow-stale",
         ]
     )
+    dry_out = capsys.readouterr().out
     assert rc_dry == 0
+    assert "ledger:" in dry_out
+    assert "would annotate 1 transaction(s)" in dry_out
+    assert "would edit 1 subscriptions.bean rule(s)" in dry_out
+    assert bean_path.read_bytes() == bean_before
+    assert subs_path.read_bytes() == subs_before
     assert not (tmp_path / "s.yaml").exists()
+
+    # Beancount --target --write now commits atomically in 2 loads (no longer refused).
+    rc_write = cli.main(
+        [
+            "verdict",
+            "import",
+            str(bean_patch),
+            "--target",
+            str(bean_path),
+            "--state",
+            str(tmp_path / "s.yaml"),
+            "--write",
+        ]
+    )
+    assert rc_write == 0
+    assert 'spendcomb_verdict: "cancel"' in bean_path.read_text(encoding="utf-8")
+    assert 'status: "canceled"' in subs_path.read_text(encoding="utf-8")
+    # Bean-only rule is never copied to state.yaml!
+    assert "gym" not in StateStore.load(tmp_path / "s.yaml").subscriptions
+
+
+def test_beancount_import_two_loads_parity_remap_multiline_and_rollback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    pytest.importorskip("beancount")
+    from spendcomb.adapters import beancount_adapter as ba
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached
+    from spendcomb.beancount_mutations import persist_refund_mutation, persist_verdict_mutation
+    from spendcomb.engine import run_scan
+
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    main_bean = ledger_dir / "main.bean"
+    subs_bean = ledger_dir / "subscriptions.bean"
+    subs_src = (
+        '2026-09-01 custom "spendcomb-subscription" "beanclub" 30.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  merchant_match: "^beanclub$"\n'
+        '  status: "active"\n'
+        "\n"
+        '2026-10-03 * "SubsTx" "Inline tx in subscriptions.bean"\n'
+        "  Expenses:Misc  9.00 USD\n"
+        "  Liabilities:CardA  -9.00 USD\n"
+    )
+    main_src = (
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Misc USD\n"
+        'include "subscriptions.bean"\n'
+        '2026-10-01 * "CafeA" "Latte"\n'
+        "  Expenses:Misc  5.00 USD\n"
+        "  Liabilities:CardA  -5.00 USD\n"
+        '2026-10-02 * "BeanClub" "Dues"\n'
+        "  Expenses:Misc  30.00 USD\n"
+        "  Liabilities:CardA  -30.00 USD\n"
+        '2026-10-04 * "StateClub" "Dues"\n'
+        "  Expenses:Misc  20.00 USD\n"
+        "  Liabilities:CardA  -20.00 USD\n"
+        '2026-10-05 * "NewClub" "Dues"\n'
+        "  Expenses:Misc  15.00 USD\n"
+        "  Liabilities:CardA  -15.00 USD\n"
+        '2026-10-06 * "DualClub" "Dues"\n'
+        "  Expenses:Misc  25.00 USD\n"
+        "  Liabilities:CardA  -25.00 USD\n"
+        '2026-10-07 * "MultiLine" "line one\n'
+        'line two"\n'
+        "  Expenses:Misc  11.00 USD\n"
+        "  Liabilities:CardA  -11.00 USD\n"
+    )
+    subs_bean.write_text(subs_src, encoding="utf-8")
+    main_bean.write_text(main_src, encoding="utf-8")
+    # Add dualclub to subscriptions.bean too so we test dual-file + state-only + bean-only + new.
+    subs_bean.write_text(
+        subs_src
+        + "\n"
+        + '2026-09-01 custom "spendcomb-subscription" "dualclub" 25.00 USD\n'
+        + '  account: "Liabilities:CardA"\n'
+        + '  cadence: "monthly"\n'
+        + '  merchant_match: "^dualclub$"\n'
+        + '  status: "active"\n',
+        encoding="utf-8",
+    )
+    state_path = tmp_path / "state.yaml"
+    StateStore(
+        subscriptions={
+            "stateclub": SubscriptionRule(
+                slug="stateclub",
+                merchant_match="^stateclub$",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("20.00"),
+                status="active",
+            ),
+            "dualclub": SubscriptionRule(
+                slug="dualclub",
+                merchant_match="^dualclub$",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("25.00"),
+                status="active",
+            ),
+        }
+    ).save(state_path)
+
+    # Load once outside monkeypatch just to capture real pre-edit tx_ids and fingerprints.
+    pre_txs = ba.load_beancount_transactions(main_bean)
+    by_payee = {t.payee: t for t in pre_txs}
+    patch_path = _write_patch(
+        tmp_path / "batch.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": by_payee["CafeA"].tx_id,
+                    "fingerprint": _fp("2026-10-01", "cafea", "5.00"),
+                    "verdict": "legit",
+                    "reviewed_at": "2026-10-10",
+                },
+                {
+                    "tx_id": by_payee["SubsTx"].tx_id,
+                    "fingerprint": _fp("2026-10-03", "substx", "9.00"),
+                    "verdict": "fraud",
+                    "reviewed_at": "2026-10-10",
+                },
+                {
+                    "tx_id": by_payee["BeanClub"].tx_id,
+                    "fingerprint": _fp("2026-10-02", "beanclub", "30.00"),
+                    "verdict": "cancel",
+                    "reviewed_at": "2026-10-10",
+                    "subscription_slug": "beanclub",
+                },
+                {
+                    "tx_id": by_payee["StateClub"].tx_id,
+                    "fingerprint": _fp("2026-10-04", "stateclub", "20.00"),
+                    "verdict": "cancel",
+                    "reviewed_at": "2026-10-10",
+                    "subscription_slug": "stateclub",
+                },
+                {
+                    "tx_id": by_payee["NewClub"].tx_id,
+                    "fingerprint": _fp("2026-10-05", "newclub", "15.00"),
+                    "verdict": "cancel",
+                    "reviewed_at": "2026-10-10",
+                    "subscription_slug": "newclub",
+                },
+                {
+                    "tx_id": by_payee["DualClub"].tx_id,
+                    "fingerprint": _fp("2026-10-06", "dualclub", "25.00"),
+                    "verdict": "cancel",
+                    "reviewed_at": "2026-10-10",
+                    "subscription_slug": "dualclub",
+                },
+                {
+                    "tx_id": by_payee["MultiLine"].tx_id,
+                    "fingerprint": _fp("2026-10-07", "multiline", "11.00"),
+                    "verdict": "ignore",
+                    "reviewed_at": "2026-10-10",
+                },
+            ],
+            "refunds": [
+                {
+                    "tx_id": by_payee["BeanClub"].tx_id,
+                    "fingerprint": _fp("2026-10-02", "beanclub", "30.00"),
+                    "subscription_slug": "beanclub",
+                    "expected_refund": "30.00",
+                    "refund_due_by": "2026-10-25",
+                },
+                {
+                    "tx_id": by_payee["StateClub"].tx_id,
+                    "fingerprint": _fp("2026-10-04", "stateclub", "20.00"),
+                    "subscription_slug": "stateclub",
+                    "expected_refund": "20.00",
+                    "refund_due_by": "2026-10-25",
+                },
+                {
+                    "tx_id": by_payee["NewClub"].tx_id,
+                    "fingerprint": _fp("2026-10-05", "newclub", "15.00"),
+                    "subscription_slug": "newclub",
+                    "expected_refund": "10.00",
+                    "refund_due_by": "2026-10-25",
+                },
+                {
+                    "tx_id": by_payee["DualClub"].tx_id,
+                    "fingerprint": _fp("2026-10-06", "dualclub", "25.00"),
+                    "subscription_slug": "dualclub",
+                    "expected_refund": "25.00",
+                    "refund_due_by": "2026-10-25",
+                },
+            ],
+        },
+    )
+
+    # 1. Step-failure rollback: simulate StateStore.save failure -> all files stay byte-identical.
+    main_before = main_bean.read_bytes()
+    subs_before = subs_bean.read_bytes()
+    state_before = state_path.read_bytes()
+    orig_save = StateStore.save
+
+    def _boom_save(self: StateStore, path: Path) -> Path:
+        raise OSError("simulated disk full")
+
+    monkeypatch.setattr(StateStore, "save", _boom_save)
+    rc_fail = cli.main(
+        [
+            "verdict",
+            "import",
+            str(patch_path),
+            "--target",
+            str(main_bean),
+            "--state",
+            str(state_path),
+            "--write",
+        ]
+    )
+    assert rc_fail == 1
+    assert main_bean.read_bytes() == main_before
+    assert subs_bean.read_bytes() == subs_before
+    assert state_path.read_bytes() == state_before
+    monkeypatch.setattr(StateStore, "save", orig_save)
+
+    # 2. Exact 2-load commit with bc-* remapping, multiline skip, and two-file rules.
+    load_calls = 0
+
+    def _counting_load(*a: Any, **kw: Any) -> Any:
+        nonlocal load_calls
+        load_calls += 1
+        return _load_beancount_uncached(*a, **kw)
+
+    monkeypatch.setattr(ba, "_load_beancount_uncached", _counting_load)
+    capsys.readouterr()
+    rc_ok = cli.main(
+        [
+            "verdict",
+            "import",
+            str(patch_path),
+            "--target",
+            str(main_bean),
+            "--state",
+            str(state_path),
+            "--write",
+        ]
+    )
+    out_ok = capsys.readouterr().out
+    assert rc_ok == 0
+    assert load_calls == 2
+    assert "annotated 6 transaction(s)" in out_ok
+    assert "1 skipped (multiline header)" in out_ok
+    assert "verdict ID(s) remapped" in out_ok
+
+    saved_state = StateStore.load(state_path)
+    assert "beanclub" not in saved_state.subscriptions  # bean-only never copied
+    assert saved_state.subscriptions["stateclub"].expected_refund == Decimal("20.00")
+    assert saved_state.subscriptions["dualclub"].status == "canceled"
+    assert saved_state.subscriptions["dualclub"].expected_refund == Decimal("25.00")
+    assert saved_state.subscriptions["newclub"].expected_amount == Decimal("15.00")
+    assert saved_state.subscriptions["newclub"].expected_refund == Decimal("10.00")
+    # Every remapped bc-* verdict matches the new post-edit transaction IDs.
+    post_txs = ba.load_beancount_transactions(main_bean)
+    post_ids = {t.tx_id for t in post_txs}
+    assert set(saved_state.verdicts.keys()).issubset(post_ids)
+    # MultiLine tx was skipped on disk, yet its verdict IS in state.yaml.
+    ml_tx = next(t for t in post_txs if t.payee == "MultiLine")
+    assert saved_state.verdicts[ml_tx.tx_id].verdict == "ignore"
+    # Zero load errors and zero conflicts on next scan.
+    _, post_errs, _ = _load_beancount_uncached(main_bean)
+    assert post_errs == []
+    from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+    from spendcomb.state import merge_subscription_rules
+
+    merged = merge_subscription_rules(saved_state, load_user_subscription_directives(ledger_dir))
+    assert merged.subscriptions["beanclub"].status == "canceled"
+    assert merged.subscriptions["beanclub"].expected_refund == Decimal("30.00")
+    assert merged.subscriptions["dualclub"].status == "canceled"
+    res_import = run_scan(post_txs, state=merged, as_of_date=datetime.date(2026, 11, 1))
+    assert {f.rule_id for f in res_import.findings if f.rule_id == "refund_overdue"}
+
+    # 3. Fava parity spot-check on an identical fresh ledger.
+    fava_dir = tmp_path / "fava"
+    fava_dir.mkdir()
+    f_main = fava_dir / "main.bean"
+    f_subs = fava_dir / "subscriptions.bean"
+    f_state = fava_dir / "state.yaml"
+    f_main.write_text(main_src, encoding="utf-8")
+    f_subs.write_text(
+        subs_src
+        + "\n"
+        + '2026-09-01 custom "spendcomb-subscription" "dualclub" 25.00 USD\n'
+        + '  account: "Liabilities:CardA"\n'
+        + '  cadence: "monthly"\n'
+        + '  merchant_match: "^dualclub$"\n'
+        + '  status: "active"\n',
+        encoding="utf-8",
+    )
+    f_cfg = SpendCombConfig()
+    f_txs = ba.load_beancount_transactions(f_main)
+    f_cafe = next(t for t in f_txs if t.payee == "CafeA")
+    persist_verdict_mutation(
+        tx_id=f_cafe.tx_id,
+        verdict="legit",
+        reviewed_at=datetime.date(2026, 10, 10),
+        state_path=f_state,
+        cfg=f_cfg,
+        target_path=f_main,
+        fmt="beancount",
+        write_beancount=True,
+        resolve_from_ledger=True,
+    )
+    f_txs2 = ba.load_beancount_transactions(f_main)
+    f_bean = next(t for t in f_txs2 if t.payee == "BeanClub")
+    persist_verdict_mutation(
+        tx_id=f_bean.tx_id,
+        verdict="cancel",
+        reviewed_at=datetime.date(2026, 10, 10),
+        subscription_slug="beanclub",
+        state_path=f_state,
+        cfg=f_cfg,
+        target_path=f_main,
+        fmt="beancount",
+        write_beancount=True,
+        resolve_from_ledger=True,
+    )
+    persist_refund_mutation(
+        action="set",
+        slug="beanclub",
+        state_path=f_state,
+        cfg=f_cfg,
+        target_path=f_main,
+        fmt="beancount",
+        write_beancount=True,
+        expected_refund=Decimal("30.00"),
+        refund_due_by=datetime.date(2026, 10, 25),
+        account="Liabilities:CardA",
+        currency="USD",
+    )
+    f_merged = merge_subscription_rules(
+        StateStore.load(f_state), load_user_subscription_directives(fava_dir)
+    )
+    assert f_merged.subscriptions["beanclub"].status == merged.subscriptions["beanclub"].status
+    assert (
+        f_merged.subscriptions["beanclub"].expected_refund
+        == merged.subscriptions["beanclub"].expected_refund
+    )
+    assert (
+        f_merged.subscriptions["beanclub"].refund_due_by
+        == merged.subscriptions["beanclub"].refund_due_by
+    )
+    assert (
+        f_merged.subscriptions["beanclub"].refund_requested_at
+        == merged.subscriptions["beanclub"].refund_requested_at
+    )
 
 
 def test_validation_rejects_bad_limits_and_duplicates(tmp_path: Path) -> None:

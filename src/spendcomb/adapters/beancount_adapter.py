@@ -64,6 +64,17 @@ class _FileSnapshot:
 
 
 @dataclass(frozen=True)
+class VerdictBatchPlan:
+    """Prepared multi-file Beancount verdict annotations from one ledger load."""
+
+    edits_by_path: dict[Path, tuple[str, str]]
+    annotated: int
+    unchanged: int
+    skipped_no_tx: int
+    skipped_multiline: int
+
+
+@dataclass(frozen=True)
 class _TxLocation:
     target: Path
     lineno: int
@@ -959,11 +970,10 @@ class BeancountAdapter:
                         fp_matches.append(loc)
         return fp_matches[0] if len(fp_matches) == 1 else None
 
-    def _prepare_annotation_edit(
+    def _apply_annotation_to_lines(
         self,
-        pre_entries: Sequence[Any],
-        bc_data: Any,
-        tx_id: str,
+        lines: list[str],
+        loc: _TxLocation,
         *,
         tags: Sequence[str] = (),
         tags_to_remove: Sequence[str] = (),
@@ -975,24 +985,16 @@ class BeancountAdapter:
         only_remove_owned_anomaly: bool = False,
         track_verdict_provenance: bool = False,
         is_fraud_verdict: bool = False,
-        fallback_fingerprint: str = "",
-    ) -> tuple[Path, str, str] | None:
+    ) -> str:
         use_flag = (
             False
             if (unflag and flag is None)
             else (self.flag_transactions if flag is None else flag)
         )
-        loc = self._find_tx_location(
-            pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
-        )
-        if loc is None:
-            return None
-        target = _confine_path(loc.target, self.ledger_root)
-        original = _read_utf8_strict(target)
-        lines = _split_lf_keepends(original)
         header_idx = loc.lineno - 1
         if header_idx < 0 or header_idx >= len(lines):
-            return None
+            return "multiline"
+        orig_header = lines[header_idx]
         owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = _resolve_header_actions(
             loc,
             tags_to_remove=tags_to_remove,
@@ -1002,7 +1004,7 @@ class BeancountAdapter:
             only_remove_owned_anomaly=only_remove_owned_anomaly,
         )
         delta = _rewrite_header_line_with_delta(
-            lines[header_idx],
+            orig_header,
             expected_date=loc.expected_date,
             tags_to_add=tags,
             tags_to_remove=eff_tags_to_remove,
@@ -1010,8 +1012,7 @@ class BeancountAdapter:
             unflag=effective_unflag,
         )
         if delta is None:
-            # Multiline header or shifted line — leave .bean untouched cleanly.
-            return None
+            return "multiline"
         rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
         eff_meta = dict(metadata or {})
         eff_remove = list(keys_to_remove)
@@ -1034,8 +1035,149 @@ class BeancountAdapter:
             if not header_has_anomaly:
                 eff_remove.append("spendcomb_tagged")
         lines[header_idx] = rewritten
-        _update_metadata_block(lines, header_idx, eff_meta, keys_to_remove=eff_remove)
+        meta_changed = _update_metadata_block(
+            lines, header_idx, eff_meta, keys_to_remove=eff_remove
+        )
+        return "annotated" if (rewritten != orig_header or meta_changed) else "unchanged"
+
+    def _prepare_annotation_edit(
+        self,
+        pre_entries: Sequence[Any],
+        bc_data: Any,
+        tx_id: str,
+        *,
+        tags: Sequence[str] = (),
+        tags_to_remove: Sequence[str] = (),
+        metadata: dict[str, str] | None = None,
+        keys_to_remove: Sequence[str] = (),
+        flag: bool | None = None,
+        unflag: bool = False,
+        unflag_only_if_prior_fraud: bool = False,
+        only_remove_owned_anomaly: bool = False,
+        track_verdict_provenance: bool = False,
+        is_fraud_verdict: bool = False,
+        fallback_fingerprint: str = "",
+    ) -> tuple[Path, str, str] | None:
+        loc = self._find_tx_location(
+            pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
+        )
+        if loc is None:
+            return None
+        target = _confine_path(loc.target, self.ledger_root)
+        original = _read_utf8_strict(target)
+        lines = _split_lf_keepends(original)
+        outcome = self._apply_annotation_to_lines(
+            lines,
+            loc,
+            tags=tags,
+            tags_to_remove=tags_to_remove,
+            metadata=metadata,
+            keys_to_remove=keys_to_remove,
+            flag=flag,
+            unflag=unflag,
+            unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
+            only_remove_owned_anomaly=only_remove_owned_anomaly,
+            track_verdict_provenance=track_verdict_provenance,
+            is_fraud_verdict=is_fraud_verdict,
+        )
+        if outcome == "multiline":
+            # Multiline header or shifted line — leave .bean untouched cleanly.
+            return None
         return target, original, "".join(lines)
+
+    def _index_tx_locations(self, entries: Sequence[Any], bc_data: Any) -> dict[str, _TxLocation]:
+        locs: dict[str, _TxLocation] = {}
+        for entry in entries:
+            prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
+            for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
+                refs = dict(tx.external_refs)
+                rel_file = refs.get("source_file", "")
+                lineno = int(refs.get("source_line", "0"))
+                if not rel_file or lineno <= 0:
+                    continue
+                locs.setdefault(
+                    tx.tx_id,
+                    _TxLocation(
+                        target=_confine_path(self.ledger_root / rel_file, self.ledger_root),
+                        lineno=lineno,
+                        expected_date=tx.posted_date,
+                        prior_verdict=tx.verdict,
+                        prior_status=prior_status,
+                        prior_tagged=prior_tagged,
+                        prior_flagged=prior_flagged,
+                    ),
+                )
+        return locs
+
+    def _group_verdict_batch(
+        self,
+        verdicts: Sequence[VerdictRecord],
+        tx_locs: Mapping[str, _TxLocation],
+    ) -> tuple[dict[Path, list[tuple[VerdictRecord, _TxLocation]]], int]:
+        grouped: dict[Path, list[tuple[VerdictRecord, _TxLocation]]] = {}
+        seen_directives: dict[tuple[Path, int], VerdictRecord] = {}
+        skipped_no_tx = 0
+        for rec in verdicts:
+            loc = tx_locs.get(rec.tx_id)
+            if loc is None:
+                skipped_no_tx += 1
+                continue
+            key = (loc.target.resolve(), loc.lineno)
+            prior = seen_directives.get(key)
+            if prior is not None:
+                if (prior.verdict, prior.reviewed_at, prior.note) != (
+                    rec.verdict,
+                    rec.reviewed_at,
+                    rec.note,
+                ):
+                    raise ConfigurationError(
+                        f"Conflicting verdicts for multi-posting directive "
+                        f"{loc.target.name}:{loc.lineno} ({prior.tx_id!r} vs {rec.tx_id!r})"
+                    )
+                continue
+            seen_directives[key] = rec
+            grouped.setdefault(loc.target, []).append((rec, loc))
+        return grouped, skipped_no_tx
+
+    def prepare_verdict_batch_edits(
+        self,
+        verdicts: Sequence[VerdictRecord],
+        *,
+        pre_entries: Sequence[Any],
+        bc_data: Any,
+    ) -> VerdictBatchPlan:
+        """Prepare bottom-up multi-file verdict annotations from one pre-loaded ledger."""
+        tx_locs = self._index_tx_locations(pre_entries, bc_data)
+        grouped, skipped_no_tx = self._group_verdict_batch(verdicts, tx_locs)
+        edits_by_path: dict[Path, tuple[str, str]] = {}
+        annotated = 0
+        unchanged = 0
+        skipped_multiline = 0
+        for target in sorted(grouped):
+            original = _read_utf8_strict(target)
+            lines = _split_lf_keepends(original)
+            for rec, loc in sorted(grouped[target], key=lambda item: item[1].lineno, reverse=True):
+                kwargs = self._verdict_annotation_kwargs(
+                    rec, flag_transactions=self.flag_transactions
+                )
+                kwargs.pop("fallback_fingerprint", None)
+                outcome = self._apply_annotation_to_lines(lines, loc, **kwargs)
+                if outcome == "multiline":
+                    skipped_multiline += 1
+                elif outcome == "unchanged":
+                    unchanged += 1
+                else:
+                    annotated += 1
+            updated = "".join(lines)
+            if updated != original:
+                edits_by_path[target] = (original, updated)
+        return VerdictBatchPlan(
+            edits_by_path=edits_by_path,
+            annotated=annotated,
+            unchanged=unchanged,
+            skipped_no_tx=skipped_no_tx,
+            skipped_multiline=skipped_multiline,
+        )
 
     @staticmethod
     def _verdict_annotation_kwargs(

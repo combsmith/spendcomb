@@ -231,3 +231,121 @@ def test_beancount_batch_annotate_property_idempotent_and_valid(
         assert second.files_written == ()
         assert main.read_bytes() == main_bytes
         assert sub.read_bytes() == sub_bytes
+
+
+@given(
+    payee=st.text(_SAFE_CHARS, min_size=1, max_size=20),
+    comment=st.text(_SAFE_CHARS, min_size=0, max_size=20),
+    cents=st.integers(min_value=1, max_value=99999),
+    flag_tx=st.booleans(),
+    use_crlf=st.booleans(),
+    verdict=st.sampled_from(["legit", "fraud", "cancel", "ignore"]),
+)
+def test_beancount_batched_verdict_import_property_valid_and_lossless(
+    payee: str,
+    comment: str,
+    cents: int,
+    flag_tx: bool,
+    use_crlf: bool,
+    verdict: str,
+) -> None:
+    from decimal import Decimal
+
+    from spendcomb.beancount_mutations import apply_beancount_verdict_patch
+    from spendcomb.config import SpendCombConfig
+    from spendcomb.normalize import normalize_merchant
+    from spendcomb.state import tx_fingerprint
+    from spendcomb.verdict_patch import parse_verdict_patch_data
+
+    eol = "\r\n" if use_crlf else "\n"
+    amount_str = f"{cents // 100}.{cents % 100:02d}"
+    comment_part = f" ; {comment}" if comment else ""
+    bal_str = f"{(cents * 2) // 100}.{(cents * 2) % 100:02d}"
+    main_src = (
+        f'option "operating_currency" "USD"{eol}'
+        f'include "subscriptions.bean"{eol}'
+        f"2026-01-01 open Liabilities:CardA USD{eol}"
+        f"2026-01-01 open Expenses:Misc USD{eol}"
+        f'2026-12-01 * "{payee}" "First"{comment_part}{eol}'
+        f'  spendcomb_id: "VI-1"{eol}'
+        f"  Liabilities:CardA -{amount_str} USD{eol}"
+        f"  Expenses:Misc {amount_str} USD{eol}"
+        f'2026-12-02 * "{payee}" "Second"{comment_part}{eol}'
+        f'  spendcomb_id: "VI-2"{eol}'
+        f"  Liabilities:CardA -{amount_str} USD{eol}"
+        f"  Expenses:Misc {amount_str} USD{eol}"
+        f"2026-12-03 balance Liabilities:CardA -{bal_str} USD{eol}"
+    )
+    subs_src = (
+        f'2026-11-01 custom "spendcomb-subscription" "club" {amount_str} USD{eol}'
+        f'  account: "Liabilities:CardA"{eol}'
+        f'  cadence: "monthly"{eol}'
+        f'  merchant_match: "^club$"{eol}'
+        f'  status: "active"{eol}'
+    )
+    m1 = normalize_merchant(payee, "First")
+    m2 = normalize_merchant(payee, "Second")
+    fp1 = tx_fingerprint(
+        "Liabilities:CardA", "USD", datetime.date(2026, 12, 1), Decimal(amount_str), m1
+    )
+    fp2 = tx_fingerprint(
+        "Liabilities:CardA", "USD", datetime.date(2026, 12, 2), Decimal(amount_str), m2
+    )
+    v1: dict[str, str] = {
+        "tx_id": "VI-1",
+        "fingerprint": fp1,
+        "verdict": verdict,
+        "reviewed_at": "2026-12-10",
+    }
+    if verdict == "cancel":
+        v1["subscription_slug"] = "club"
+    patch = parse_verdict_patch_data(
+        {
+            "schema_version": 1,
+            "verdicts": [
+                v1,
+                {
+                    "tx_id": "VI-2",
+                    "fingerprint": fp2,
+                    "verdict": "legit",
+                    "reviewed_at": "2026-12-10",
+                },
+            ],
+            "refunds": [
+                {
+                    "tx_id": "VI-1",
+                    "fingerprint": fp1,
+                    "subscription_slug": "club",
+                    "expected_refund": amount_str,
+                    "refund_due_by": "2026-12-25",
+                }
+            ],
+        }
+    )
+    with tempfile.TemporaryDirectory() as tmp:
+        main = Path(tmp) / "main.bean"
+        subs = Path(tmp) / "subscriptions.bean"
+        state = Path(tmp) / "state.yaml"
+        main.write_bytes(main_src.encode("utf-8"))
+        subs.write_bytes(subs_src.encode("utf-8"))
+        cfg = SpendCombConfig(flag_transactions=flag_tx)
+        apply_beancount_verdict_patch(
+            patch,
+            target_path=main,
+            state_path=state,
+            cfg=cfg,
+            write=True,
+            default_reviewed_at=datetime.date(2026, 12, 10),
+        )
+        _, errors, _ = _load_beancount_uncached(main)
+        assert errors == []
+        out_main = main.read_text(encoding="utf-8")
+        assert (
+            f"balance Liabilities:CardA -{(cents * 2) // 100}.{(cents * 2) % 100:02d} USD"
+            in out_main
+        )
+        if comment:
+            assert f"; {comment}" in out_main
+        if use_crlf:
+            raw_b = main.read_bytes().decode("utf-8")
+            assert "\r\n" in raw_b and "\n" not in raw_b.replace("\r\n", "")

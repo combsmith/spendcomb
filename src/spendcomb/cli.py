@@ -27,23 +27,25 @@ from spendcomb.adapters import (
 )
 from spendcomb.beancount_mutations import (
     PatchImportResult,
+    apply_beancount_verdict_patch,
+    build_bc_id_remap,
     is_beancount_target,
     persist_refund_mutation,
     persist_verdict_mutation,
     plan_and_apply_verdict_patch,
+    remap_saved_verdicts,
     state_file_lock,
     validate_rule_owner,
 )
 from spendcomb.config import NotifierConfig, SpendCombConfig, load_config
 from spendcomb.engine import run_scan
-from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, SpendCombError
+from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import (
     CadenceType,
     Finding,
     ScanResult,
     SubscriptionRule,
     Transaction,
-    VerdictRecord,
     VerdictType,
 )
 from spendcomb.normalize import normalize_account, normalize_merchant, reconcile_transactions
@@ -407,88 +409,6 @@ def _merge_beancount_store(
     )
 
 
-def _group_txs_by_source_file(txs: Sequence[Transaction]) -> dict[str, list[Transaction]]:
-    grouped: dict[str, list[Transaction]] = {}
-    for tx in txs:
-        rel_file = dict(tx.external_refs).get("source_file")
-        if rel_file:
-            grouped.setdefault(rel_file, []).append(tx)
-    return grouped
-
-
-def _build_bc_id_remap(
-    pre_txs: Sequence[Transaction],
-    post_txs: Sequence[Transaction],
-) -> dict[str, str]:
-    pre_by_file = _group_txs_by_source_file(pre_txs)
-    post_by_file = _group_txs_by_source_file(post_txs)
-    remap: dict[str, str] = {}
-    for rel_file, old_list in pre_by_file.items():
-        new_list = post_by_file.get(rel_file, ())
-        if len(old_list) != len(new_list):
-            raise LedgerRollbackError(
-                f"Transaction count changed in {rel_file} during annotation "
-                f"({len(old_list)}->{len(new_list)}); rolled back."
-            )
-        for old_tx, new_tx in zip(old_list, new_list, strict=True):
-            old_sig = (
-                old_tx.posted_date,
-                old_tx.account,
-                old_tx.currency,
-                old_tx.amount,
-                old_tx.payee,
-            )
-            new_sig = (
-                new_tx.posted_date,
-                new_tx.account,
-                new_tx.currency,
-                new_tx.amount,
-                new_tx.payee,
-            )
-            if old_sig != new_sig:
-                raise LedgerRollbackError(
-                    f"Transaction identity mismatch in {rel_file} during annotation; rolled back."
-                )
-            if old_tx.tx_id.startswith("bc-") and old_tx.tx_id != new_tx.tx_id:
-                remap[old_tx.tx_id] = new_tx.tx_id
-    return remap
-
-
-def _remap_single_verdict(
-    key: str,
-    rec: VerdictRecord,
-    remap: Mapping[str, str],
-) -> tuple[str, VerdictRecord, bool]:
-    if key not in remap:
-        return key, rec, False
-    new_id = remap[key]
-    old_placeholder = tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), key)
-    # Never promote an ID-only verdict to a content fingerprint, which would broaden suppression
-    # onto sibling same-day charges sharing identical fields.
-    eff_fp = (
-        tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), new_id)
-        if rec.fingerprint == old_placeholder
-        else rec.fingerprint
-    )
-    return new_id, replace(rec, tx_id=new_id, fingerprint=eff_fp), True
-
-
-def _remap_saved_verdicts(raw_store: StateStore, remap: Mapping[str, str]) -> int:
-    if not remap or not raw_store.verdicts:
-        return 0
-    new_verdicts: dict[str, VerdictRecord] = {}
-    remapped = 0
-    for key, rec in raw_store.verdicts.items():
-        dst_id, updated_rec, changed = _remap_single_verdict(key, rec, remap)
-        if dst_id in new_verdicts:
-            raise ConfigurationError(f"Verdict ID collision while remapping {key} -> {dst_id}")
-        new_verdicts[dst_id] = updated_rec
-        remapped += int(changed)
-    if remapped > 0:
-        raw_store.verdicts = new_verdicts
-    return remapped
-
-
 def _remap_scan_result(result: ScanResult, remap: Mapping[str, str]) -> ScanResult:
     if not remap:
         return result
@@ -612,12 +532,12 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> tuple[ScanResult, Path]:
                 post_txs.extend(
                     _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
                 )
-            remap = _build_bc_id_remap(pre_txs, post_txs)
+            remap = build_bc_id_remap(pre_txs, post_txs)
             # Prepare the remapped result first so state is saved last: any failure
             # during preparation triggers ledger rollback before state is mutated.
             new_result = _remap_scan_result(result, remap)
             if state_path is not None and raw_store.verdicts:
-                count = _remap_saved_verdicts(raw_store, remap)
+                count = remap_saved_verdicts(raw_store, remap)
                 if count > 0:
                     raw_store.save(state_path)
                     remapped = count
@@ -1311,6 +1231,22 @@ def _format_verdict_import_summary(res: PatchImportResult) -> str:
             f"  - refund {terminal_safe_text(item.identifier)} -> "
             f"{terminal_safe_text(item.detail)} ({item.status}){stale_tag}"
         )
+    bean_parts: list[str] = []
+    if res.bean_annotated:
+        verb = "annotated" if res.written else "would annotate"
+        bean_parts.append(f"{verb} {res.bean_annotated} transaction(s)")
+    if res.subs_bean_edits:
+        verb = "edited" if res.written else "would edit"
+        bean_parts.append(f"{verb} {res.subs_bean_edits} subscriptions.bean rule(s)")
+    if res.subs_bean_appends:
+        verb = "appended" if res.written else "would append"
+        bean_parts.append(f"{verb} {res.subs_bean_appends} subscriptions.bean rule(s)")
+    if res.bean_skipped_multiline:
+        bean_parts.append(f"{res.bean_skipped_multiline} skipped (multiline header)")
+    if res.remapped_verdict_ids:
+        bean_parts.append(f"{res.remapped_verdict_ids} verdict ID(s) remapped")
+    if bean_parts:
+        lines.append("  ledger: " + ", ".join(bean_parts))
     return "\n".join(lines) + "\n"
 
 
@@ -1420,6 +1356,22 @@ def _load_import_transactions(
     return list(reconciled.transactions), bean_rules
 
 
+def _load_extra_source_batches(
+    source_specs: Sequence[tuple[Path | str, str]],
+    cfg: SpendCombConfig,
+) -> tuple[list[tuple[str, Sequence[Transaction]]], frozenset[str]]:
+    from spendcomb.adapters import _load_source_batches, _resolve_source_specs
+
+    if not source_specs:
+        return [], frozenset()
+    resolved = _resolve_source_specs(source_specs)
+    csv_warnings: list[str] = []
+    batches, removed = _load_source_batches(resolved, cfg, csv_warnings)
+    for warning in dict.fromkeys(csv_warnings):
+        sys.stderr.write(warning + "\n")
+    return batches, removed
+
+
 def _handle_verdict_import(args: argparse.Namespace) -> int:
     patch_path = _sanitize_cli_path(args.patch)
     state_path = _sanitize_cli_path(args.state)
@@ -1430,13 +1382,24 @@ def _handle_verdict_import(args: argparse.Namespace) -> int:
             "Provide --target or --source to verify patch fingerprints, "
             "or pass --allow-stale to accept rows without transaction verification"
         )
-    if bean_target is not None and args.write:
-        raise ConfigurationError("Beancount ledger writes are not supported by verdict import yet")
-
     patch = parse_verdict_patch(patch_path)
-    reconciled_txs, bean_rules = _load_import_transactions(
-        source_specs, bean_target, state_path, cfg
-    )
+    if bean_target is not None:
+        extra_specs = source_specs[1:]
+        extra_batches, extra_removed = _load_extra_source_batches(extra_specs, cfg)
+        res = apply_beancount_verdict_patch(
+            patch,
+            target_path=bean_target,
+            state_path=state_path,
+            cfg=cfg,
+            extra_batches=extra_batches,
+            extra_removed=extra_removed,
+            allow_stale=bool(args.allow_stale),
+            write=bool(args.write),
+        )
+        sys.stdout.write(_format_verdict_import_summary(res))
+        return 0
+
+    reconciled_txs, bean_rules = _load_import_transactions(source_specs, None, state_path, cfg)
 
     def _match_fn(raw_store: StateStore) -> MatchedPatch:
         if not source_specs:
