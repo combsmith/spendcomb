@@ -502,12 +502,15 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
                     _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
                 )
             remap = _build_bc_id_remap(pre_txs, post_txs)
+            # Prepare the remapped result first so state is saved last: any failure
+            # during preparation triggers ledger rollback before state is mutated.
+            new_result = _remap_scan_result(result, remap)
             if state_path is not None and raw_store.verdicts:
                 count = _remap_saved_verdicts(raw_store, remap)
                 if count > 0:
                     raw_store.save(state_path)
                     remapped = count
-            result = _remap_scan_result(result, remap)
+            result = new_result
 
         batch_res, _ = adapter._annotate_findings_batch_locked(
             result.findings,

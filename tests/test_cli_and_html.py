@@ -1932,3 +1932,79 @@ def test_cli_scan_annotate_ledger_dry_run_write_remap_and_exits(
     fth_out2 = json.loads(capsys.readouterr().out)
     assert fth_bean.read_bytes() == fth_bytes1
     assert fth_out2["findings"] == fth_out1["findings"]
+
+
+def test_cli_annotate_remap_with_included_file_and_explicit_id(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Per-file ordinal pairing across an include keeps verdicts on the same transaction."""
+    from spendcomb.adapters import beancount_adapter
+    from spendcomb.state import StateStore
+
+    main = tmp_path / "main.bean"
+    inc = tmp_path / "extra.bean"
+    state = tmp_path / "state.yaml"
+    main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "extra.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:General USD\n"
+        '2026-12-01 * "IncShop" "Explicit"\n'
+        '  spendcomb_id: "EXPL-1"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n",
+        encoding="utf-8",
+    )
+    inc.write_text(
+        '2026-12-02 * "IncDup" "One"\n'
+        "  Expenses:General  44.00 USD\n"
+        "  Liabilities:CardA  -44.00 USD\n"
+        '2026-12-02 * "IncDup" "Two"\n'
+        "  Expenses:General  44.00 USD\n"
+        "  Liabilities:CardA  -44.00 USD\n",
+        encoding="utf-8",
+    )
+    txs = beancount_adapter.BeancountAdapter(main).load_transactions()
+    explicit = next(t for t in txs if t.tx_id == "EXPL-1")
+    second_inc = max(
+        (t for t in txs if t.tx_id != "EXPL-1"),
+        key=lambda t: int(dict(t.external_refs)["source_line"]),
+    )
+    for tid in (explicit.tx_id, second_inc.tx_id):
+        assert (
+            cli.main(
+                [
+                    "verdict",
+                    "set",
+                    "--write",
+                    "--state",
+                    str(state),
+                    "--reviewed-at",
+                    "2026-12-03",
+                    tid,
+                    "legit",
+                ]
+            )
+            == 0
+        )
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(main),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    verdicts = StateStore.load(state).verdicts
+    assert "EXPL-1" in verdicts
+    post_ids = {t.tx_id for t in beancount_adapter.BeancountAdapter(main).load_transactions()}
+    assert set(verdicts) <= post_ids
