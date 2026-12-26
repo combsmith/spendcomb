@@ -2623,8 +2623,6 @@ def test_verdict_import_source_without_source_format_autodetects(tmp_path: Path)
     src.write_text("date,amount\n", encoding="utf-8")
     tgt = tmp_path / "t.csv"
     tgt.write_text("date,amount\n", encoding="utf-8")
-    ns = argparse.Namespace(
-        target=str(tgt), sources=[str(src)], source_formats=[], fmt="csv"
-    )
+    ns = argparse.Namespace(target=str(tgt), sources=[str(src)], source_formats=[], fmt="csv")
     specs, _ = cli._resolve_import_sources(ns)
     assert [fmt for _, fmt in specs] == ["csv", "auto"]
