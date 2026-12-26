@@ -44,6 +44,35 @@ def tx_fingerprint(
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
+def tx_candidate_fingerprints(
+    tx: Transaction,
+    *,
+    account_aliases: dict[str, str] | None = None,
+    merchant_aliases: dict[str, str] | None = None,
+    subscriptions: Sequence[SubscriptionRule] = (),
+) -> tuple[str, str, str, frozenset[str]]:
+    """Return canonical account, merchant key, primary fingerprint, and all finding variants."""
+    canonical_acct = normalize_account(tx.account, account_aliases)
+    canonical_mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases or {})
+    canonical_fp = tx_fingerprint(
+        canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey
+    )
+    candidates = {
+        canonical_fp,
+        tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, "dormant_account"),
+    }
+    for sub in subscriptions:
+        if (
+            sub.account == canonical_acct
+            and sub.currency == tx.currency
+            and merchant_pattern_matches(sub.merchant_match, canonical_mkey)
+        ):
+            candidates.add(
+                tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, sub.slug)
+            )
+    return canonical_acct, canonical_mkey, canonical_fp, frozenset(candidates)
+
+
 def resolve_target_transaction(
     transactions: Sequence[Transaction],
     *,
@@ -54,33 +83,18 @@ def resolve_target_transaction(
     subscriptions: Sequence[SubscriptionRule] = (),
 ) -> tuple[str, str, Transaction]:
     """Resolve exact tx_id first, else require an unambiguous finding fingerprint match."""
-    merch_map = merchant_aliases or {}
     fp_matches: list[tuple[str, str, Transaction]] = []
     for tx in transactions:
-        canonical_acct = normalize_account(tx.account, account_aliases)
-        canonical_mkey = normalize_merchant(tx.payee, tx.narration, merch_map)
-        canonical_fp = tx_fingerprint(
-            canonical_acct, tx.currency, tx.posted_date, tx.amount, canonical_mkey
+        _, canonical_mkey, canonical_fp, candidates = tx_candidate_fingerprints(
+            tx,
+            account_aliases=account_aliases,
+            merchant_aliases=merchant_aliases,
+            subscriptions=subscriptions,
         )
         if tx.tx_id == tx_id:
             return canonical_fp, canonical_mkey, tx
         if not supplied_fp:
             continue
-        candidates = {
-            canonical_fp,
-            tx_fingerprint(
-                canonical_acct, tx.currency, tx.posted_date, tx.amount, "dormant_account"
-            ),
-        }
-        for sub in subscriptions:
-            if (
-                sub.account == canonical_acct
-                and sub.currency == tx.currency
-                and merchant_pattern_matches(sub.merchant_match, canonical_mkey)
-            ):
-                candidates.add(
-                    tx_fingerprint(canonical_acct, tx.currency, tx.posted_date, tx.amount, sub.slug)
-                )
         if supplied_fp in candidates:
             fp_matches.append((canonical_fp, canonical_mkey, tx))
     if len(fp_matches) == 1:

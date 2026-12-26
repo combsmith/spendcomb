@@ -52,6 +52,10 @@ Supported `--format` values: `auto`, `csv`, `ofx`, `plaid`, `simplefin`, `hledge
 # Record a triage verdict (writes spendcomb_status: "reviewed", #anomaly on fraud, clears stale owned #anomaly; respects --config flag_transactions)
 spendcomb verdict set --write --config spendcomb.yaml --state state.yaml --target path/to/main.bean --note "Unrecognized charge" -- "<tx_id>" fraud
 
+# Batch-import a schema v1 YAML verdict patch (dry-run without --write; Beancount --write arrives separately)
+spendcomb verdict import patch.yaml --target path/to/export.csv --state state.yaml
+spendcomb verdict import patch.yaml --target path/to/export.csv --state state.yaml --write
+
 # Track or clear an expected refund (pass --target path/to/main.bean to update subscriptions.bean directly)
 spendcomb refund set --write --state state.yaml --target path/to/main.bean streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD --cadence monthly
 spendcomb refund clear --write --state state.yaml --target path/to/main.bean streamco --cleared-at 2026-11-20

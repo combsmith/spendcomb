@@ -26,9 +26,11 @@ from spendcomb.adapters import (
     load_transactions_auto,
 )
 from spendcomb.beancount_mutations import (
+    PatchImportResult,
     is_beancount_target,
     persist_refund_mutation,
     persist_verdict_mutation,
+    plan_and_apply_verdict_patch,
     state_file_lock,
     validate_rule_owner,
 )
@@ -44,7 +46,7 @@ from spendcomb.models import (
     VerdictRecord,
     VerdictType,
 )
-from spendcomb.normalize import normalize_account, normalize_merchant
+from spendcomb.normalize import normalize_account, normalize_merchant, reconcile_transactions
 from spendcomb.notifiers import HomeAssistantNotifier, WebhookNotifier
 from spendcomb.notifiers.webhook import filter_new_findings
 from spendcomb.notify_state import NotifyStateStore
@@ -62,6 +64,7 @@ from spendcomb.ui.html_report import (
     validate_html_command_paths,
     write_html_report,
 )
+from spendcomb.verdict_patch import MatchedPatch, match_patch_rows, parse_verdict_patch
 
 if TYPE_CHECKING:
     from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
@@ -251,6 +254,62 @@ def build_parser() -> argparse.ArgumentParser:
     vset.add_argument("--state", type=Path, default=Path("state.yaml"))
     vset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     vset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
+
+    vimp = verdict_sub.add_parser(
+        "import", help="Import a schema v1 YAML patch of verdicts and refunds."
+    )
+    vimp.add_argument("patch", type=Path, help="Path to YAML verdict patch file.")
+    vimp.add_argument("--state", type=Path, default=Path("state.yaml"))
+    vimp.add_argument(
+        "--target",
+        default=None,
+        help="Primary ledger/export path or SimpleFIN URL to verify fingerprints.",
+    )
+    vimp.add_argument(
+        "--source",
+        action="append",
+        default=[],
+        dest="sources",
+        help="Additional non-Beancount input source path or SimpleFIN URL (repeatable).",
+    )
+    vimp.add_argument(
+        "--source-format",
+        action="append",
+        default=[],
+        dest="source_formats",
+        help="Format override paired with --source by order (repeatable).",
+    )
+    vimp.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
+    vimp.add_argument(
+        "--format",
+        dest="fmt",
+        default="auto",
+        choices=_VALID_FORMATS,
+        help="Input adapter format for --target (default: auto).",
+    )
+    vimp.add_argument(
+        "--csv-preset",
+        default=None,
+        help="Built-in CSV bank preset, configured csv_profiles name, or 'auto'.",
+    )
+    vimp.add_argument(
+        "--csv-rules",
+        type=Path,
+        default=None,
+        help="Path to an hledger .csv.rules file (safe 6-directive subset; CSV only).",
+    )
+    vimp.add_argument(
+        "--csv-amount-sign",
+        choices=("outflow_positive", "outflow_negative"),
+        default=None,
+        help="Override CSV Amount column sign convention.",
+    )
+    vimp.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="Accept stale patch rows when fingerprints do not match loaded transactions.",
+    )
+    vimp.add_argument("--write", action="store_true", help="Apply patch atomically to state.yaml.")
 
     refund_p = sub.add_parser("refund", help="Manage expected refund tracking.")
     refund_sub = refund_p.add_subparsers(dest="refund_cmd", required=True)
@@ -1214,7 +1273,181 @@ def _ensure_canceled_rule(
     )
 
 
+def _format_verdict_import_summary(res: PatchImportResult) -> str:
+    header = (
+        f"Applied verdict patch ({len(res.verdict_summaries)} verdict(s), "
+        f"{len(res.refund_summaries)} refund(s))."
+        if res.written
+        else f"Dry run: {len(res.verdict_summaries)} verdict(s), "
+        f"{len(res.refund_summaries)} refund(s) (pass --write to apply)."
+    )
+    lines = [header]
+    verdict_counts: dict[str, dict[str, int]] = {}
+    for item in res.verdict_summaries:
+        bucket = verdict_counts.setdefault(item.detail, {"new": 0, "changed": 0, "unchanged": 0})
+        bucket[item.status] += 1
+    for vtype in sorted(verdict_counts):
+        c = verdict_counts[vtype]
+        lines.append(
+            f"  verdict {vtype}: {c['new']} new, {c['changed']} changed, {c['unchanged']} unchanged"
+        )
+    for item in res.verdict_summaries:
+        stale_tag = " [stale]" if item.stale else ""
+        lines.append(
+            f"  - verdict {terminal_safe_text(item.identifier)} -> {item.detail} "
+            f"({item.status}){stale_tag}"
+        )
+    refund_counts = {"new": 0, "changed": 0, "unchanged": 0}
+    for item in res.refund_summaries:
+        refund_counts[item.status] += 1
+    if res.refund_summaries:
+        lines.append(
+            f"  refunds: {refund_counts['new']} new, {refund_counts['changed']} changed, "
+            f"{refund_counts['unchanged']} unchanged"
+        )
+    for item in res.refund_summaries:
+        stale_tag = " [stale]" if item.stale else ""
+        lines.append(
+            f"  - refund {terminal_safe_text(item.identifier)} -> "
+            f"{terminal_safe_text(item.detail)} ({item.status}){stale_tag}"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def _resolve_import_sources(
+    args: argparse.Namespace,
+) -> tuple[list[tuple[Path | str, str]], Path | None]:
+    raw_target = getattr(args, "target", None)
+    extra_sources = [str(s) for s in getattr(args, "sources", ())]
+    extra_formats = [str(f).lower() for f in getattr(args, "source_formats", ())]
+    if extra_formats and len(extra_formats) != len(extra_sources):
+        raise ConfigurationError(
+            f"--source-format count ({len(extra_formats)}) must match --source count "
+            f"({len(extra_sources)})"
+        )
+    for fmt_name in extra_formats:
+        if fmt_name not in _VALID_FORMATS:
+            raise ConfigurationError(f"Unsupported --source-format: {fmt_name!r}")
+
+    source_specs: list[tuple[Path | str, str]] = []
+    bean_target: Path | None = None
+    if raw_target is not None:
+        stripped = str(raw_target).strip()
+        target_item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw_target)
+        source_specs.append((target_item, args.fmt))
+        if isinstance(target_item, Path) and is_beancount_target(target_item, args.fmt):
+            bean_target = target_item
+
+    for idx, raw in enumerate(extra_sources):
+        stripped = raw.strip()
+        item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw)
+        fmt_val = extra_formats[idx] if extra_formats else args.fmt
+        if fmt_val == "beancount" or (
+            isinstance(item, Path) and is_beancount_target(item, fmt_val)
+        ):
+            raise ConfigurationError(
+                "Beancount files are not allowed via --source; pass the ledger via --target"
+            )
+        source_specs.append((item, fmt_val))
+    return source_specs, bean_target
+
+
+def _handle_verdict_import(args: argparse.Namespace) -> int:
+    from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+
+    patch_path = _sanitize_cli_path(args.patch)
+    state_path = _sanitize_cli_path(args.state)
+    cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
+    raw_preset = getattr(args, "csv_preset", None)
+    raw_rules = getattr(args, "csv_rules", None)
+    safe_rules = _sanitize_cli_path(raw_rules) if raw_rules is not None else None
+    eff_preset = raw_preset if raw_preset is not None else cfg.csv_preset
+    eff_rules = safe_rules if safe_rules is not None else cfg.csv_rules
+    if eff_preset is not None and eff_rules is not None:
+        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
+    sign_arg = getattr(args, "csv_amount_sign", None)
+    cfg = replace(
+        cfg,
+        csv_preset=eff_preset,
+        csv_rules=eff_rules,
+        csv_amount_sign=sign_arg if sign_arg is not None else cfg.csv_amount_sign,
+        csv_amount_sign_overridden=(
+            True if sign_arg is not None else cfg.csv_amount_sign_overridden
+        ),
+    )
+
+    source_specs, bean_target = _resolve_import_sources(args)
+    if not source_specs and not args.allow_stale:
+        raise ConfigurationError(
+            "Provide --target or --source to verify patch fingerprints, "
+            "or pass --allow-stale to accept rows without transaction verification"
+        )
+    if bean_target is not None and args.write:
+        raise ConfigurationError("Beancount ledger writes are not supported by verdict import yet")
+
+    patch = parse_verdict_patch(patch_path)
+    bean_rules: dict[str, SubscriptionRule] = {}
+    reconciled_txs: list[Transaction] = []
+    if source_specs:
+        csv_warnings: list[str] = []
+        txs, removed_ids, _ = load_sources(source_specs, config=cfg, csv_warnings_out=csv_warnings)
+        for warning in dict.fromkeys(csv_warnings):
+            sys.stderr.write(warning + "\n")
+        reconciled = reconcile_transactions(
+            txs,
+            removed_ids=removed_ids,
+            pending_window_days=cfg.pending_match_window_days,
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+        )
+        reconciled_txs = list(reconciled.transactions)
+        if bean_target is not None:
+            ledger_root = bean_target.resolve().parent
+            bean_directives = load_user_subscription_directives(ledger_root)
+            bean_rules = {d.rule.slug: d.rule for d in bean_directives}
+            # Fail fast on state/subscriptions.bean conflicts before planning.
+            if state_path.exists():
+                merge_subscription_rules(
+                    StateStore.load(state_path),
+                    bean_directives,
+                    state_label=relative_state_label(state_path, ledger_root),
+                )
+
+    def _match_fn(raw_store: StateStore) -> MatchedPatch:
+        if not source_specs:
+            return MatchedPatch(
+                verdict_matches=(None,) * len(patch.verdicts),
+                refund_matches=(None,) * len(patch.refunds),
+                stale=(),
+                ambiguous=(),
+            )
+        subs = list(raw_store.subscriptions.values()) + [
+            r for slug, r in bean_rules.items() if slug not in raw_store.subscriptions
+        ]
+        return match_patch_rows(
+            patch,
+            reconciled_txs,
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+            subscriptions=subs,
+        )
+
+    res = plan_and_apply_verdict_patch(
+        patch,
+        state_path=state_path,
+        cfg=cfg,
+        match_fn=_match_fn,
+        bean_rules=bean_rules,
+        allow_stale=bool(args.allow_stale),
+        write=bool(args.write),
+    )
+    sys.stdout.write(_format_verdict_import_summary(res))
+    return 0
+
+
 def _handle_verdict(args: argparse.Namespace) -> int:
+    if args.verdict_cmd == "import":
+        return _handle_verdict_import(args)
     if not args.write:
         sys.stderr.write(
             f"Refusing to mutate state without --write "
