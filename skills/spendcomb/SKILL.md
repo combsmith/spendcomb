@@ -42,8 +42,8 @@ Supported `--format` values: `auto`, `csv`, `ofx`, `plaid`, `simplefin`, `hledge
 ## Writeback Commands (Explicit User Approval Only)
 
 ```bash
-# Record a triage verdict (adds #anomaly + spendcomb_* metadata; never flips * -> ! unless configured)
-spendcomb verdict set --write --state state.yaml --target path/to/main.bean --note "Unrecognized charge" -- "<tx_id>" fraud
+# Record a triage verdict (writes spendcomb_status: "reviewed", #anomaly on fraud, clears stale owned #anomaly; respects --config flag_transactions)
+spendcomb verdict set --write --config spendcomb.yaml --state state.yaml --target path/to/main.bean --note "Unrecognized charge" -- "<tx_id>" fraud
 
 # Track or clear an expected refund
 spendcomb refund set --write --state state.yaml streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD --cadence monthly

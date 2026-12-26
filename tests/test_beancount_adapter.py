@@ -879,3 +879,78 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError, match="other_missing"):
         init_adapter.write_subscriptions_bean([])
     assert not init_subs.exists()
+
+
+def test_story41_status_provenance_legacy_v01_and_posted_status(tmp_path: Path) -> None:
+    main = tmp_path / "prov.bean"
+    main.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Clean" "Normal"\n'
+        '  spendcomb_id: "C1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+        '2026-12-01 * "UserTagged" "Keep tag" #anomaly\n'
+        '  spendcomb_id: "U1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+        '2026-12-01 * "Legacy" "From v01" #anomaly\n'
+        '  spendcomb_id: "L1"\n'
+        '  spendcomb_verdict: "fraud"\n'
+        "  Liabilities:CardA -15.00 USD\n"
+        "  Expenses:Misc 15.00 USD\n"
+        '2026-12-02 * "Twin" "Dup"\n'
+        '  spendcomb_id: "T1"\n'
+        "  Liabilities:CardA -25.00 USD\n"
+        "  Expenses:Misc 25.00 USD\n"
+        '2026-12-02 * "Twin" "Dup"\n'
+        '  spendcomb_id: "T2"\n'
+        "  Liabilities:CardA -25.00 USD\n"
+        "  Expenses:Misc 25.00 USD\n"
+        '2026-12-03 ! "Hotel" "User pending"\n'
+        '  spendcomb_id: "P1"\n'
+        "  Liabilities:CardA -99.00 USD\n"
+        "  Expenses:Misc 99.00 USD\n",
+        encoding="utf-8",
+    )
+    default_adapter = BeancountAdapter(main, flag_transactions=False)
+    assert default_adapter.apply_verdict(_verdict("C1", "fraud", "sus"), write=True) is True
+    txt = main.read_text(encoding="utf-8")
+    c_block = txt.split('"Clean"')[1].split('2026-12-01 * "UserTagged"')[0]
+    assert 'spendcomb_status: "reviewed"' in c_block
+    assert 'spendcomb_tagged: "anomaly"' in c_block
+    assert "spendcomb_flagged" not in c_block
+    assert '"Clean" "Normal" #anomaly\n' in txt
+
+    # Re-triage C1 fraud -> legit removes SpendComb-added #anomaly and spendcomb_tagged
+    assert default_adapter.apply_verdict(_verdict("C1", "legit", "ok"), write=True) is True
+    txt = main.read_text(encoding="utf-8")
+    c_block = txt.split('"Clean"')[1].split('2026-12-01 * "UserTagged"')[0]
+    assert 'spendcomb_status: "reviewed"' in c_block
+    assert "spendcomb_tagged" not in c_block
+    assert '"Clean" "Normal"\n' in txt
+
+    # User-written #anomaly survives fraud -> legit and direct legit
+    assert default_adapter.apply_verdict(_verdict("U1", "fraud", "check"), write=True) is True
+    u_block = main.read_text(encoding="utf-8").split('"UserTagged"')[1].split('"Legacy"')[0]
+    assert "spendcomb_tagged" not in u_block
+    assert default_adapter.apply_verdict(_verdict("U1", "legit", "mine"), write=True) is True
+    assert '"UserTagged" "Keep tag" #anomaly\n' in main.read_text(encoding="utf-8")
+
+    # Legacy v0.1.0 fraud entry (no spendcomb_status) clears stale #anomaly on ignore/cancel
+    assert default_adapter.apply_verdict(_verdict("L1", "ignore", "old"), write=True) is True
+    txt = main.read_text(encoding="utf-8")
+    assert '"Legacy" "From v01"\n' in txt
+    assert 'spendcomb_status: "reviewed"' in txt.split('"Legacy"')[1].split('"Twin"')[0]
+
+    # flag_transactions=True flips T1 * -> ! with spendcomb_flagged: "true" yet stays posted
+    flagging = BeancountAdapter(main, flag_transactions=True)
+    assert flagging.apply_verdict(_verdict("T1", "fraud", "dup"), write=True) is True
+    assert flagging.apply_verdict(_verdict("P1", "fraud", "pend"), write=True) is True
+    loaded = {t.tx_id: t for t in flagging.load_transactions()}
+    assert loaded["T1"].status == "posted"
+    assert loaded["T2"].status == "posted"
+    assert loaded["P1"].status == "pending"  # user-flagged ! stays pending
+    assert '2026-12-02 ! "Twin" "Dup" #anomaly\n' in main.read_text(encoding="utf-8")
+    assert 'spendcomb_flagged: "true"' in main.read_text(encoding="utf-8")

@@ -72,7 +72,7 @@ Install `spendcomb[fava]` and add to your main Beancount file:
 2026-01-01 custom "fava-extension" "spendcomb.fava" "{'state_path': 'spendcomb-state.yaml'}"
 ```
 
-Set `SPENDCOMB_READ_ONLY=1` (or `'read_only': True`) to disable all POST mutations. By default, Beancount writeback keeps `flag_transactions: false` (all verdicts add `spendcomb_*` metadata; `fraud` verdicts also add `#anomaly` without changing `*` to `!`).
+Set `SPENDCOMB_READ_ONLY=1` (or `'read_only': True`) to disable all POST mutations. By default, Beancount writeback keeps `flag_transactions: false` (all verdicts record `spendcomb_status: "reviewed"` and `spendcomb_*` metadata; `fraud` verdicts add `#anomaly` with `spendcomb_tagged: "anomaly"` without flipping `*` to `!`). Re-triaging `fraud` to `legit`, `ignore`, or `cancel` removes only SpendComb-owned `#anomaly` tags, leaving user-authored `#anomaly` tags untouched. When `flag_transactions: true` flips `*` to `!`, SpendComb records `spendcomb_flagged: "true"` and keeps loading the entry as `posted` so duplicate-charge detection is unaffected (user-written `!` entries remain `pending`). Pass `--config spendcomb.yaml` to `spendcomb verdict set` so the CLI respects `flag_transactions`. See [ADR 0005](docs/adr/0005-beancount-flagging-and-review-status.md).
 
 ### Notifiers (Webhook & Home Assistant)
 

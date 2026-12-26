@@ -86,7 +86,7 @@ Open-source personal finance tools are split into two disconnected halves: **led
 
 ## Open Questions
 
-- Default `.bean` writeback style (`#anomaly` + metadata only vs opt-in `*` -> `!` status rewrite).
+- **Resolved ([ADR 0005](../../docs/adr/0005-beancount-flagging-and-review-status.md)):** Default `.bean` writeback keeps `flag_transactions: false` (writing `spendcomb_status: "flagged" | "reviewed"`; adding `#anomaly` only for `fraud` or opt-in `flag_transactions: true`, with `spendcomb_tagged`/`spendcomb_flagged` provenance keys preserving user tags and `posted` status).
 - Whether to publish a thin `fava-spendcomb` PyPI dependency wrapper alongside primary `spendcomb`.
 - Whether `Actual Budget` stays read-only (`state.yaml` sidecar) in v1.0 or pairs with a tiny JS `@actual-app/api` tag helper.
 
