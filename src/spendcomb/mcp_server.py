@@ -27,12 +27,18 @@ from spendcomb.exceptions import (
     ConfigurationError,
     LedgerRollbackError,
     SpendCombError,
+    SubscriptionConflictError,
     TransactionNotFoundError,
 )
 from spendcomb.models import ScanResult, Transaction, VerdictType
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import validate_iso_date
-from spendcomb.state import StateStore, resolve_target_transaction
+from spendcomb.state import (
+    StateStore,
+    merge_subscription_rules,
+    relative_state_label,
+    resolve_target_transaction,
+)
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -129,6 +135,7 @@ def _load_runtime_data(
     config_path: Path | None,
     state_path: Path | None,
     as_of: str | None,
+    merge_bean_rules: bool = True,
 ) -> tuple[list[Transaction], StateStore, SpendCombConfig, datetime.date, frozenset[str]]:
     cfg = load_config(config_path)
     if sandbox:
@@ -140,8 +147,18 @@ def _load_runtime_data(
         return txs, store, cfg, effective_date, frozenset()
     if target_path is None:
         raise ConfigurationError("Provide --target or pass --sandbox")
-    _, txs, removed_ids = load_transactions_bundle(target_path, fmt=fmt, config=cfg)
+    resolved_fmt, txs, removed_ids = load_transactions_bundle(target_path, fmt=fmt, config=cfg)
     store = StateStore.load(state_path) if state_path is not None else StateStore()
+    if merge_bean_rules and resolved_fmt == "beancount":
+        from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+
+        ledger_root = target_path.resolve().parent
+        bean_directives = load_user_subscription_directives(ledger_root)
+        store = merge_subscription_rules(
+            store,
+            bean_directives,
+            state_label=relative_state_label(state_path, ledger_root),
+        )
     effective_date = (
         datetime.date.fromisoformat(validate_iso_date(as_of)) if as_of else datetime.date.today()
     )
@@ -237,6 +254,7 @@ def _persist_verdict(
             config_path=config_path,
             state_path=state_path,
             as_of=None,
+            merge_bean_rules=False,
         )
         live_txs = [tx for tx in txs if tx.tx_id not in removed_ids]
         fp, canonical_mkey, matched_tx = resolve_target_transaction(
@@ -284,6 +302,8 @@ def _persist_verdict(
 
 
 def _verdict_error_message(exc: ConfigurationError) -> str:
+    if isinstance(exc, SubscriptionConflictError):
+        return exc.public_message()
     if isinstance(exc, AmbiguousTransactionError):
         return "Ambiguous transaction fingerprint"
     if isinstance(exc, TransactionNotFoundError):
@@ -328,7 +348,7 @@ def _run_scan_payload(
     as_of: str | None,
     lookback_days: int | None = None,
     active_only: bool = False,
-) -> dict[str, Any] | None:
+) -> tuple[dict[str, Any] | None, str]:
     try:
         result = _safe_scan(
             sandbox=sandbox,
@@ -340,10 +360,13 @@ def _run_scan_payload(
             lookback_days=lookback_days,
             active_only=active_only,
         )
+    except SubscriptionConflictError as exc:
+        logger.warning("SpendComb MCP %s subscription conflict", tool_name)
+        return None, exc.public_message()
     except (SpendCombError, ValueError) as exc:
         logger.warning("SpendComb MCP %s error: %s", tool_name, type(exc).__name__)
-        return None
-    return scan_result_to_dict(result, state_path=state_path)
+        return None, "Invalid scan request"
+    return scan_result_to_dict(result, state_path=state_path), ""
 
 
 def create_mcp_server(
@@ -377,7 +400,7 @@ def create_mcp_server(
         active_only: bool = False,
     ) -> dict[str, Any]:
         """Run a read-only SpendComb scan and return summary metrics and counts."""
-        data = _run_scan_payload(
+        data, err_msg = _run_scan_payload(
             tool_name="scan_summary",
             sandbox=effective_sandbox,
             target_path=pinned_target,
@@ -389,7 +412,7 @@ def create_mcp_server(
             active_only=active_only,
         )
         if data is None:
-            return {"ok": False, "error": "Invalid scan request", "disclaimer": DISCLAIMER}
+            return {"ok": False, "error": err_msg, "disclaimer": DISCLAIMER}
         return {
             "ok": True,
             "as_of_date": data["as_of_date"],
@@ -407,7 +430,7 @@ def create_mcp_server(
         active_only: bool = False,
     ) -> dict[str, Any]:
         """Return detected recurring subscriptions and annualized run-rates."""
-        data = _run_scan_payload(
+        data, err_msg = _run_scan_payload(
             tool_name="list_subscriptions",
             sandbox=effective_sandbox,
             target_path=pinned_target,
@@ -419,7 +442,7 @@ def create_mcp_server(
             active_only=active_only,
         )
         if data is None:
-            return {"ok": False, "error": "Invalid scan request", "disclaimer": DISCLAIMER}
+            return {"ok": False, "error": err_msg, "disclaimer": DISCLAIMER}
         return {"ok": True, "subscriptions": data["subscriptions"], "disclaimer": DISCLAIMER}
 
     def list_anomalies(
@@ -432,7 +455,7 @@ def create_mcp_server(
         floor = _SEVERITY_RANK.get(severity.strip().lower())
         if floor is None:
             return {"ok": False, "error": "Invalid severity level", "disclaimer": DISCLAIMER}
-        data = _run_scan_payload(
+        data, err_msg = _run_scan_payload(
             tool_name="list_anomalies",
             sandbox=effective_sandbox,
             target_path=pinned_target,
@@ -444,13 +467,13 @@ def create_mcp_server(
             active_only=active_only,
         )
         if data is None:
-            return {"ok": False, "error": "Invalid scan request", "disclaimer": DISCLAIMER}
+            return {"ok": False, "error": err_msg, "disclaimer": DISCLAIMER}
         filtered = [f for f in data["findings"] if _SEVERITY_RANK.get(f["severity"], 0) >= floor]
         return {"ok": True, "findings": filtered, "disclaimer": DISCLAIMER}
 
     def verify_refunds(as_of: str | None = None) -> dict[str, Any]:
         """Return overdue refund expectations from tracked canceled subscriptions."""
-        data = _run_scan_payload(
+        data, err_msg = _run_scan_payload(
             tool_name="verify_refunds",
             sandbox=effective_sandbox,
             target_path=pinned_target,
@@ -460,7 +483,7 @@ def create_mcp_server(
             as_of=as_of,
         )
         if data is None:
-            return {"ok": False, "error": "Invalid scan request", "disclaimer": DISCLAIMER}
+            return {"ok": False, "error": err_msg, "disclaimer": DISCLAIMER}
         overdue = [f for f in data["findings"] if f["rule_id"] == "refund_overdue"]
         return {"ok": True, "overdue_refunds": overdue, "disclaimer": DISCLAIMER}
 

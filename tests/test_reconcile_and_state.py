@@ -706,3 +706,315 @@ def test_resolve_target_transaction_all_branches() -> None:
     # Missing with empty supplied_fp raises TransactionNotFoundError
     with pytest.raises(TransactionNotFoundError):
         resolve_target_transaction([t2], tx_id="missing", supplied_fp="")
+
+
+def test_merge_subscription_rules_combines_and_detects_conflicts(tmp_path: Path) -> None:
+    from spendcomb.exceptions import SubscriptionConflictError
+    from spendcomb.state import merge_subscription_rules
+
+    class _FakeDirective:
+        def __init__(
+            self,
+            rule: SubscriptionRule,
+            present_fields: frozenset[str],
+            explicit_status: str | None,
+            source_file: str = "subscriptions.bean",
+            source_line: int = 3,
+        ) -> None:
+            self.rule = rule
+            self.present_fields = present_fields
+            self.explicit_status = explicit_status
+            self.source_file = source_file
+            self.source_line = source_line
+
+    # Empty directives return same store instance untouched.
+    empty_store = StateStore()
+    assert merge_subscription_rules(empty_store, []) is empty_store
+
+    # State YAML with omitted status + expected_refund/refund_due_by; bean has canceled status.
+    state_file = tmp_path / "state.yaml"
+    state_file.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    canceled_at: null\n"
+        "    expected_refund: '5.00'\n"
+        "    refund_due_by: '2026-12-20'\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    store = StateStore.load(state_file)
+    assert "status" not in store.subscription_present_fields["streamco"]
+    assert "canceled_at" not in store.subscription_present_fields["streamco"]
+
+    bean_rule = SubscriptionRule(
+        slug="streamco",
+        merchant_match="streamco",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("14.990"),  # Numerically equal to 14.99 -> NO conflict
+        status="canceled",
+        canceled_at=datetime.date(2026, 11, 30),
+    )
+    bean_only = SubscriptionRule(
+        slug="music-box",
+        merchant_match="music-box",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("9.99"),
+        status="active",
+    )
+    merged = merge_subscription_rules(
+        store,
+        [
+            _FakeDirective(
+                bean_rule,
+                frozenset(
+                    {
+                        "slug",
+                        "expected_amount",
+                        "currency",
+                        "account",
+                        "cadence",
+                        "status",
+                        "canceled_at",
+                    }
+                ),
+                "canceled",
+                source_line=7,
+            ),
+            _FakeDirective(
+                bean_only,
+                frozenset({"slug", "expected_amount", "currency", "account", "cadence", "status"}),
+                "active",
+                source_line=15,
+            ),
+        ],
+        state_label="state.yaml",
+    )
+    # Original store must NOT gain bean-only rule.
+    assert "music-box" not in store.subscriptions
+    assert merged.subscriptions["music-box"].expected_amount == Decimal("9.99")
+    s_rule = merged.subscriptions["streamco"]
+    assert s_rule.status == "canceled"
+    assert s_rule.canceled_at == datetime.date(2026, 11, 30)
+    assert s_rule.expected_refund == Decimal("5.00")
+    assert s_rule.refund_due_by == datetime.date(2026, 12, 20)
+
+    # Absent from both status -> defaults to "active"; absent merchant_match -> from bean_rule.
+    bean_no_status = SubscriptionRule(
+        slug="streamco",
+        merchant_match="streamco",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("14.99"),
+    )
+    no_status_merged = merge_subscription_rules(
+        store,
+        [
+            _FakeDirective(
+                bean_no_status,
+                frozenset({"slug", "expected_amount", "currency", "account", "cadence"}),
+                None,
+            )
+        ],
+    )
+    assert no_status_merged.subscriptions["streamco"].status == "active"
+    assert no_status_merged.subscriptions["streamco"].merchant_match == "streamco"
+
+    # Conflicting status and expected_amount raise SubscriptionConflictError with both locations.
+    saved_state = StateStore(
+        subscriptions={
+            "streamco": SubscriptionRule(
+                slug="streamco",
+                merchant_match="streamco",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("14.99"),
+                status="active",
+            )
+        }
+    )
+    with pytest.raises(
+        SubscriptionConflictError,
+        match=r"streamco.*status.*state\.yaml.*subscriptions\.bean:7",
+    ):
+        merge_subscription_rules(
+            saved_state,
+            [
+                _FakeDirective(
+                    bean_rule,
+                    frozenset(
+                        {"slug", "expected_amount", "currency", "account", "cadence", "status"}
+                    ),
+                    "canceled",
+                    source_line=7,
+                )
+            ],
+            state_label="state.yaml",
+        )
+    saved_state_amt = StateStore(
+        subscriptions={
+            "streamco": SubscriptionRule(
+                slug="streamco",
+                merchant_match="streamco",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("19.99"),
+                status="canceled",
+            )
+        }
+    )
+    with pytest.raises(
+        SubscriptionConflictError,
+        match=r"streamco.*expected_amount.*state\.yaml.*subscriptions\.bean:7",
+    ):
+        merge_subscription_rules(
+            saved_state_amt,
+            [
+                _FakeDirective(
+                    bean_rule,
+                    frozenset(
+                        {"slug", "expected_amount", "currency", "account", "cadence", "status"}
+                    ),
+                    "canceled",
+                    source_line=7,
+                )
+            ],
+            state_label="state.yaml",
+        )
+
+    # Mutating state store updates subscription_present_fields accurately.
+    mut_store = StateStore(subscriptions={"streamco": saved_state.subscriptions["streamco"]})
+    fp = tx_fingerprint(
+        "Liabilities:CardA", "USD", datetime.date(2026, 12, 1), Decimal("14.99"), "streamco"
+    )
+    mut_store.record_verdict(
+        tx_id="T1",
+        fingerprint=fp,
+        verdict="cancel",
+        reviewed_at=datetime.date(2026, 12, 1),
+        subscription_slug="streamco",
+    )
+    assert {"status", "canceled_at"} <= mut_store.subscription_present_fields["streamco"]
+    mut_store.set_refund(
+        "streamco",
+        expected_refund=Decimal("5.00"),
+        refund_due_by=datetime.date(2026, 12, 20),
+    )
+    assert "expected_refund" in mut_store.subscription_present_fields["streamco"]
+    assert "refund_due_by" in mut_store.subscription_present_fields["streamco"]
+    assert "refund_requested_at" in mut_store.subscription_present_fields["streamco"]
+    assert "refund_cleared_at" not in mut_store.subscription_present_fields["streamco"]
+    mut_store.clear_refund("streamco", cleared_at=datetime.date(2026, 12, 21))
+    assert "refund_cleared_at" in mut_store.subscription_present_fields["streamco"]
+
+    # State-only status with bean omitting status succeeds without false conflict.
+    merged_state_only_status = merge_subscription_rules(
+        saved_state,
+        [
+            _FakeDirective(
+                bean_no_status,
+                frozenset({"slug", "expected_amount", "currency", "account", "cadence"}),
+                None,
+            )
+        ],
+    )
+    assert merged_state_only_status.subscriptions["streamco"].status == "active"
+
+    # Non-empty verdicts survive merge (AC #5); state_rule.status='canceled' kept; omitted status
+    # stays omitted after StateStore.save(); status: null treated as 'active'; default state_label.
+    from spendcomb.models import VerdictRecord
+    from spendcomb.state import relative_state_label
+
+    vrec = VerdictRecord(
+        tx_id="V-KEEP",
+        fingerprint=fp,
+        verdict="legit",
+        reviewed_at=datetime.date(2026, 12, 2),
+        merchant_key="streamco",
+    )
+    canceled_state = StateStore(
+        subscriptions={
+            "streamco": SubscriptionRule(
+                slug="streamco",
+                merchant_match="streamco",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("14.99"),
+                status="canceled",
+                canceled_at=datetime.date(2026, 11, 20),
+            )
+        },
+        verdicts={"V-KEEP": vrec},
+    )
+    assert "canceled_at" in canceled_state.subscription_present_fields["streamco"]
+    c_merged = merge_subscription_rules(
+        canceled_state,
+        [
+            _FakeDirective(
+                bean_no_status,
+                frozenset({"slug", "expected_amount", "currency", "account", "cadence"}),
+                None,
+            )
+        ],
+    )
+    assert c_merged.subscriptions["streamco"].status == "canceled"
+    assert c_merged.subscriptions["streamco"].canceled_at == datetime.date(2026, 11, 20)
+    assert "status" in c_merged.subscription_present_fields["streamco"]
+    assert "canceled_at" in c_merged.subscription_present_fields["streamco"]
+    assert c_merged.lookup_verdict("V-KEEP", fp) == vrec
+
+    # Saving a store whose status was omitted keeps status omitted on reload.
+    store.save(state_file)
+    reloaded = StateStore.load(state_file)
+    assert "status" not in reloaded.subscription_present_fields["streamco"]
+
+    # set_refund() clears refund_cleared_at from subscription_present_fields too.
+    mut_store.set_refund(
+        "streamco",
+        expected_refund=Decimal("6.00"),
+        refund_due_by=datetime.date(2026, 12, 25),
+    )
+    assert "refund_cleared_at" not in mut_store.subscription_present_fields["streamco"]
+    assert {"status", "canceled_at", "expected_refund", "refund_due_by"} <= (
+        mut_store.subscription_present_fields["streamco"]
+    )
+
+    # Explicit status: null in YAML normalizes to 'active' (not 'None').
+    null_status = tmp_path / "null_status.yaml"
+    null_status.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    status: null\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    ns_store = StateStore.load(null_status)
+    assert ns_store.subscriptions["streamco"].status == "active"
+    assert "status" not in ns_store.subscription_present_fields["streamco"]
+
+    # relative_state_label handles None, subdir, and outside ledger_root.
+    assert relative_state_label(None, tmp_path) == "state.yaml"
+    assert relative_state_label(tmp_path / "sub" / "state.yaml", tmp_path) == "sub/state.yaml"
+    assert relative_state_label(Path("/outside/custom.yaml"), tmp_path) == "custom.yaml"
+
+    # SubscriptionConflictError fallback public_message when slug is empty.
+    assert "Subscription conflict" in SubscriptionConflictError("raw").public_message()

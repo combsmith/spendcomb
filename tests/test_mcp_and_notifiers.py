@@ -696,3 +696,71 @@ def test_mcp_issue54_regressions(
 
     asyncio.run(_run_mcp())
     assert "#anomaly" in bean.read_text(encoding="utf-8")
+
+
+def test_mcp_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) -> None:
+    from spendcomb.mcp_server import create_mcp_server
+
+    bean = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    state = tmp_path / "state.yaml"
+    bean.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-10 * "StreamCo" "Monthly"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n",
+        encoding="utf-8",
+    )
+    subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "streamco" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n'
+        "  canceled_at: 2026-11-15\n",
+        encoding="utf-8",
+    )
+    srv = create_mcp_server(target_path=bean, fmt="beancount", state_path=state, allow_write=True)
+
+    async def _run() -> None:
+        anoms = await srv.call_tool("list_anomalies", {"severity": "low", "as_of": "2026-12-15"})
+        assert "zombie_renewal" in str(anoms)
+        subs_out = await srv.call_tool("list_subscriptions", {"as_of": "2026-12-15"})
+        assert "ok" in str(subs_out).lower()
+        ref_out = await srv.call_tool("verify_refunds", {"as_of": "2026-12-15"})
+        assert "overdue_refunds" in str(ref_out)
+        assert not state.exists()
+
+        # PR #71 P1 fix: record_verdict must NOT copy subscriptions.bean rules into state.yaml.
+        from spendcomb.adapters import BeancountAdapter
+        from spendcomb.state import StateStore
+
+        tx_id = BeancountAdapter(bean).load_transactions()[0].tx_id
+        res = await srv.call_tool(
+            "record_verdict",
+            {"tx_id": tx_id, "verdict": "legit", "reviewed_at": "2026-12-15"},
+        )
+        assert "ok" in str(res).lower()
+        assert StateStore.load(state).subscriptions == {}
+
+        state.write_text(
+            "version: 1\n"
+            "subscriptions:\n"
+            "  - slug: streamco\n"
+            "    merchant_match: streamco\n"
+            "    account: Liabilities:CardA\n"
+            "    currency: USD\n"
+            "    cadence: monthly\n"
+            "    expected_amount: '14.99'\n"
+            "    status: active\n"
+            "verdicts: []\n",
+            encoding="utf-8",
+        )
+        conf = await srv.call_tool("scan_summary", {"as_of": "2026-12-15"})
+        txt = str(conf)
+        assert "streamco" in txt and "subscriptions.bean:1" in txt and "state.yaml" in txt
+        assert str(tmp_path) not in txt
+
+    asyncio.run(_run())
