@@ -316,11 +316,10 @@ def _group_txs_by_source_file(txs: Sequence[Transaction]) -> dict[str, list[Tran
 def _build_bc_id_remap(
     pre_txs: Sequence[Transaction],
     post_txs: Sequence[Transaction],
-    cfg: SpendCombConfig,
-) -> dict[str, tuple[str, str]]:
+) -> dict[str, str]:
     pre_by_file = _group_txs_by_source_file(pre_txs)
     post_by_file = _group_txs_by_source_file(post_txs)
-    remap: dict[str, tuple[str, str]] = {}
+    remap: dict[str, str] = {}
     for rel_file, old_list in pre_by_file.items():
         new_list = post_by_file.get(rel_file, ())
         if len(old_list) != len(new_list):
@@ -348,31 +347,30 @@ def _build_bc_id_remap(
                     f"Transaction identity mismatch in {rel_file} during annotation; rolled back."
                 )
             if old_tx.tx_id.startswith("bc-") and old_tx.tx_id != new_tx.tx_id:
-                acct = normalize_account(new_tx.account, cfg.account_aliases)
-                mkey = normalize_merchant(new_tx.payee, new_tx.narration, cfg.merchant_aliases)
-                new_fp = tx_fingerprint(
-                    acct, new_tx.currency, new_tx.posted_date, new_tx.amount, mkey
-                )
-                remap[old_tx.tx_id] = (new_tx.tx_id, new_fp)
+                remap[old_tx.tx_id] = new_tx.tx_id
     return remap
 
 
 def _remap_single_verdict(
     key: str,
     rec: VerdictRecord,
-    remap: Mapping[str, tuple[str, str]],
+    remap: Mapping[str, str],
 ) -> tuple[str, VerdictRecord, bool]:
     if key not in remap:
         return key, rec, False
-    new_id, new_fp = remap[key]
-    placeholder_fp = tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), key)
+    new_id = remap[key]
+    old_placeholder = tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), key)
+    # Never promote an ID-only verdict to a content fingerprint, which would broaden suppression
+    # onto sibling same-day charges sharing identical fields.
     eff_fp = (
-        new_fp if (not rec.fingerprint or rec.fingerprint == placeholder_fp) else rec.fingerprint
+        tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), new_id)
+        if rec.fingerprint == old_placeholder
+        else rec.fingerprint
     )
     return new_id, replace(rec, tx_id=new_id, fingerprint=eff_fp), True
 
 
-def _remap_saved_verdicts(raw_store: StateStore, remap: Mapping[str, tuple[str, str]]) -> int:
+def _remap_saved_verdicts(raw_store: StateStore, remap: Mapping[str, str]) -> int:
     if not remap or not raw_store.verdicts:
         return 0
     new_verdicts: dict[str, VerdictRecord] = {}
@@ -388,15 +386,15 @@ def _remap_saved_verdicts(raw_store: StateStore, remap: Mapping[str, tuple[str, 
     return remapped
 
 
-def _remap_scan_result(result: ScanResult, remap: Mapping[str, tuple[str, str]]) -> ScanResult:
+def _remap_scan_result(result: ScanResult, remap: Mapping[str, str]) -> ScanResult:
     if not remap:
         return result
     new_findings = tuple(
-        replace(f, tx_id=remap[f.tx_id][0]) if (f.tx_id and f.tx_id in remap) else f
+        replace(f, tx_id=remap[f.tx_id]) if (f.tx_id and f.tx_id in remap) else f
         for f in result.findings
     )
     new_subs = tuple(
-        replace(s, tx_ids=tuple(remap[tid][0] if tid in remap else tid for tid in s.tx_ids))
+        replace(s, tx_ids=tuple(remap[tid] if tid in remap else tid for tid in s.tx_ids))
         for s in result.subscriptions
     )
     return replace(result, findings=new_findings, subscriptions=new_subs)
@@ -503,7 +501,7 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
                 post_txs.extend(
                     _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
                 )
-            remap = _build_bc_id_remap(pre_txs, post_txs, cfg)
+            remap = _build_bc_id_remap(pre_txs, post_txs)
             if state_path is not None and raw_store.verdicts:
                 count = _remap_saved_verdicts(raw_store, remap)
                 if count > 0:

@@ -1802,3 +1802,133 @@ def test_cli_scan_annotate_ledger_dry_run_write_remap_and_exits(
     )
     assert shop8.read_text(encoding="utf-8") == s8_first
     assert shop8.read_text(encoding="utf-8").count('spendcomb_status: "flagged"') == 1
+
+    # Regression (PRRT_kwDOWfeIgs7JBoED): remapping an ID-only verdict must NOT promote it
+    # to a content fingerprint that suppresses unreviewed sibling same-day charges.
+    tri_bean = tmp_path / "tri.bean"
+    tri_state = tmp_path / "tri_state.yaml"
+    tri_bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:General USD\n"
+        '2026-12-01 * "TriShop" "One"\n'
+        "  Expenses:General  20.00 USD\n"
+        "  Liabilities:CardA  -20.00 USD\n"
+        '2026-12-01 * "TriShop" "Two"\n'
+        "  Expenses:General  20.00 USD\n"
+        "  Liabilities:CardA  -20.00 USD\n"
+        '2026-12-01 * "TriShop" "Three"\n'
+        "  Expenses:General  20.00 USD\n"
+        "  Liabilities:CardA  -20.00 USD\n",
+        encoding="utf-8",
+    )
+    tri_txs = beancount_adapter.BeancountAdapter(tri_bean).load_transactions()
+    third_id = sorted(tri_txs, key=lambda t: int(dict(t.external_refs)["source_line"]))[2].tx_id
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "--write",
+                "--state",
+                str(tri_state),
+                "--reviewed-at",
+                "2026-12-02",
+                third_id,
+                "legit",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(tri_bean),
+                "--state",
+                str(tri_state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(tri_bean),
+                "--state",
+                str(tri_state),
+                "--as-of",
+                "2026-12-10",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    tri_after = json.loads(capsys.readouterr().out)
+    assert any(f["rule_id"] == "duplicate_charge" for f in tri_after["findings"])
+
+    # Regression (PRRT_kwDOWfeIgs7JBoEH): first-time-high same-day tie order stays stable
+    # across line shifts induced by annotating an earlier transaction.
+    fth_bean = tmp_path / "fth.bean"
+    fth_bean.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:General USD\n"
+        '2026-01-05 * "Warmup" "Seed"\n'
+        "  Expenses:General  5.00 USD\n"
+        "  Liabilities:CardA  -5.00 USD\n"
+        '2026-12-01 * "DupShop" "One"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n"
+        '2026-12-01 * "DupShop" "Two"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n"
+        '2026-12-05 * "Shop1" "Big"\n'
+        "  Expenses:General  350.00 USD\n"
+        "  Liabilities:CardA  -350.00 USD\n"
+        '2026-12-05 * "Shop1" "Small"\n'
+        "  Expenses:General  10.00 USD\n"
+        "  Liabilities:CardA  -10.00 USD\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(fth_bean),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    fth_out1 = json.loads(capsys.readouterr().out)
+    fth_bytes1 = fth_bean.read_bytes()
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(fth_bean),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    fth_out2 = json.loads(capsys.readouterr().out)
+    assert fth_bean.read_bytes() == fth_bytes1
+    assert fth_out2["findings"] == fth_out1["findings"]

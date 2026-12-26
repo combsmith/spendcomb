@@ -9,7 +9,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from statistics import median
 
 from spendcomb.models import Finding, SubscriptionSeries, Transaction
-from spendcomb.normalize import normalize_merchant
+from spendcomb.normalize import normalize_merchant, tx_sort_key
 
 _MAD_SCALE = 1.4826
 _FOUR_PLACES = Decimal("0.0001")
@@ -180,7 +180,7 @@ def detect_first_time_high(
     """Flag first-time merchants exceeding amount_threshold after warmup history."""
     ordered = sorted(
         (tx for tx in transactions if tx.amount > Decimal("0")),
-        key=lambda t: (t.posted_date, t.tx_id),
+        key=tx_sort_key,
     )
     if not ordered:
         return []

@@ -12,7 +12,7 @@ from typing import Any
 
 from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Finding, Transaction
-from spendcomb.normalize import normalize_merchant
+from spendcomb.normalize import normalize_merchant, tx_sort_key
 
 _FOUR_PLACES = Decimal("0.0001")
 
@@ -46,7 +46,7 @@ def _build_feature_rows(
     merchant_aliases: dict[str, str] | None,
 ) -> tuple[list[Transaction], list[str], list[Decimal], list[bool], list[list[float]]]:
     """Build 4D log-scaled feature rows using O(n log n) non-fraud baseline order stats."""
-    eligible = sorted(transactions, key=lambda t: (t.posted_date, t.tx_id))
+    eligible = sorted(transactions, key=tx_sort_key)
     baseline_by_key: dict[tuple[str, str], list[Decimal]] = defaultdict(list)
     baseline_all: list[Decimal] = []
     mkeys: list[str] = []

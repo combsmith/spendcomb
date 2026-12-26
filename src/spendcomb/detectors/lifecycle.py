@@ -13,7 +13,7 @@ from spendcomb.models import (
     SubscriptionSeries,
     Transaction,
 )
-from spendcomb.normalize import merchant_pattern_matches, normalize_merchant
+from spendcomb.normalize import merchant_pattern_matches, normalize_merchant, tx_sort_key
 
 _CADENCE_PERIOD_DAYS: dict[str, int] = {
     "weekly": 7,
@@ -152,7 +152,7 @@ def detect_trial_conversions(
 
     findings: list[Finding] = []
     for (account, currency, mkey), tx_list in sorted(by_key.items()):
-        tx_list.sort(key=lambda t: (t.posted_date, t.tx_id))
+        tx_list.sort(key=tx_sort_key)
         if len(tx_list) < 2:
             continue
         first = tx_list[0]
