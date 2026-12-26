@@ -7,11 +7,15 @@ import datetime
 import json
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
 
 import yaml
 
@@ -27,12 +31,21 @@ from spendcomb.beancount_mutations import (
     is_beancount_target,
     persist_refund_mutation,
     persist_verdict_mutation,
+    state_file_lock,
 )
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.csv_profiles import check_csv_sign_inversion
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
-from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule, VerdictType
+from spendcomb.models import (
+    CadenceType,
+    Finding,
+    ScanResult,
+    SubscriptionRule,
+    Transaction,
+    VerdictRecord,
+    VerdictType,
+)
 from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import markdown_safe_text, terminal_safe_text, validate_iso_date
@@ -125,7 +138,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"spendcomb {__version__}")
     sub = parser.add_subparsers(dest="command")
 
-    _add_scan_options(sub.add_parser("scan", help="Run full subscription and anomaly scan."))
+    scan_p = sub.add_parser("scan", help="Run full subscription and anomaly scan.")
+    _add_scan_options(scan_p)
+    scan_p.add_argument(
+        "--annotate-ledger",
+        action="store_true",
+        help="Annotate Beancount transactions for scan findings (dry-run without --write).",
+    )
+    scan_p.add_argument(
+        "--write",
+        action="store_true",
+        help="Apply --annotate-ledger edits atomically to Beancount files.",
+    )
     _add_scan_options(sub.add_parser("subscriptions", help="List detected recurring charges."))
     anom = sub.add_parser("anomalies", help="List anomaly and lifecycle findings.")
     _add_scan_options(anom)
@@ -278,6 +302,173 @@ def _merge_beancount_store(
         bean_directives,
         state_label=relative_state_label(state_path, ledger_root),
     )
+
+
+def _group_txs_by_source_file(txs: Sequence[Transaction]) -> dict[str, list[Transaction]]:
+    grouped: dict[str, list[Transaction]] = {}
+    for tx in txs:
+        rel_file = dict(tx.external_refs).get("source_file")
+        if rel_file:
+            grouped.setdefault(rel_file, []).append(tx)
+    return grouped
+
+
+def _build_bc_id_remap(
+    pre_txs: Sequence[Transaction],
+    post_txs: Sequence[Transaction],
+    cfg: SpendCombConfig,
+) -> dict[str, tuple[str, str]]:
+    pre_by_file = _group_txs_by_source_file(pre_txs)
+    post_by_file = _group_txs_by_source_file(post_txs)
+    remap: dict[str, tuple[str, str]] = {}
+    for rel_file, old_list in pre_by_file.items():
+        new_list = post_by_file.get(rel_file, ())
+        if len(old_list) != len(new_list):
+            continue
+        for old_tx, new_tx in zip(old_list, new_list, strict=True):
+            if old_tx.tx_id.startswith("bc-") and old_tx.tx_id != new_tx.tx_id:
+                acct = normalize_account(new_tx.account, cfg.account_aliases)
+                mkey = normalize_merchant(new_tx.payee, new_tx.narration, cfg.merchant_aliases)
+                new_fp = tx_fingerprint(
+                    acct, new_tx.currency, new_tx.posted_date, new_tx.amount, mkey
+                )
+                remap[old_tx.tx_id] = (new_tx.tx_id, new_fp)
+    return remap
+
+
+def _remap_saved_verdicts(raw_store: StateStore, remap: Mapping[str, tuple[str, str]]) -> int:
+    if not remap or not raw_store.verdicts:
+        return 0
+    new_verdicts: dict[str, VerdictRecord] = {}
+    remapped = 0
+    for key, rec in raw_store.verdicts.items():
+        if key in remap:
+            new_id, new_fp = remap[key]
+            placeholder_fp = tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), key)
+            eff_fp = (
+                new_fp
+                if (not rec.fingerprint or rec.fingerprint == placeholder_fp)
+                else rec.fingerprint
+            )
+            if new_id in new_verdicts:
+                raise ConfigurationError(f"Verdict ID collision while remapping {key} -> {new_id}")
+            new_verdicts[new_id] = replace(rec, tx_id=new_id, fingerprint=eff_fp)
+            remapped += 1
+        else:
+            if key in new_verdicts:
+                raise ConfigurationError(f"Verdict ID collision on {key}")
+            new_verdicts[key] = rec
+    if remapped > 0:
+        raw_store.verdicts = new_verdicts
+    return remapped
+
+
+def _format_annotate_summary(batch_res: BatchAnnotateResult, *, write: bool, remapped: int) -> str:
+    parts: list[str] = []
+    if write:
+        parts.append(
+            f"Annotated {batch_res.annotated} transaction(s) in "
+            f"{len(batch_res.files_written)} file(s)"
+        )
+    else:
+        parts.append(f"Dry run: would annotate {batch_res.annotated} transaction(s)")
+    if batch_res.already_up_to_date:
+        parts.append(f"{batch_res.already_up_to_date} already up to date")
+    for count, label in (
+        (batch_res.skipped_no_tx, "no tx"),
+        (batch_res.skipped_already_reviewed, "already reviewed"),
+        (batch_res.skipped_multiline_header, "multiline header"),
+        (batch_res.skipped_outside_root, "outside root"),
+    ):
+        if count:
+            parts.append(f"{count} skipped ({label})")
+    if remapped:
+        parts.append(f"{remapped} verdict ID(s) remapped")
+    suffix = "." if write else " (pass --write to apply)."
+    return ", ".join(parts) + suffix + "\n"
+
+
+def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
+    from spendcomb.adapters.beancount_adapter import (
+        BeancountAdapter,
+        _entry_to_transactions,
+        _import_beancount,
+        _ledger_lock,
+        _load_beancount_uncached,
+    )
+    from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+
+    cfg, state_path = _resolve_scan_config(args)
+    if args.sandbox:
+        raise ConfigurationError("--annotate-ledger cannot be used with --sandbox")
+    if cfg.csv_preset is not None or cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-preset/--csv-rules cannot be used with --annotate-ledger")
+    if not args.target:
+        raise SpendCombError("Provide a Beancount target path")
+    raw_target = str(args.target)
+    if raw_target.lower().startswith(("https://", "http://")):
+        raise ConfigurationError("--annotate-ledger requires a Beancount ledger file")
+    sanitized_target = _sanitize_cli_path(raw_target)
+    if not is_beancount_target(sanitized_target, args.fmt):
+        raise ConfigurationError(
+            f"--annotate-ledger requires a Beancount ledger file, got {sanitized_target.name}"
+        )
+    resolved_target = sanitized_target.resolve()
+    ledger_root = resolved_target.parent
+    adapter = BeancountAdapter(
+        resolved_target,
+        ledger_root=ledger_root,
+        flag_transactions=cfg.flag_transactions,
+        account_aliases=cfg.account_aliases,
+        merchant_aliases=cfg.merchant_aliases,
+    )
+    remapped = 0
+    with ExitStack() as stack:
+        if args.write and state_path is not None:
+            stack.enter_context(state_file_lock(state_path))
+        stack.enter_context(_ledger_lock(adapter.ledger_root))
+        _, bc_data = _import_beancount()
+        pre_entries, pre_errors, pre_options = _load_beancount_uncached(adapter.main_bean)
+        pre_txs: list[Transaction] = []
+        for entry in pre_entries:
+            pre_txs.extend(
+                _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
+            )
+        raw_store = StateStore.load(state_path) if state_path is not None else StateStore()
+        bean_directives = load_user_subscription_directives(adapter.ledger_root)
+        scan_store = merge_subscription_rules(
+            raw_store,
+            bean_directives,
+            state_label=relative_state_label(state_path, adapter.ledger_root),
+        )
+        result = run_scan(
+            pre_txs,
+            config=cfg,
+            state=scan_store,
+            as_of_date=_parse_optional_iso(args.as_of),
+        )
+        batch_res, post_entries = adapter._annotate_findings_batch_locked(
+            result.findings,
+            write=args.write,
+            pre_loaded=(pre_entries, pre_errors, pre_options),
+        )
+        if (
+            args.write
+            and post_entries is not None
+            and state_path is not None
+            and raw_store.verdicts
+        ):
+            post_txs: list[Transaction] = []
+            for entry in post_entries:
+                post_txs.extend(
+                    _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
+                )
+            remap = _build_bc_id_remap(pre_txs, post_txs, cfg)
+            remapped = _remap_saved_verdicts(raw_store, remap)
+            if remapped > 0:
+                raw_store.save(state_path)
+    sys.stderr.write(_format_annotate_summary(batch_res, write=args.write, remapped=remapped))
+    return result
 
 
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
@@ -689,7 +880,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_verdict(args)
         if args.command == "refund":
             return _handle_refund(args)
-        result = _load_scan_result(args)
+        if args.command == "scan" and getattr(args, "annotate_ledger", False):
+            result = _run_scan_and_annotate(args)
+        elif args.command == "scan" and getattr(args, "write", False):
+            raise ConfigurationError("--write on scan requires --annotate-ledger")
+        else:
+            result = _load_scan_result(args)
         return _emit_scan_command(args, result)
     except (
         SpendCombError,

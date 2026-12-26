@@ -1382,3 +1382,247 @@ def test_cli_writeback_routes_cancel_and_refund_to_subscriptions_bean_with_rollb
         )
         == 1
     )
+
+
+def test_cli_scan_annotate_ledger_dry_run_write_remap_and_exits(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+    from unittest.mock import patch
+
+    from spendcomb.adapters import beancount_adapter
+    from spendcomb.state import StateStore
+
+    # Subcommands other than scan must NOT accept --annotate-ledger.
+    parser = cli.build_parser()
+    for subcmd in ("subscriptions", "anomalies", "verify-refunds"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([subcmd, "--annotate-ledger"])
+
+    # Reject --sandbox, non-Beancount target, and --write without --annotate-ledger (AC #4).
+    assert cli.main(["scan", "--sandbox", "--annotate-ledger"]) == 1
+    capsys.readouterr()
+    csv_file = tmp_path / "data.csv"
+    csv_file.write_text("Date,Description,Amount\n2026-12-01,Shop,10.00\n", encoding="utf-8")
+    assert cli.main(["scan", str(csv_file), "--annotate-ledger"]) == 1
+    capsys.readouterr()
+    assert cli.main(["scan", "--sandbox", "--write"]) == 1
+    capsys.readouterr()
+
+    # Ledger without spendcomb_id so bc-<hash> IDs shift when metadata lines are inserted above.
+    bean = tmp_path / "main.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    bean_src = (
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:General USD\n"
+        '2026-12-01 * "DupShop" "First"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n"
+        '2026-12-01 * "DupShop" "Second"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n"
+        '2026-12-05 * "LaterTwin" "One"\n'
+        "  Expenses:General  42.00 USD\n"
+        "  Liabilities:CardA  -42.00 USD\n"
+        '2026-12-05 * "LaterTwin" "Two"\n'
+        "  Expenses:General  42.00 USD\n"
+        "  Liabilities:CardA  -42.00 USD\n"
+    )
+    bean.write_text(bean_src, encoding="utf-8")
+    cfg.write_text("flag_transactions: false\n", encoding="utf-8")
+
+    # Initial scan to grab un-ID'd bc-<hash> for LaterTwin duplicate finding (no --fingerprint).
+    assert cli.main(["scan", str(bean), "--as-of", "2026-12-10", "--json"]) == 0
+    initial_out = json.loads(capsys.readouterr().out)
+    later_finding = next(f for f in initial_out["findings"] if f["merchant_key"] == "latertwin")
+    old_later_id = later_finding["tx_id"]
+    assert old_later_id.startswith("bc-")
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "--write",
+                "--state",
+                str(state),
+                "--reviewed-at",
+                "2026-12-06",
+                old_later_id,
+                "legit",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    real_load = beancount_adapter._load_beancount_uncached
+    load_count = 0
+
+    def _spy(path: Path, **kwargs: object) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal load_count
+        load_count += 1
+        return real_load(path, **kwargs)  # type: ignore[arg-type]
+
+    # Dry-run: 1 load, zero byte/mtime change, valid JSON on stdout, summary on stderr.
+    prior_bytes = bean.read_bytes()
+    prior_mtime = os.stat(bean).st_mtime_ns
+    prior_state_bytes = state.read_bytes()
+    with patch.object(beancount_adapter, "_load_beancount_uncached", _spy):
+        rc_dry = cli.main(
+            [
+                "scan",
+                str(bean),
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--json",
+            ]
+        )
+    assert rc_dry == 0
+    assert load_count == 1
+    dry_cap = capsys.readouterr()
+    dry_json = json.loads(dry_cap.out)
+    assert len(dry_json["findings"]) == 1
+    assert "Dry run: would annotate 1 transaction(s)" in dry_cap.err
+    assert bean.read_bytes() == prior_bytes
+    assert os.stat(bean).st_mtime_ns == prior_mtime
+    assert state.read_bytes() == prior_state_bytes
+
+    # Write: 2 loads, --fail-on-high exits 2, valid JSON, verdict ID remapped (AC #1/#3/#5/#6/#8).
+    load_count = 0
+    with patch.object(beancount_adapter, "_load_beancount_uncached", _spy):
+        rc_wr = cli.main(
+            [
+                "scan",
+                str(bean),
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+                "--fail-on-high",
+                "--json",
+            ]
+        )
+    assert rc_wr == 2
+    assert load_count == 2
+    wr_cap = capsys.readouterr()
+    wr_json = json.loads(wr_cap.out)
+    assert len(wr_json["findings"]) == 1
+    assert "Annotated 1 transaction(s)" in wr_cap.err
+    assert "remapped" in wr_cap.err
+    annotated_txt = bean.read_text(encoding="utf-8")
+    assert 'spendcomb_status: "flagged"' in annotated_txt
+    assert 'anomaly_rule: "duplicate_charge"' in annotated_txt
+    assert "#anomaly" not in annotated_txt
+
+    remapped_store = StateStore.load(state)
+    assert old_later_id not in remapped_store.verdicts
+    assert len(remapped_store.verdicts) == 1
+
+    # Second run is byte-identical, 1 load, and still suppresses LaterTwin (AC #6/#7).
+    after_first_bytes = bean.read_bytes()
+    load_count = 0
+    with patch.object(beancount_adapter, "_load_beancount_uncached", _spy):
+        rc_2 = cli.main(
+            [
+                "scan",
+                str(bean),
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+                "--json",
+            ]
+        )
+    assert rc_2 == 0
+    assert load_count == 1
+    wr2_cap = capsys.readouterr()
+    wr2_json = json.loads(wr2_cap.out)
+    assert len(wr2_json["findings"]) == 1
+    assert bean.read_bytes() == after_first_bytes
+    assert "1 already up to date" in wr2_cap.err
+
+    # Rollback exits 1 and leaves files unchanged (AC #8).
+    cfg.write_text("flag_transactions: true\n", encoding="utf-8")
+
+    def _fail_second(
+        path: Path, **kwargs: object
+    ) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal load_count
+        load_count += 1
+        entries, errs, opts = real_load(path, **kwargs)  # type: ignore[arg-type]
+        if load_count > 1:
+            return (list(entries), [*errs, "boom"], dict(opts))
+        return (list(entries), list(errs), dict(opts))
+
+    load_count = 0
+    with patch.object(beancount_adapter, "_load_beancount_uncached", _fail_second):
+        rc_rb = cli.main(
+            [
+                "scan",
+                str(bean),
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+            ]
+        )
+    assert rc_rb == 1
+    assert bean.read_bytes() == after_first_bytes
+
+    # Opt-in flag_transactions: true succeeds and second run is byte-identical (AC #7).
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(bean),
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+            ]
+        )
+        == 0
+    )
+    flagged_bytes = bean.read_bytes()
+    assert b"#anomaly" in flagged_bytes
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(bean),
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-10",
+                "--annotate-ledger",
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert bean.read_bytes() == flagged_bytes
