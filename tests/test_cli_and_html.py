@@ -1198,3 +1198,187 @@ def test_cli_writeback_routes_cancel_and_refund_to_subscriptions_bean_with_rollb
     assert "canceled_at: 2026-11-12" in sf_txt
     assert 'spendcomb_verdict: "cancel"' in sf_txt
     assert "expected_refund: 6.00 USD\n" in sf_txt
+
+    # Regression (PRRT_kwDOWfeIgs7JBKzl): dual-defined asymmetric refund_requested_at resolves once.
+    asym_dir = tmp_path / "asym"
+    asym_dir.mkdir()
+    asym_main = asym_dir / "main.bean"
+    asym_subs = asym_dir / "subscriptions.bean"
+    asym_state = asym_dir / "state.yaml"
+    asym_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-02 * "AsymCo" "Charge"\n'
+        '  spendcomb_id: "ASYM-1"\n'
+        "  Expenses:Media  10.00 USD\n"
+        "  Liabilities:CardA  -10.00 USD\n",
+        encoding="utf-8",
+    )
+    asym_subs.write_text(
+        '2026-10-01 custom "spendcomb-subscription" "asymco" 10.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n'
+        "  canceled_at: 2026-11-01\n",
+        encoding="utf-8",
+    )
+    asym_state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: asymco\n"
+        "    merchant_match: asymco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '10.00'\n"
+        "    status: canceled\n"
+        "    canceled_at: '2026-11-01'\n"
+        "    refund_requested_at: '2026-11-05'\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "asymco",
+                "--expected-amount",
+                "10.00",
+                "--due-by",
+                "2026-12-20",
+                "--target",
+                str(asym_main),
+                "--state",
+                str(asym_state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert "refund_requested_at: 2026-11-05" in asym_subs.read_text(encoding="utf-8")
+    assert StateStore.load(asym_state).subscriptions["asymco"].refund_requested_at == datetime.date(
+        2026, 11, 5
+    )
+    assert (
+        cli.main(
+            ["scan", str(asym_main), "--state", str(asym_state), "--as-of", "2026-12-15", "--json"]
+        )
+        == 0
+    )
+
+    # CLI cancel without --subscription-slug auto-matches subscriptions.bean rule.
+    auto_dir = tmp_path / "auto_cancel"
+    auto_dir.mkdir()
+    auto_main = auto_dir / "main.bean"
+    auto_subs = auto_dir / "subscriptions.bean"
+    auto_state = auto_dir / "state.yaml"
+    auto_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-11-10 * "AutoSub" "Monthly"\n'
+        '  spendcomb_id: "AUTO-1"\n'
+        "  Expenses:Media  9.00 USD\n"
+        "  Liabilities:CardA  -9.00 USD\n",
+        encoding="utf-8",
+    )
+    auto_subs.write_text(
+        '2026-10-01 custom "spendcomb-subscription" "autosub" 9.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n',
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "AUTO-1",
+                "cancel",
+                "--reviewed-at",
+                "2026-11-14",
+                "--target",
+                str(auto_main),
+                "--state",
+                str(auto_state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    auto_subs_txt = auto_subs.read_text(encoding="utf-8")
+    assert 'status: "canceled"' in auto_subs_txt
+    assert "canceled_at: 2026-11-14" in auto_subs_txt
+
+    # Reject empty --merchant-match, escape metacharacter slug, reject non-Beancount --target.
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "bad-match",
+                "--expected-amount",
+                "5.00",
+                "--due-by",
+                "2026-12-20",
+                "--merchant-match",
+                "",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "c++",
+                "--expected-amount",
+                "5.00",
+                "--due-by",
+                "2026-12-20",
+                "--account",
+                "Liabilities:CardA",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert r'merchant_match: "c\\+\\+"' in subs.read_text(encoding="utf-8") or (
+        r'merchant_match: "c\+\+"' in subs.read_text(encoding="utf-8")
+    )
+    csv_target = tmp_path / "ledger.csv"
+    csv_target.write_text("date,amount\n", encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "csv-bad",
+                "--expected-amount",
+                "5.00",
+                "--due-by",
+                "2026-12-20",
+                "--target",
+                str(csv_target),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 1
+    )

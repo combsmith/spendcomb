@@ -371,7 +371,7 @@ class SpendCombExtension(FavaExtensionBase):
         lookback_days: int | None = None,
         active_only: bool | None = None,
         as_of: datetime.date | None = None,
-    ) -> tuple[ScanResult, StateStore, SpendCombConfig]:
+    ) -> tuple[ScanResult, StateStore, SpendCombConfig, frozenset[str]]:
         from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
 
         _, bc_data = _import_beancount()
@@ -382,6 +382,8 @@ class SpendCombExtension(FavaExtensionBase):
         )
         store = StateStore.load(self.state_path)
         bean_directives = load_user_subscription_directives(self.ledger_root)
+        bean_slugs = {d.rule.slug for d in bean_directives}
+        state_only_slugs = frozenset(set(store.subscriptions) - bean_slugs)
         scan_store = merge_subscription_rules(
             store,
             bean_directives,
@@ -391,7 +393,7 @@ class SpendCombExtension(FavaExtensionBase):
         for entry in self.ledger.all_entries:
             txs.extend(_entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data))
         result = run_scan(txs, config=cfg, state=scan_store, as_of_date=as_of)
-        return result, scan_store, cfg
+        return result, scan_store, cfg, state_only_slugs
 
     def _safe_as_of_arg(self) -> datetime.date | None:
         raw = request.args.get("as_of")
@@ -410,7 +412,7 @@ class SpendCombExtension(FavaExtensionBase):
         as_of = self._safe_as_of_arg()
         conflict_error = ""
         try:
-            result, store, _ = self._run_scan(
+            result, store, _, state_refund_slugs = self._run_scan(
                 lookback_days=lookback,
                 active_only=active_only,
                 as_of=as_of,
@@ -420,7 +422,6 @@ class SpendCombExtension(FavaExtensionBase):
                 for sub in store.subscriptions.values()
                 if sub.expected_refund is not None and sub.refund_cleared_at is None
             ]
-            state_refund_slugs = frozenset(StateStore.load(self.state_path).subscriptions)
         except SubscriptionConflictError as exc:
             conflict_error = exc.public_message()
             result = ScanResult(as_of_date=as_of or datetime.date.today(), transactions_scanned=0)
@@ -450,7 +451,7 @@ class SpendCombExtension(FavaExtensionBase):
         as_of_raw = request.args.get("as_of")
         try:
             as_of = _parse_iso_or_today(as_of_raw) if as_of_raw else None
-            result, _, _ = self._run_scan(
+            result, _, _, _ = self._run_scan(
                 lookback_days=lookback,
                 active_only=active_only,
                 as_of=as_of,
@@ -544,11 +545,9 @@ class SpendCombExtension(FavaExtensionBase):
             if req_raw is not None and str(req_raw).strip() != ""
             else None
         )
-        # account/currency are only required when a new rule is created; that
-        # is enforced in persist_refund_mutation once the slug is known.
         acct_raw = str(payload.get("account") or "").strip()
-        currency_raw = str(payload.get("currency") or "").strip()
-        currency = validate_currency(currency_raw) if currency_raw else ""
+        cur_raw = str(payload.get("currency") or "").strip()
+        currency = validate_currency(cur_raw) if cur_raw else None
         cadence_raw = str(payload.get("cadence", "monthly")).strip().lower()
         cadence = cadence_raw if cadence_raw in _VALID_CADENCES else "monthly"
         raw_match = str(payload.get("merchant_match") or "").strip()
@@ -561,7 +560,7 @@ class SpendCombExtension(FavaExtensionBase):
             "expected_refund": expected,
             "refund_due_by": due_by,
             "requested_at": requested_at,
-            "account": cfg.account_aliases.get(acct_raw, acct_raw) if acct_raw else "",
+            "account": cfg.account_aliases.get(acct_raw, acct_raw) if acct_raw else None,
             "currency": currency,
             "cadence": cast(CadenceType, cadence),
             "merchant_match": raw_match or None,

@@ -23,7 +23,11 @@ from spendcomb.adapters import (
     load_transactions_auto,
     load_transactions_bundle,
 )
-from spendcomb.beancount_mutations import persist_refund_mutation, persist_verdict_mutation
+from spendcomb.beancount_mutations import (
+    is_beancount_target,
+    persist_refund_mutation,
+    persist_verdict_mutation,
+)
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.csv_profiles import check_csv_sign_inversion
 from spendcomb.engine import run_scan
@@ -603,7 +607,7 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         ensure_new_rule=_ensure_cb if (args.verdict == "cancel" and slug is not None) else None,
     )
     bean_note = ""
-    if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
+    if is_beancount_target(safe_target, args.fmt):
         if res.beancount_updated or res.subs_bean_updated:
             bean_note = " (beancount updated)"
         else:
@@ -624,6 +628,10 @@ def _handle_refund(args: argparse.Namespace) -> int:
     safe_target = (
         _sanitize_cli_path(args.target) if getattr(args, "target", None) is not None else None
     )
+    if safe_target is not None and not is_beancount_target(safe_target, "auto"):
+        raise ConfigurationError(
+            f"--target on refund {args.refund_cmd} must be a Beancount file, got {safe_target.name}"
+        )
     cfg_arg = getattr(args, "config", None)
     cfg = load_config(_sanitize_cli_path(cfg_arg) if cfg_arg is not None else None)
     if args.refund_cmd == "set":

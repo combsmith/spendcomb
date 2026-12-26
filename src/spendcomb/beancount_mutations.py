@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import fcntl
 import os
+import re
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
@@ -12,11 +13,12 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from spendcomb._safe_io import PinnedDir, read_bounded_bytes
+from spendcomb._safe_io import PinnedDir, reject_symlink_ancestors
 from spendcomb.config import SpendCombConfig
 from spendcomb.exceptions import BeanWriteDisabledError, ConfigurationError
 from spendcomb.models import CadenceType, SubscriptionRule, Transaction, VerdictType
 from spendcomb.normalize import merchant_pattern_matches, normalize_account
+from spendcomb.sanitizers import validate_currency
 from spendcomb.state import (
     StateStore,
     merge_subscription_rules,
@@ -154,12 +156,23 @@ def _compose_bean_edits(
     return edits, tx_changed, subs_changed
 
 
+def _validate_explicit_merchant_match(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    if not raw.strip() or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ConfigurationError(f"Invalid merchant_match regex: {raw!r}")
+    try:
+        re.compile(raw, re.IGNORECASE)
+    except re.error as exc:
+        raise ConfigurationError(f"Invalid merchant_match regex {raw!r}: {exc}") from exc
+    return raw
+
+
 def _commit_verdict_bean(
     adapter: Any,
     rec: Any,
     *,
     state_path: Path,
-    prior_state_bytes: bytes | None,
     raw_store: StateStore,
     pre_entries: Sequence[Any],
     pre_errors: Sequence[Any],
@@ -193,8 +206,7 @@ def _commit_verdict_bean(
     edits, tx_changed, subs_changed = _compose_bean_edits(
         tx_edit, subs_edit, apply_subs_onto=apply_onto
     )
-    raw_store.save(state_path)
-    try:
+    with raw_store.staged_save(state_path) as commit_state:
         if edits:
             adapter._commit_bean_edits(
                 edits,
@@ -203,13 +215,11 @@ def _commit_verdict_bean(
                 pre_options=pre_options,
                 expected_entry_count=len(pre_entries),
             )
-    except BaseException:
-        restore_state_bytes(state_path, prior_state_bytes)
-        raise
+        commit_state()
     if not write_tx:
-        return subs_changed, subs_changed, ("updated" if subs_changed else "disabled")
+        return False, subs_changed, ("updated" if subs_changed else "disabled")
     if tx_edit is None:
-        return subs_changed, subs_changed, ("updated" if subs_changed else "skipped")
+        return False, subs_changed, "skipped"
     return True, subs_changed, "updated"
 
 
@@ -246,6 +256,36 @@ def _resolve_ledger_verdict_subject(
     return matched_tx.tx_id, eff_fp, canonical_mkey, eff_slug
 
 
+def _try_match_slug_soft(
+    pre_entries: Sequence[Any],
+    *,
+    ledger_root: Path,
+    bc_data: Any,
+    tx_id: str,
+    fingerprint: str,
+    cfg: SpendCombConfig,
+    scan_store: StateStore,
+) -> str | None:
+    from spendcomb.adapters.beancount_adapter import _entry_to_transactions
+    from spendcomb.exceptions import AmbiguousTransactionError, TransactionNotFoundError
+
+    fresh_txs: list[Transaction] = []
+    for entry in pre_entries:
+        fresh_txs.extend(_entry_to_transactions(entry, ledger_root=ledger_root, bc_data=bc_data))
+    try:
+        _, canonical_mkey, matched_tx = resolve_target_transaction(
+            fresh_txs,
+            tx_id=tx_id,
+            supplied_fp=fingerprint.strip(),
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+            subscriptions=tuple(scan_store.subscriptions.values()),
+        )
+    except (TransactionNotFoundError, AmbiguousTransactionError):
+        return None
+    return _match_subscription_slug(scan_store, matched_tx, canonical_mkey, cfg.account_aliases)
+
+
 def _persist_verdict_beancount(
     *,
     tx_id: str,
@@ -272,7 +312,6 @@ def _persist_verdict_beancount(
     )
     from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
 
-    prior_state_bytes = read_bounded_bytes(state_path) if state_path.exists() else None
     raw_store = StateStore.load(state_path)
     adapter = BeancountAdapter(
         target_path,
@@ -292,8 +331,10 @@ def _persist_verdict_beancount(
         )
         _, bc_data = _import_beancount()
         pre_entries, pre_errors, pre_options = _load_beancount_uncached(adapter.main_bean)
-        eff_tx_id, eff_fp, eff_mkey, eff_slug = (
-            _resolve_ledger_verdict_subject(
+        eff_mkey: str | None
+        eff_slug: str | None
+        if resolve_from_ledger:
+            eff_tx_id, eff_fp, eff_mkey, eff_slug = _resolve_ledger_verdict_subject(
                 pre_entries,
                 ledger_root=adapter.ledger_root,
                 bc_data=bc_data,
@@ -304,9 +345,23 @@ def _persist_verdict_beancount(
                 cfg=cfg,
                 scan_store=scan_store,
             )
-            if resolve_from_ledger
-            else (tx_id, fingerprint, merchant_key, subscription_slug)
-        )
+        else:
+            eff_tx_id, eff_fp, eff_mkey, eff_slug = (
+                tx_id,
+                fingerprint,
+                merchant_key,
+                subscription_slug,
+            )
+            if verdict == "cancel" and eff_slug is None:
+                eff_slug = _try_match_slug_soft(
+                    pre_entries,
+                    ledger_root=adapter.ledger_root,
+                    bc_data=bc_data,
+                    tx_id=tx_id,
+                    fingerprint=fingerprint,
+                    cfg=cfg,
+                    scan_store=scan_store,
+                )
         subs_slug_to_cancel: str | None = None
         state_slug_arg: str | None = eff_slug
         if verdict == "cancel" and eff_slug is not None:
@@ -334,7 +389,6 @@ def _persist_verdict_beancount(
             adapter,
             rec,
             state_path=state_path,
-            prior_state_bytes=prior_state_bytes,
             raw_store=raw_store,
             pre_entries=pre_entries,
             pre_errors=pre_errors,
@@ -375,7 +429,8 @@ def persist_verdict_mutation(
     with state_file_lock(state_path):
         if is_beancount_target(target_path, fmt):
             assert target_path is not None
-            resolved_target = target_path.resolve()
+            safe_target = reject_symlink_ancestors(target_path)
+            resolved_target = safe_target.resolve()
             return _persist_verdict_beancount(
                 tx_id=tx_id,
                 verdict=verdict,
@@ -417,11 +472,14 @@ def persist_verdict_mutation(
     )
 
 
-def _require_new_rule_fields(account: str, currency: str) -> None:
-    if not account:
+def _require_new_rule_fields(account: str | None, currency: str | None) -> tuple[str, str]:
+    if not account or not account.strip():
         raise ConfigurationError("account is required for new refund rules")
-    if not currency:
-        raise ConfigurationError("currency is required for new refund rules")
+    try:
+        norm_cur = validate_currency(currency or "")
+    except ValueError as exc:
+        raise ConfigurationError(str(exc)) from exc
+    return account.strip(), norm_cur
 
 
 def _apply_state_refund(
@@ -433,8 +491,8 @@ def _apply_state_refund(
     refund_due_by: datetime.date | None,
     requested_at: datetime.date | None,
     cleared_at: datetime.date | None,
-    account: str,
-    currency: str,
+    account: str | None,
+    currency: str | None,
     cadence: CadenceType,
     merchant_match: str,
     merchant_match_explicit: bool,
@@ -442,12 +500,12 @@ def _apply_state_refund(
     if action == "set":
         assert expected_refund is not None and refund_due_by is not None
         if slug not in raw_store.subscriptions:
-            _require_new_rule_fields(account, currency)
+            norm_acct, norm_cur = _require_new_rule_fields(account, currency)
             raw_store.subscriptions[slug] = SubscriptionRule(
                 slug=slug,
                 merchant_match=merchant_match,
-                account=account,
-                currency=currency.upper(),
+                account=norm_acct,
+                currency=norm_cur,
                 cadence=cadence,
                 expected_amount=expected_refund,
                 status="cancel_pending",
@@ -468,14 +526,42 @@ def _apply_state_refund(
     raise ConfigurationError("action must be 'set' or 'clear'")
 
 
+def _build_refund_bean_fields(
+    *,
+    action: str,
+    merged_rule: SubscriptionRule,
+    expected_refund: Decimal | None,
+    refund_due_by: datetime.date | None,
+    requested_at: datetime.date | None,
+    cleared_at: datetime.date | None,
+    merchant_match: str,
+    merchant_match_explicit: bool,
+) -> tuple[dict[str, Any], tuple[str, ...], datetime.date | None]:
+    if action == "set":
+        assert expected_refund is not None and refund_due_by is not None
+        eff_req = requested_at or merged_rule.refund_requested_at or merged_rule.canceled_at
+        set_fields: dict[str, Any] = {
+            "expected_refund": expected_refund,
+            "refund_due_by": refund_due_by,
+        }
+        if eff_req is not None:
+            set_fields["refund_requested_at"] = eff_req
+        if merchant_match_explicit:
+            set_fields["merchant_match"] = merchant_match
+        return set_fields, ("refund_cleared_at",), eff_req
+    if action == "clear":
+        assert cleared_at is not None
+        return {"refund_cleared_at": cleared_at}, (), None
+    raise ConfigurationError("action must be 'set' or 'clear'")
+
+
 def _commit_refund_edit_bean(
     *,
     action: str,
     slug: str,
-    bean_rule: SubscriptionRule,
+    merged_rule: SubscriptionRule,
     raw_store: StateStore,
     state_path: Path,
-    prior_state_bytes: bytes | None,
     adapter: Any,
     expected_refund: Decimal | None,
     refund_due_by: datetime.date | None,
@@ -486,29 +572,23 @@ def _commit_refund_edit_bean(
 ) -> RefundMutationResult:
     from spendcomb.adapters.beancount_adapter import _load_beancount_uncached
 
-    set_fields: dict[str, Any] = {}
-    clear_fields: tuple[str, ...] = ()
-    if action == "set":
-        assert expected_refund is not None and refund_due_by is not None
-        eff_req = requested_at or bean_rule.refund_requested_at or bean_rule.canceled_at
-        set_fields = {"expected_refund": expected_refund, "refund_due_by": refund_due_by}
-        if eff_req is not None:
-            set_fields["refund_requested_at"] = eff_req
-        if merchant_match_explicit:
-            set_fields["merchant_match"] = merchant_match
-        clear_fields = ("refund_cleared_at",)
-    elif action == "clear":
-        assert cleared_at is not None
-        set_fields = {"refund_cleared_at": cleared_at}
-    else:
-        raise ConfigurationError("action must be 'set' or 'clear'")
-
+    set_fields, clear_fields, eff_req = _build_refund_bean_fields(
+        action=action,
+        merged_rule=merged_rule,
+        expected_refund=expected_refund,
+        refund_due_by=refund_due_by,
+        requested_at=requested_at,
+        cleared_at=cleared_at,
+        merchant_match=merchant_match,
+        merchant_match_explicit=merchant_match_explicit,
+    )
     in_state = slug in raw_store.subscriptions
     # Caller already holds _ledger_lock(adapter.ledger_root).
     target, original, updated = adapter.prepare_subscriptions_edit(
         slug, set_fields=set_fields, clear_fields=clear_fields
     )
     pre_entries, pre_errors, pre_options = _load_beancount_uncached(adapter.main_bean)
+    subs_changed = updated != original
     if in_state:
         _apply_state_refund(
             raw_store,
@@ -516,29 +596,32 @@ def _commit_refund_edit_bean(
             slug=slug,
             expected_refund=expected_refund,
             refund_due_by=refund_due_by,
-            requested_at=requested_at,
+            requested_at=eff_req,
             cleared_at=cleared_at,
-            account=bean_rule.account,
-            currency=bean_rule.currency,
-            cadence=bean_rule.cadence,
+            account=merged_rule.account,
+            currency=merged_rule.currency,
+            cadence=merged_rule.cadence,
             merchant_match=merchant_match,
             merchant_match_explicit=merchant_match_explicit,
         )
-        raw_store.save(state_path)
-    subs_changed = updated != original
-    if subs_changed:
-        try:
-            adapter._commit_bean_edits(
-                [(target, updated)],
-                pre_entries=pre_entries,
-                pre_errors=pre_errors,
-                pre_options=pre_options,
-                expected_entry_count=len(pre_entries),
-            )
-        except BaseException:
-            if in_state:
-                restore_state_bytes(state_path, prior_state_bytes)
-            raise
+        with raw_store.staged_save(state_path) as commit_state:
+            if subs_changed:
+                adapter._commit_bean_edits(
+                    [(target, updated)],
+                    pre_entries=pre_entries,
+                    pre_errors=pre_errors,
+                    pre_options=pre_options,
+                    expected_entry_count=len(pre_entries),
+                )
+            commit_state()
+    elif subs_changed:
+        adapter._commit_bean_edits(
+            [(target, updated)],
+            pre_entries=pre_entries,
+            pre_errors=pre_errors,
+            pre_options=pre_options,
+            expected_entry_count=len(pre_entries),
+        )
     dest = "both" if in_state else "subscriptions.bean"
     return RefundMutationResult(
         action=action, slug=slug, destination=dest, subs_bean_updated=subs_changed
@@ -553,19 +636,19 @@ def _append_new_refund_bean(
     expected_refund: Decimal,
     refund_due_by: datetime.date,
     requested_at: datetime.date | None,
-    account: str,
-    currency: str,
+    account: str | None,
+    currency: str | None,
     cadence: CadenceType,
     merchant_match: str,
 ) -> RefundMutationResult:
     from spendcomb.adapters.beancount_adapter import _included_paths, _load_beancount_uncached
 
-    _require_new_rule_fields(account, currency)
+    norm_acct, norm_cur = _require_new_rule_fields(account, currency)
     new_rule = SubscriptionRule(
         slug=slug,
         merchant_match=merchant_match,
-        account=account,
-        currency=currency.upper(),
+        account=norm_acct,
+        currency=norm_cur,
         cadence=cadence,
         expected_amount=expected_refund,
         status="cancel_pending",
@@ -616,14 +699,17 @@ def persist_refund_mutation(
     refund_due_by: datetime.date | None = None,
     requested_at: datetime.date | None = None,
     cleared_at: datetime.date | None = None,
-    account: str = "Liabilities:Default",
-    currency: str = "USD",
+    account: str | None = "Liabilities:Default",
+    currency: str | None = "USD",
     cadence: CadenceType = "monthly",
     merchant_match: str | None = None,
     merchant_match_explicit: bool = False,
 ) -> RefundMutationResult:
     """Persist refund set/clear across state.yaml and/or subscriptions.bean safely."""
-    eff_match = merchant_match if merchant_match is not None else slug
+    validated_match = _validate_explicit_merchant_match(
+        merchant_match if merchant_match_explicit else None
+    )
+    eff_match = validated_match if validated_match is not None else re.escape(slug)
     with state_file_lock(state_path):
         raw_store = StateStore.load(state_path)
         if not is_beancount_target(target_path, fmt):
@@ -652,9 +738,9 @@ def persist_refund_mutation(
         )
 
         assert target_path is not None
-        resolved_target = target_path.resolve()
+        safe_target = reject_symlink_ancestors(target_path)
+        resolved_target = safe_target.resolve()
         ledger_root = resolved_target.parent
-        prior_state_bytes = read_bounded_bytes(state_path) if state_path.exists() else None
         adapter = BeancountAdapter(
             resolved_target,
             ledger_root=ledger_root,
@@ -665,7 +751,7 @@ def persist_refund_mutation(
         with _ledger_lock(adapter.ledger_root):
             bean_directives = load_user_subscription_directives(ledger_root)
             bean_by_slug = {d.rule.slug: d for d in bean_directives}
-            merge_subscription_rules(
+            merged_store = merge_subscription_rules(
                 raw_store,
                 bean_directives,
                 state_label=relative_state_label(state_path, ledger_root),
@@ -678,10 +764,9 @@ def persist_refund_mutation(
                 return _commit_refund_edit_bean(
                     action=action,
                     slug=slug,
-                    bean_rule=bean_by_slug[slug].rule,
+                    merged_rule=merged_store.subscriptions[slug],
                     raw_store=raw_store,
                     state_path=state_path,
-                    prior_state_bytes=prior_state_bytes,
                     adapter=adapter,
                     expected_refund=expected_refund,
                     refund_due_by=refund_due_by,
