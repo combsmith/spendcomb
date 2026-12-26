@@ -83,6 +83,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .sev-medium { background: rgba(251, 191, 36, 0.18); color: var(--medium); }
   .sev-low { background: rgba(56, 189, 248, 0.18); color: var(--low); }
   code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.8rem; color: #cbd5e1; }
+  .cmd-details summary { cursor: pointer; color: var(--accent); font-size: 0.82rem; }
+  .cmd-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
+  .cmd-item { display: flex; flex-direction: column; gap: 2px; }
+  .cmd-label { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; }
+  .cmd-item code { word-break: break-all; }
   footer {
     margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--border);
     color: var(--muted); font-size: 0.82rem;
@@ -172,6 +177,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   const controlCharRe = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
   const unsafeStatePath = Boolean(data.state_path && controlCharRe.test(String(data.state_path)));
+  const unsafeTargetPath = Boolean(
+    data.target_path && controlCharRe.test(String(data.target_path))
+  );
 
   function shQuote(val) {
     return (
@@ -181,6 +189,120 @@ _HTML_TEMPLATE = r"""<!doctype html>
         .replace(/'/g, "'\\''") +
       "'"
     );
+  }
+
+  function buildVerdictCmd(f, verdict) {
+    const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
+    const fpArg = f.fingerprint ? " --fingerprint=" + shQuote(f.fingerprint) : "";
+    let extra = "";
+    if (verdict === "cancel") {
+      const slug = f.subscription_slug || f.merchant_key || f.rule_id;
+      extra += " --subscription-slug=" + shQuote(slug);
+      extra += " --expected-amount=" + shQuote(f.amount);
+      extra += " --account=" + shQuote(f.account);
+      extra += " --currency=" + shQuote(f.currency);
+      extra += " --cadence=" + shQuote(f.cadence || "monthly");
+      if (f.merchant_pattern) {
+        extra += " --merchant-key=" + shQuote(f.merchant_pattern);
+      }
+      if (data.target_path) {
+        extra += " --target=" + shQuote(data.target_path);
+      }
+    }
+    return (
+      "spendcomb verdict set --write" +
+      stateArg +
+      fpArg +
+      extra +
+      " -- " +
+      shQuote(f.tx_id) +
+      " " +
+      verdict
+    );
+  }
+
+  function buildRefundCmd(f) {
+    const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
+    const slug = f.subscription_slug || f.merchant_key || f.rule_id;
+    let cmd =
+      "spendcomb refund set --write" +
+      stateArg +
+      " --expected-amount=" + shQuote("<AMOUNT>") +
+      " --due-by=" + shQuote("<YYYY-MM-DD>") +
+      " --account=" + shQuote(f.account) +
+      " --currency=" + shQuote(f.currency) +
+      " --cadence=" + shQuote(f.cadence || "monthly");
+    if (f.merchant_pattern) {
+      cmd += " --merchant-match=" + shQuote(f.merchant_pattern);
+    }
+    if (data.target_path) {
+      cmd += " --target=" + shQuote(data.target_path);
+    }
+    return cmd + " -- " + shQuote(slug);
+  }
+
+  function appendCommandItem(container, label, cmdText) {
+    const item = el("div", "cmd-item");
+    item.appendChild(el("span", "cmd-label", label));
+    item.appendChild(el("code", "", cmdText));
+    container.appendChild(item);
+  }
+
+  const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?([eE][+-]?\d+)?$/;
+
+  function rowHasControlChars(f) {
+    const vals = [
+      f.tx_id, f.account, f.currency, f.amount,
+      f.subscription_slug || "", f.merchant_pattern || "",
+      f.cadence || "", f.fingerprint || ""
+    ];
+    return vals.some(function (v) { return v && controlCharRe.test(String(v)); });
+  }
+
+  function renderActionCell(tdCmd, f) {
+    if (!f.tx_id) {
+      tdCmd.appendChild(el("span", "muted", "—"));
+      return;
+    }
+    if (unsafeStatePath) {
+      tdCmd.appendChild(el("span", "muted", "— (state path contains control characters)"));
+      return;
+    }
+    if (unsafeTargetPath) {
+      tdCmd.appendChild(el("span", "muted", "— (target path contains control characters)"));
+      return;
+    }
+    if (rowHasControlChars(f)) {
+      tdCmd.appendChild(el("span", "muted", "— (row value contains control characters)"));
+      return;
+    }
+    const ambiguous = Boolean(data.beancount_target_ambiguous);
+    const hasPositiveAmount = positiveDecRe.test(String(f.amount || ""));
+    const actionCount = ambiguous ? 3 : (hasPositiveAmount ? 5 : 4);
+    const details = el("details", "cmd-details");
+    details.appendChild(el("summary", "", "Actions (" + actionCount + ")"));
+    const list = el("div", "cmd-list");
+    appendCommandItem(list, "Legit", buildVerdictCmd(f, "legit"));
+    if (ambiguous) {
+      list.appendChild(
+        el(
+          "span",
+          "muted",
+          "Cancel / Refund: ambiguous or non-.bean target — pass --target by hand."
+        )
+      );
+    } else if (hasPositiveAmount) {
+      appendCommandItem(list, "Cancel", buildVerdictCmd(f, "cancel"));
+    } else {
+      list.appendChild(el("span", "muted", "Cancel: requires positive charge amount."));
+    }
+    appendCommandItem(list, "Fraud", buildVerdictCmd(f, "fraud"));
+    appendCommandItem(list, "Ignore", buildVerdictCmd(f, "ignore"));
+    if (!ambiguous) {
+      appendCommandItem(list, "Refund Set", buildRefundCmd(f));
+    }
+    details.appendChild(list);
+    tdCmd.appendChild(details);
   }
 
   function renderFindings() {
@@ -215,24 +337,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       tr.appendChild(el("td", "", f.amount + " " + f.currency));
       tr.appendChild(el("td", "", f.detail));
       const tdCmd = el("td");
-      if (f.tx_id && unsafeStatePath) {
-        tdCmd.appendChild(
-          el("span", "muted", "— (state path contains control characters)")
-        );
-      } else if (f.tx_id) {
-        const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
-        const fpArg = f.fingerprint ? " --fingerprint=" + shQuote(f.fingerprint) : "";
-        const cmd =
-          "spendcomb verdict set --write" +
-          stateArg +
-          fpArg +
-          " -- " +
-          shQuote(f.tx_id) +
-          " legit";
-        tdCmd.appendChild(el("code", "", cmd));
-      } else {
-        tdCmd.appendChild(el("span", "muted", "—"));
-      }
+      renderActionCell(tdCmd, f);
       tr.appendChild(tdCmd);
       tbody.appendChild(tr);
     });
@@ -321,6 +426,9 @@ def scan_result_to_dict(
                 "tx_id": f.tx_id,
                 "merchant_key": f.merchant_key,
                 "fingerprint": f.fingerprint,
+                "subscription_slug": f.subscription_slug,
+                "merchant_pattern": f.merchant_pattern,
+                "cadence": f.cadence,
                 "score": str(f.score) if f.score is not None else None,
                 "delta_amount": str(f.delta_amount) if f.delta_amount is not None else None,
                 "delta_pct": str(f.delta_pct) if f.delta_pct is not None else None,
@@ -330,13 +438,35 @@ def scan_result_to_dict(
     }
 
 
-def render_html_report(result: ScanResult, *, state_path: Path | None = None) -> str:
-    """Render a standalone read-only HTML report string for result."""
+def validate_html_command_paths(
+    *, state_path: Path | None = None, target_path: Path | None = None
+) -> None:
+    """Reject control characters in paths interpolated into HTML shell commands."""
     if state_path is not None and _CONTROL_CHAR_RE.search(str(state_path)):
         raise ConfigurationError(
             "state_path contains control characters and cannot be safely rendered in shell commands"
         )
-    embedded = _safe_json_for_script(scan_result_to_dict(result, state_path=state_path))
+    if target_path is not None and _CONTROL_CHAR_RE.search(str(target_path)):
+        raise ConfigurationError(
+            "target_path contains control characters; cannot render safely in shell commands"
+        )
+
+
+def render_html_report(
+    result: ScanResult,
+    *,
+    state_path: Path | None = None,
+    target_path: Path | None = None,
+    beancount_target_ambiguous: bool = False,
+) -> str:
+    """Render a standalone read-only HTML report string for result."""
+    validate_html_command_paths(state_path=state_path, target_path=target_path)
+    payload = scan_result_to_dict(result, state_path=state_path)
+    if target_path is not None and not beancount_target_ambiguous:
+        payload["target_path"] = str(target_path)
+    if beancount_target_ambiguous:
+        payload["beancount_target_ambiguous"] = True
+    embedded = _safe_json_for_script(payload)
     return _HTML_TEMPLATE.replace("__DISCLAIMER__", DISCLAIMER).replace("__DATA_JSON__", embedded)
 
 
@@ -345,8 +475,15 @@ def write_html_report(
     output_path: Path,
     *,
     state_path: Path | None = None,
+    target_path: Path | None = None,
+    beancount_target_ambiguous: bool = False,
 ) -> Path:
     """Write a standalone read-only HTML report atomically via PinnedDir."""
-    html = render_html_report(result, state_path=state_path)
+    html = render_html_report(
+        result,
+        state_path=state_path,
+        target_path=target_path,
+        beancount_target_ambiguous=beancount_target_ambiguous,
+    )
     with PinnedDir(output_path.parent, create=True) as pdir:
         return pdir.write_atomic(output_path.name, lambda h: h.write(html), mode=0o600)

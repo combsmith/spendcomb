@@ -170,6 +170,9 @@ class Finding:
     delta_pct: Decimal | None = None
     fingerprint: str | None = None
     alert_key: str | None = None
+    subscription_slug: str | None = None
+    merchant_pattern: str | None = None
+    cadence: CadenceType = "monthly"
 
 
 @dataclass(frozen=True)

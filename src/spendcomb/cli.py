@@ -30,6 +30,7 @@ from spendcomb.beancount_mutations import (
     persist_refund_mutation,
     persist_verdict_mutation,
     state_file_lock,
+    validate_rule_owner,
 )
 from spendcomb.config import NotifierConfig, SpendCombConfig, load_config
 from spendcomb.engine import run_scan
@@ -55,7 +56,12 @@ from spendcomb.state import (
     relative_state_label,
     tx_fingerprint,
 )
-from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict, write_html_report
+from spendcomb.ui.html_report import (
+    DISCLAIMER,
+    scan_result_to_dict,
+    validate_html_command_paths,
+    write_html_report,
+)
 
 if TYPE_CHECKING:
     from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
@@ -254,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     rset.add_argument("--due-by", required=True)
     rset.add_argument("--requested-at", default=None)
     rset.add_argument("--merchant-match", default=None)
-    rset.add_argument("--account", default="Liabilities:Default")
-    rset.add_argument("--currency", default="USD")
+    rset.add_argument("--account", default=None)
+    rset.add_argument("--currency", default=None)
     rset.add_argument(
         "--cadence",
         default="monthly",
@@ -486,7 +492,7 @@ def _format_annotate_summary(batch_res: BatchAnnotateResult, *, write: bool, rem
     return ", ".join(parts) + suffix + "\n"
 
 
-def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
+def _run_scan_and_annotate(args: argparse.Namespace) -> tuple[ScanResult, Path]:
     from spendcomb.adapters.beancount_adapter import (
         BeancountAdapter,
         _entry_to_transactions,
@@ -498,6 +504,9 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
 
     cfg, state_path = _resolve_scan_config(args)
     resolved_target = _validate_annotate_target(args, cfg)
+    if args.html is not None:
+        html_target = resolved_target if is_beancount_target(resolved_target, "auto") else None
+        validate_html_command_paths(state_path=state_path, target_path=html_target)
     ledger_root = resolved_target.parent
     adapter = BeancountAdapter(
         resolved_target,
@@ -562,7 +571,7 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
             post_commit=_after_bean_commit if args.write else None,
         )
     sys.stderr.write(_format_annotate_summary(batch_res, write=args.write, remapped=remapped))
-    return result
+    return result, resolved_target
 
 
 def _collect_cli_sources(args: argparse.Namespace) -> list[tuple[Path | str, str]]:
@@ -623,10 +632,31 @@ def _load_sandbox_result(
     return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
 
 
-def _load_scan_result(args: argparse.Namespace) -> ScanResult:
+def _resolve_html_beancount_target(
+    source_specs: Sequence[tuple[Path | str, str]],
+) -> tuple[Path | None, bool]:
+    bean_files = [
+        item
+        for item, raw_fmt in source_specs
+        if isinstance(item, Path) and is_beancount_target(item, raw_fmt)
+    ]
+    if not bean_files:
+        return None, False
+    unique_resolved = {p.resolve() for p in bean_files}
+    if len(unique_resolved) > 1 or len(bean_files) != len(source_specs):
+        return None, True
+    target = bean_files[0]
+    if not is_beancount_target(target, "auto"):
+        return None, True
+    return target, False
+
+
+def _load_scan_result_with_targets(
+    args: argparse.Namespace,
+) -> tuple[ScanResult, Path | None, bool]:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
-        return _load_sandbox_result(args, cfg, state_path)
+        return _load_sandbox_result(args, cfg, state_path), None, False
     source_specs = _collect_cli_sources(args)
     if not source_specs:
         raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")
@@ -644,13 +674,23 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     store = StateStore.load(state_path) if state_path is not None else StateStore()
     for bean_target in _unique_beancount_targets(source_specs):
         store = _merge_beancount_store(store, bean_target, state_path)
-    return run_scan(
-        txs,
-        config=cfg,
-        state=store,
-        as_of_date=_parse_optional_iso(args.as_of),
-        removed_ids=removed_ids,
+    html_target, target_ambiguous = _resolve_html_beancount_target(source_specs)
+    return (
+        run_scan(
+            txs,
+            config=cfg,
+            state=store,
+            as_of_date=_parse_optional_iso(args.as_of),
+            removed_ids=removed_ids,
+        ),
+        html_target,
+        target_ambiguous,
     )
+
+
+def _load_scan_result(args: argparse.Namespace) -> ScanResult:
+    result, _, _ = _load_scan_result_with_targets(args)
+    return result
 
 
 def _format_findings_text(findings: Sequence[Finding]) -> str:
@@ -1050,6 +1090,8 @@ def _emit_scan_command(
     args: argparse.Namespace,
     result: ScanResult,
     *,
+    html_target_path: Path | None = None,
+    beancount_target_ambiguous: bool = False,
     notify_prepared: tuple[
         list[tuple[str, NotifierConfig]],
         Path | None,
@@ -1063,7 +1105,13 @@ def _emit_scan_command(
     findings = _filter_findings(args, result)
     filtered_result = replace(result, findings=tuple(findings))
     if args.html is not None:
-        write_html_report(filtered_result, _sanitize_cli_path(args.html), state_path=state_path)
+        write_html_report(
+            filtered_result,
+            _sanitize_cli_path(args.html),
+            state_path=state_path,
+            target_path=html_target_path,
+            beancount_target_ambiguous=beancount_target_ambiguous,
+        )
     if args.as_json:
         payload = scan_result_to_dict(filtered_result, state_path=state_path)
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
@@ -1101,6 +1149,7 @@ def _ensure_canceled_rule(
     if args.expected_amount is not None:
         expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
     if slug in store.subscriptions:
+        validate_rule_owner(store.subscriptions[slug], account=args.account, currency=args.currency)
         return
     matched_tx = None
     if safe_target is not None:
@@ -1263,11 +1312,13 @@ def _handle_refund(args: argparse.Namespace) -> int:
             expected_refund=expected,
             refund_due_by=due_by,
             requested_at=_parse_optional_iso(args.requested_at),
-            account=args.account,
-            currency=args.currency,
+            account=args.account or "Liabilities:Default",
+            currency=args.currency or "USD",
             cadence=cast(CadenceType, args.cadence),
             merchant_match=args.merchant_match,
             merchant_match_explicit=args.merchant_match is not None,
+            owner_account=args.account,
+            owner_currency=args.currency,
         )
         sys.stdout.write(
             f"Set expected refund {expected} due {due_by} for {args.slug} ({res.destination}).\n"
@@ -1305,15 +1356,27 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_verdict(args)
         if args.command == "refund":
             return _handle_refund(args)
+        html_target: Path | None = None
+        target_ambiguous = False
         if args.command == "scan" and getattr(args, "annotate_ledger", False):
             notify_prepared = _prepare_notifications(args)
-            result = _run_scan_and_annotate(args)
+            result, ann_target = _run_scan_and_annotate(args)
+            if is_beancount_target(ann_target, "auto"):
+                html_target = ann_target
+            else:
+                target_ambiguous = True
         elif args.command == "scan" and getattr(args, "write", False):
             raise ConfigurationError("--write on scan requires --annotate-ledger")
         else:
             notify_prepared = _prepare_notifications(args)
-            result = _load_scan_result(args)
-        return _emit_scan_command(args, result, notify_prepared=notify_prepared)
+            result, html_target, target_ambiguous = _load_scan_result_with_targets(args)
+        return _emit_scan_command(
+            args,
+            result,
+            html_target_path=html_target,
+            beancount_target_ambiguous=target_ambiguous,
+            notify_prepared=notify_prepared,
+        )
     except (
         SpendCombError,
         OSError,

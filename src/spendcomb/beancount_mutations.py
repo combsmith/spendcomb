@@ -510,6 +510,25 @@ def _require_new_rule_fields(account: str | None, currency: str | None) -> tuple
     return account.strip(), norm_cur
 
 
+def validate_rule_owner(
+    rule: SubscriptionRule,
+    *,
+    account: str | None,
+    currency: str | None,
+) -> None:
+    """Reject mutations when supplied account/currency conflict with an existing rule."""
+    if account is not None and account.strip() and rule.account != account.strip():
+        raise ConfigurationError(
+            f"Subscription {rule.slug!r} belongs to account {rule.account!r}, "
+            f"not {account.strip()!r}"
+        )
+    if currency is not None and currency.strip() and rule.currency != currency.strip().upper():
+        raise ConfigurationError(
+            f"Subscription {rule.slug!r} uses currency {rule.currency!r}, "
+            f"not {currency.strip().upper()!r}"
+        )
+
+
 def _apply_state_refund(
     raw_store: StateStore,
     *,
@@ -524,10 +543,16 @@ def _apply_state_refund(
     cadence: CadenceType,
     merchant_match: str,
     merchant_match_explicit: bool,
+    owner_account: str | None = None,
+    owner_currency: str | None = None,
 ) -> None:
     if action == "set":
         assert expected_refund is not None and refund_due_by is not None
-        if slug not in raw_store.subscriptions:
+        if slug in raw_store.subscriptions:
+            validate_rule_owner(
+                raw_store.subscriptions[slug], account=owner_account, currency=owner_currency
+            )
+        else:
             norm_acct, norm_cur = _require_new_rule_fields(account, currency)
             raw_store.subscriptions[slug] = SubscriptionRule(
                 slug=slug,
@@ -731,6 +756,8 @@ def persist_refund_mutation(
     cadence: CadenceType = "monthly",
     merchant_match: str | None = None,
     merchant_match_explicit: bool = False,
+    owner_account: str | None = None,
+    owner_currency: str | None = None,
 ) -> RefundMutationResult:
     """Persist refund set/clear across state.yaml and/or subscriptions.bean safely."""
     validated_match = _validate_explicit_merchant_match(
@@ -753,6 +780,8 @@ def persist_refund_mutation(
                 cadence=cadence,
                 merchant_match=eff_match,
                 merchant_match_explicit=merchant_match_explicit,
+                owner_account=owner_account,
+                owner_currency=owner_currency,
             )
             raw_store.save(state_path)
             return RefundMutationResult(
@@ -787,6 +816,12 @@ def persist_refund_mutation(
                 if not write_beancount:
                     raise BeanWriteDisabledError(
                         "Cannot update rule in subscriptions.bean while write_beancount is disabled"
+                    )
+                if action == "set":
+                    validate_rule_owner(
+                        merged_store.subscriptions[slug],
+                        account=owner_account,
+                        currency=owner_currency,
                     )
                 return _commit_refund_edit_bean(
                     action=action,
@@ -835,6 +870,8 @@ def persist_refund_mutation(
                 cadence=cadence,
                 merchant_match=eff_match,
                 merchant_match_explicit=merchant_match_explicit,
+                owner_account=owner_account,
+                owner_currency=owner_currency,
             )
             raw_store.save(state_path)
     return RefundMutationResult(
