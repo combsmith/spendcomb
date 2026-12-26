@@ -16,8 +16,8 @@ from typing import Any, cast
 from spendcomb._safe_io import PinnedDir
 from spendcomb.adapters.beancount_adapter import (
     _confine_path,
-    _index_metadata_block,
     _scan_header_line,
+    _scan_quoted_state,
     _split_lf_keepends,
     _split_line_ending,
 )
@@ -777,6 +777,40 @@ def _apply_directive_line_edits(
     return "".join(lines)
 
 
+def _index_subscription_metadata_block(
+    lines: list[str], header_idx: int
+) -> tuple[str, dict[str, tuple[int, int]]]:
+    """Index directive metadata across indented ';' comments (unindented/blank stop in BC 3)."""
+    indent = ""
+    block_end = header_idx + 1
+    meta_spans: dict[str, tuple[int, int]] = {}
+    while block_end < len(lines):
+        candidate = lines[block_end]
+        if not candidate.startswith((" ", "\t")) or not candidate.strip():
+            break
+        lead = candidate[: len(candidate) - len(candidate.lstrip(" \t"))]
+        line_body = candidate[len(lead) :]
+        if line_body.lstrip().startswith(";"):
+            block_end += 1
+            continue
+        match = re.match(r"^([a-z][a-z0-9_-]*):[ \t]*(.*)$", line_body, re.DOTALL)
+        if not match:
+            break
+        if not indent:
+            indent = lead
+        key = match.group(1)
+        start = block_end
+        in_quotes, escaped = _scan_quoted_state(match.group(2), in_quotes=False, escaped=False)
+        block_end += 1
+        while in_quotes and block_end < len(lines):
+            in_quotes, escaped = _scan_quoted_state(
+                lines[block_end], in_quotes=in_quotes, escaped=escaped
+            )
+            block_end += 1
+        meta_spans[key] = (start, block_end)
+    return indent or "  ", meta_spans
+
+
 def apply_subscription_directive_edit(
     original_text: str,
     *,
@@ -807,12 +841,7 @@ def apply_subscription_directive_edit(
         raise ConfigurationError(
             f"{loc}: multiline directive header for {slug!r} cannot be edited in place"
         )
-    indent, meta_spans = _index_metadata_block(lines, header_idx)
-    if meta_spans:
-        first_meta_line = lines[min(start for start, _ in meta_spans.values())]
-        indent = first_meta_line[: len(first_meta_line) - len(first_meta_line.lstrip(" \t"))] or (
-            indent
-        )
+    indent, meta_spans = _index_subscription_metadata_block(lines, header_idx)
     replacements, to_insert = _plan_directive_line_edits(
         lines,
         target_item,

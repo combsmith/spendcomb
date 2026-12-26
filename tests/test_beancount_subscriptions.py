@@ -1207,6 +1207,52 @@ def test_pr70_review_regressions(tmp_path: Path) -> None:
             bad_rule, directive_date=datetime.date(2026, 12, 1), write=True
         )
 
+    # Codex PRRT_kwDOWfeIgs7JA0ou: Beancount 3.2.3 rejects unindented comments/blank lines
+    # inside a directive, while indented ';' comments are valid and preserved across edits.
+    unindented_src = (
+        '2026-12-01 custom "spendcomb-subscription" "gap" 10.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        "; unindented comment between metadata lines\n"
+        '  cadence: "monthly"\n'
+        '  status: "active"\n'
+    )
+    with pytest.raises(ConfigurationError, match="unexpected INDENT"):
+        apply_subscription_directive_edit(
+            unindented_src,
+            rel_file="subscriptions.bean",
+            slug="gap",
+            set_fields={"status": "canceled"},
+        )
+    indented_src = (
+        '2026-12-01 custom "spendcomb-subscription" "gap" 10.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        "    ; deeply indented comment\n"
+        '  cadence: "monthly"\n'
+        '  status: "active"  ; keep trailing\n'
+    )
+    edited_gap = apply_subscription_directive_edit(
+        indented_src,
+        rel_file="subscriptions.bean",
+        slug="gap",
+        set_fields={"status": "canceled", "canceled_at": datetime.date(2026, 12, 5)},
+    )
+    assert edited_gap == (
+        indented_src.replace('status: "active"', 'status: "canceled"')
+        + "  canceled_at: 2026-12-05\n"
+    )
+    cleared_gap = apply_subscription_directive_edit(
+        indented_src,
+        rel_file="subscriptions.bean",
+        slug="gap",
+        clear_fields=("status",),
+    )
+    assert 'status: "active"' not in cleared_gap
+    assert "    ; deeply indented comment\n" in cleared_gap
+    from beancount.parser import parser as bc_parser
+
+    assert bc_parser.parse_string(edited_gap)[1] == []
+    assert bc_parser.parse_string(cleared_gap)[1] == []
+
 
 def test_inplace_edit_with_real_included_file_zero_load_errors(tmp_path: Path) -> None:
     from beancount import loader as bc_loader
