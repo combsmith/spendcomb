@@ -727,6 +727,56 @@ def _apply_batch_provenance(
         eff_remove.append("spendcomb_tagged")
 
 
+def _find_unquoted_semicolon(rest: str) -> int:
+    in_quotes = False
+    escaped = False
+    for idx, ch in enumerate(rest):
+        if escaped:
+            escaped = False
+        elif in_quotes:
+            escaped = ch == "\\"
+            if ch == '"':
+                in_quotes = False
+        elif ch == '"':
+            in_quotes = True
+        elif ch == ";":
+            return idx
+    return len(rest)
+
+
+def _split_meta_value_and_tail(line: str) -> tuple[str, str, str] | None:
+    """Split a single metadata line into (prefix, value_token, trailing_comment_and_eol)."""
+    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+    body = line[: len(line) - len(eol)] if eol else line
+    match = re.match(r"^([ \t]+[a-z][a-z0-9_-]*:[ \t]*)(.*)$", body)
+    if not match:
+        return None
+    prefix, rest = match.group(1), match.group(2)
+    end_idx = _find_unquoted_semicolon(rest)
+    val_stripped = rest[:end_idx].rstrip(" \t")
+    return prefix, val_stripped, rest[len(val_stripped) :] + eol
+
+
+def _plan_existing_meta_replacement(
+    lines: Sequence[str],
+    start: int,
+    end: int,
+    *,
+    formatted: str,
+    quoted: str,
+) -> tuple[int, int, list[str]] | None:
+    if end - start == 1:
+        parts = _split_meta_value_and_tail(lines[start])
+        if parts is not None:
+            prefix, existing_val, tail = parts
+            if existing_val == quoted:
+                return None
+            return (start, end, [f"{prefix}{quoted}{tail}"])
+    if lines[start:end] != [formatted]:
+        return (start, end, [formatted])
+    return None
+
+
 def _update_metadata_block(
     lines: list[str],
     header_idx: int,
@@ -739,19 +789,22 @@ def _update_metadata_block(
     indent, meta_spans = _index_metadata_block(lines, header_idx)
     replacements: list[tuple[int, int, list[str]]] = []
     to_insert: list[str] = []
-    remove_set = set(keys_to_remove)
-    for raw_key in remove_set:
+    for raw_key in set(keys_to_remove):
         if raw_key in meta_spans and raw_key not in metadata:
             start, end = meta_spans[raw_key]
             replacements.append((start, end, []))
     for raw_key, raw_val in metadata.items():
         if not _META_KEY_RE.match(raw_key):
             raise ValueError(f"Invalid Beancount metadata key: {raw_key!r}")
-        formatted = f"{indent}{raw_key}: {quote_beancount_string(raw_val)}{eol}"
+        quoted = quote_beancount_string(raw_val)
+        formatted = f"{indent}{raw_key}: {quoted}{eol}"
         if raw_key in meta_spans:
             start, end = meta_spans[raw_key]
-            if lines[start:end] != [formatted]:
-                replacements.append((start, end, [formatted]))
+            repl = _plan_existing_meta_replacement(
+                lines, start, end, formatted=formatted, quoted=quoted
+            )
+            if repl is not None:
+                replacements.append(repl)
         else:
             to_insert.append(formatted)
     if not replacements and not to_insert:

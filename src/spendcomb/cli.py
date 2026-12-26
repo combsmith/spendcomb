@@ -1364,12 +1364,22 @@ def _load_import_transactions(
 def _load_extra_source_batches(
     source_specs: Sequence[tuple[Path | str, str]],
     cfg: SpendCombConfig,
+    *,
+    validate_csv_when_beancount: bool = False,
 ) -> tuple[list[tuple[str, Sequence[Transaction]]], frozenset[str]]:
-    from spendcomb.adapters import _load_source_batches, _resolve_source_specs
+    from spendcomb.adapters import (
+        _load_source_batches,
+        _resolve_source_specs,
+        _validate_csv_options,
+    )
 
     if not source_specs:
+        if validate_csv_when_beancount:
+            _validate_csv_options("beancount", cfg)
         return [], frozenset()
     resolved = _resolve_source_specs(source_specs)
+    if validate_csv_when_beancount and not any(fmt == "csv" for _, fmt, _ in resolved):
+        _validate_csv_options(resolved[0][1], cfg)
     csv_warnings: list[str] = []
     batches, removed = _load_source_batches(resolved, cfg, csv_warnings)
     for warning in dict.fromkeys(csv_warnings):
@@ -1389,12 +1399,10 @@ def _handle_verdict_import(args: argparse.Namespace) -> int:
         )
     patch = parse_verdict_patch(patch_path)
     if bean_target is not None:
-        from spendcomb.adapters import _validate_csv_options
-
         extra_specs = source_specs[1:]
-        if not extra_specs:
-            _validate_csv_options("beancount", cfg)
-        extra_batches, extra_removed = _load_extra_source_batches(extra_specs, cfg)
+        extra_batches, extra_removed = _load_extra_source_batches(
+            extra_specs, cfg, validate_csv_when_beancount=True
+        )
         res = apply_beancount_verdict_patch(
             patch,
             target_path=bean_target,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime
 import re
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -580,11 +581,29 @@ def parse_verdict_patch(source: Path | str | bytes, *, limit: int = MAX_PATCH_BY
     return parse_verdict_patch_data(data)
 
 
+def _reject_duplicate_tx_id(
+    label: str,
+    chosen: MatchedTransaction,
+    fingerprint: str,
+    tx_id_counts: Mapping[str, int],
+    ambiguous: list[str],
+) -> MatchedTransaction | None:
+    count = tx_id_counts.get(chosen.tx.tx_id, 0)
+    if count > 1:
+        ambiguous.append(
+            f"{label} (tx_id={chosen.tx.tx_id!r}, fingerprint={fingerprint!r}): "
+            f"duplicate tx_id {chosen.tx.tx_id!r} shared by {count} transactions"
+        )
+        return None
+    return chosen
+
+
 def _match_single_row(
     label: str,
     tx_id: str,
     fingerprint: str,
     by_fp: Mapping[str, list[MatchedTransaction]],
+    tx_id_counts: Mapping[str, int],
     stale: list[str],
     ambiguous: list[str],
 ) -> MatchedTransaction | None:
@@ -595,10 +614,10 @@ def _match_single_row(
         )
         return None
     if len(candidates) == 1:
-        return candidates[0]
+        return _reject_duplicate_tx_id(label, candidates[0], fingerprint, tx_id_counts, ambiguous)
     narrowed = [c for c in candidates if c.tx.tx_id == tx_id]
     if len(narrowed) == 1:
-        return narrowed[0]
+        return _reject_duplicate_tx_id(label, narrowed[0], fingerprint, tx_id_counts, ambiguous)
     ambiguous.append(
         f"{label} (tx_id={tx_id!r}, fingerprint={fingerprint!r}): "
         f"{len(candidates)} transactions share this fingerprint"
@@ -615,6 +634,7 @@ def match_patch_rows(
     subscriptions: Sequence[SubscriptionRule] = (),
 ) -> MatchedPatch:
     """Match patch rows to transactions by fingerprint first, disambiguating ties by tx_id."""
+    tx_id_counts = Counter(tx.tx_id for tx in transactions)
     by_fp: dict[str, list[MatchedTransaction]] = {}
     for tx in transactions:
         canonical_acct, canonical_mkey, canonical_fp, candidate_fps = tx_candidate_fingerprints(
@@ -640,6 +660,7 @@ def match_patch_rows(
             row.tx_id,
             row.fingerprint,
             by_fp,
+            tx_id_counts,
             stale,
             ambiguous,
         )
@@ -651,6 +672,7 @@ def match_patch_rows(
             row.tx_id,
             row.fingerprint,
             by_fp,
+            tx_id_counts,
             stale,
             ambiguous,
         )

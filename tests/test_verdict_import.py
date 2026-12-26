@@ -1214,11 +1214,12 @@ def test_pr100_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFix
     assert "refund_requested_at: 2026-10-05" in a_subs.read_text(encoding="utf-8")
     assert StateStore.load(a_state).subscriptions["asym"].refund_cleared_at is None
 
-    # 4. P2: Duplicate explicit spendcomb_id across two directives annotates exact matched one.
+    # 4. Duplicate explicit spendcomb_id across two directives is rejected fail-closed so
+    #    saved verdicts can never leak onto sibling transactions sharing the same tx_id.
     dup_dir = tmp_path / "dup_id"
     dup_dir.mkdir()
     d_main = dup_dir / "main.bean"
-    d_main.write_text(
+    d_src = (
         'option "operating_currency" "USD"\n'
         "2020-01-01 open Liabilities:CardA USD\n"
         "2020-01-01 open Expenses:Misc USD\n"
@@ -1229,9 +1230,9 @@ def test_pr100_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFix
         '2026-10-02 * "SecondShop" "Two"\n'
         '  spendcomb_id: "DUP-1"\n'
         "  Expenses:Misc  22.00 USD\n"
-        "  Liabilities:CardA  -22.00 USD\n",
-        encoding="utf-8",
+        "  Liabilities:CardA  -22.00 USD\n"
     )
+    d_main.write_text(d_src, encoding="utf-8")
     dup_patch = _write_patch(
         tmp_path / "dup_id.yaml",
         {
@@ -1246,6 +1247,7 @@ def test_pr100_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFix
             ],
         },
     )
+    dup_state = tmp_path / "dup_state.yaml"
     rc_dup = cli.main(
         [
             "verdict",
@@ -1254,16 +1256,17 @@ def test_pr100_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFix
             "--target",
             str(d_main),
             "--state",
-            str(tmp_path / "dup_state.yaml"),
+            str(dup_state),
             "--write",
         ]
     )
-    assert rc_dup == 0
-    d_txs = {t.payee: t for t in ba.load_beancount_transactions(d_main)}
-    assert d_txs["FirstShop"].verdict is None
-    assert d_txs["SecondShop"].verdict == "legit"
+    dup_err = capsys.readouterr().err
+    assert rc_dup == 1
+    assert "Ambiguous" in dup_err and "duplicate tx_id" in dup_err
+    assert d_main.read_text(encoding="utf-8") == d_src
+    assert not dup_state.exists()
 
-    # 5. P3: --csv-preset rejected for Beancount-only verdict import.
+    # 5. P3 & CodeRabbit: --csv-preset rejected for Beancount-only and Beancount+OFX imports.
     rc_csv_opt = cli.main(
         [
             "verdict",
@@ -1279,6 +1282,76 @@ def test_pr100_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFix
     )
     assert rc_csv_opt == 1
     assert "--csv-preset" in capsys.readouterr().err
+    ofx_extra = tmp_path / "extra.ofx"
+    ofx_extra.write_text("<OFX></OFX>\n", encoding="utf-8")
+    rc_csv_ofx = cli.main(
+        [
+            "verdict",
+            "import",
+            str(dup_patch),
+            "--target",
+            str(d_main),
+            "--source",
+            str(ofx_extra),
+            "--csv-preset",
+            "chase",
+            "--state",
+            str(tmp_path / "csv_ofx_state.yaml"),
+        ]
+    )
+    assert rc_csv_ofx == 1
+    assert "--csv-preset" in capsys.readouterr().err
+
+    # 6. CodeRabbit: inline ';' comments on metadata lines survive unchanged & changed rewrites.
+    cmt_dir = tmp_path / "meta_cmt"
+    cmt_dir.mkdir()
+    c_main = cmt_dir / "main.bean"
+    c_main.write_text(
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Misc USD\n"
+        '2026-10-01 * "ShopC" "Item"\n'
+        '  spendcomb_id: "CMT-1"\n'
+        '  spendcomb_verdict: "legit" ; keep verdict comment\n'
+        '  spendcomb_note: "keep" ; receipt reference\n'
+        '  spendcomb_reviewed_at: "2026-10-01"\n'
+        "  Expenses:Misc  12.00 USD\n"
+        "  Liabilities:CardA  -12.00 USD\n",
+        encoding="utf-8",
+    )
+    cmt_patch = _write_patch(
+        tmp_path / "cmt.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "CMT-1",
+                    "fingerprint": _fp("2026-10-01", "shopc", "12.00"),
+                    "verdict": "fraud",
+                    "note": "keep",
+                    "reviewed_at": "2026-10-10",
+                }
+            ],
+        },
+    )
+    rc_cmt = cli.main(
+        [
+            "verdict",
+            "import",
+            str(cmt_patch),
+            "--target",
+            str(c_main),
+            "--state",
+            str(tmp_path / "cmt_state.yaml"),
+            "--write",
+        ]
+    )
+    assert rc_cmt == 0
+    c_out = c_main.read_text(encoding="utf-8")
+    assert 'spendcomb_verdict: "fraud" ; keep verdict comment' in c_out
+    assert 'spendcomb_note: "keep" ; receipt reference' in c_out
+    assert 'spendcomb_reviewed_at: "2026-10-10"' in c_out
+    assert ba.load_beancount_transactions(c_main)[0].verdict == "fraud"
 
 
 def test_validation_rejects_bad_limits_and_duplicates(tmp_path: Path) -> None:

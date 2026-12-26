@@ -345,7 +345,13 @@ def test_beancount_batched_verdict_import_property_valid_and_lossless(
             in out_main
         )
         if comment:
-            assert f"; {comment}" in out_main
+            matching_headers = [
+                line
+                for line in out_main.splitlines()
+                if (line.startswith("2026-12-01 ") or line.startswith("2026-12-02 "))
+                and line.endswith(f"; {comment}")
+            ]
+            assert len(matching_headers) == 2
         if use_crlf:
             raw_b = main.read_bytes().decode("utf-8")
             assert "\r\n" in raw_b and "\n" not in raw_b.replace("\r\n", "")
