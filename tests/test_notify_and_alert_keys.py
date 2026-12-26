@@ -1162,24 +1162,18 @@ def test_pr76_adversarial_regressions(
             tx_ids=(f"{acct}-1", f"{acct}-2"),
         )
 
-    c_2025 = [
-        _mk_s("Liabilities:CardA", datetime.date(2025, 1, 1), datetime.date(2025, 2, 1)),
-        _mk_s("Liabilities:CardB", datetime.date(2025, 1, 2), datetime.date(2025, 2, 2)),
-    ]
-    c_2026 = [
-        _mk_s("Liabilities:CardA", datetime.date(2026, 1, 1), datetime.date(2026, 2, 1)),
-        _mk_s("Liabilities:CardB", datetime.date(2026, 1, 2), datetime.date(2026, 2, 2)),
-    ]
-    c_2026_next_month = [
+    # Rolling export window stability: Jan-Mar and Feb-Apr keep identical duplicate_subscription key
+    c_jan_mar = [
         _mk_s("Liabilities:CardA", datetime.date(2026, 1, 1), datetime.date(2026, 3, 1)),
         _mk_s("Liabilities:CardB", datetime.date(2026, 1, 2), datetime.date(2026, 3, 2)),
     ]
-    ds_both = detect_duplicate_subscriptions(c_2025 + c_2026, [])
-    assert len(ds_both) == 2
-    assert ds_both[0].alert_key != ds_both[1].alert_key
-    ds_2026_a = detect_duplicate_subscriptions(c_2026, [])[0]
-    ds_2026_b = detect_duplicate_subscriptions(c_2026_next_month, [])[0]
-    assert ds_2026_a.alert_key == ds_2026_b.alert_key
+    c_feb_apr = [
+        _mk_s("Liabilities:CardA", datetime.date(2026, 2, 1), datetime.date(2026, 4, 1)),
+        _mk_s("Liabilities:CardB", datetime.date(2026, 2, 2), datetime.date(2026, 4, 2)),
+    ]
+    ds_a = detect_duplicate_subscriptions(c_jan_mar, [])[0]
+    ds_b = detect_duplicate_subscriptions(c_feb_apr, [])[0]
+    assert ds_a.alert_key == ds_b.alert_key
 
     # CLI combinations: --dry-run-notify --fail-on-high, zero env reads, missing dir not created
     missing_dir_ns = tmp_path / "does_not_exist" / "notify-state.yaml"
@@ -1264,3 +1258,248 @@ def test_pr76_adversarial_regressions(
     assert 'spendcomb_status: "flagged"' in bean.read_text(encoding="utf-8")
     assert ann_ns.exists()
     assert len(ann_opener.requests) == 1
+
+
+def test_pr76_coderabbit_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from spendcomb.cli import _write_dry_run_preview
+    from spendcomb.config import SpendCombConfig
+
+    # 1. --dry-run-notify rejects --write and --html before mutating anything
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    html_out = tmp_path / "report.html"
+    _write_sim_bean(bean)
+    _write_sim_state(state)
+    _write_notifier_config(cfg, include_ha=True)
+    orig_bean = bean.read_bytes()
+    assert (
+        main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--annotate-ledger",
+                "--write",
+                "--notify",
+                "hook_main",
+                "--dry-run-notify",
+            ]
+        )
+        == 1
+    )
+    assert bean.read_bytes() == orig_bean
+    assert (
+        main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--html",
+                str(html_out),
+                "--notify",
+                "hook_main",
+                "--dry-run-notify",
+            ]
+        )
+        == 1
+    )
+    assert not html_out.exists()
+
+    # 2. Invalid credential syntax / newline token fails during preparation before any send or write
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "syn-" + "sec")
+    monkeypatch.setenv("TEST_SC_HA_URL", "http://127.0.0.1:8123")
+    monkeypatch.setenv("TEST_SC_HA_TOKEN", "bad\nInjected: 1")
+    with patch("spendcomb.notifiers.webhook.build_safe_opener") as wh_open:
+        assert (
+            main(
+                [
+                    "scan",
+                    str(bean),
+                    "--state",
+                    str(state),
+                    "--config",
+                    str(cfg),
+                    "--annotate-ledger",
+                    "--write",
+                    "--notify",
+                    "all",
+                ]
+            )
+            == 1
+        )
+    wh_open.assert_not_called()
+    assert bean.read_bytes() == orig_bean
+
+    monkeypatch.setenv("TEST_SC_HA_URL", "http://127.0.0.1:8123?q=1")
+    monkeypatch.setenv("TEST_SC_HA_TOKEN", "valid-" + "tok")
+    assert main(["scan", "--sandbox", "--config", str(cfg), "--notify", "ha_home"]) == 1
+
+    # 3. _write_dry_run_preview sanitizes terminal escape sequences in currency
+    f_esc = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="t",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD\x1b[2J",
+        amount=Decimal("40.00"),
+        event_date=datetime.date(2026, 10, 5),
+        alert_key="mad_outlier:000000000000000000000001",
+    )
+    _write_dry_run_preview("hook_main", [(f_esc.alert_key or "", f_esc)])
+    err = capsys.readouterr().err
+    assert "\x1b" not in err
+
+    # 4. dormant_account alert_key includes normalized merchant subject (no alpha/zulu collision)
+    dorm_cfg = SpendCombConfig(dormant_accounts=("Liabilities:Dormant",), dormant_days=90)
+    zulu_only = [
+        Transaction(
+            tx_id="t-old",
+            posted_date=datetime.date(2026, 1, 1),
+            account="Liabilities:Dormant",
+            payee="OldCo",
+            narration="seed",
+            amount=Decimal("10.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="t-zulu",
+            posted_date=datetime.date(2026, 10, 5),
+            account="Liabilities:Dormant",
+            payee="ZuluStore",
+            narration="charge",
+            amount=Decimal("40.00"),
+            currency="USD",
+        ),
+    ]
+    alpha_and_zulu = [
+        zulu_only[0],
+        Transaction(
+            tx_id="t-alpha",
+            posted_date=datetime.date(2026, 10, 5),
+            account="Liabilities:Dormant",
+            payee="AlphaStore",
+            narration="charge",
+            amount=Decimal("40.00"),
+            currency="USD",
+        ),
+        zulu_only[1],
+    ]
+    k_zulu_1 = [
+        f.alert_key
+        for f in run_scan(
+            zulu_only, config=dorm_cfg, as_of_date=datetime.date(2026, 10, 6)
+        ).findings
+        if f.rule_id == "dormant_account" and f.event_date == datetime.date(2026, 10, 5)
+    ]
+    k_both = {
+        f.alert_key
+        for f in run_scan(
+            alpha_and_zulu, config=dorm_cfg, as_of_date=datetime.date(2026, 10, 6)
+        ).findings
+        if f.rule_id == "dormant_account" and f.event_date == datetime.date(2026, 10, 5)
+    }
+    assert len(k_zulu_1) == 1
+    assert len(k_both) == 2
+    assert k_zulu_1[0] in k_both
+
+    # 5. Post-delivery state save failure on notifier 1 does not skip notifier 2
+    monkeypatch.setenv("TEST_SC_HA_URL", "http://127.0.0.1:8123")
+    monkeypatch.setenv("TEST_SC_HA_TOKEN", "valid-" + "tok")
+    wh_ok = _RecordingOpener(status=200)
+    ha_ok = _RecordingOpener(status=200)
+    orig_save = NotifyStateStore.save
+    calls = {"n": 0}
+
+    def _fail_first_save(self: NotifyStateStore, path: Path) -> Path:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OSError("disk full")
+        return orig_save(self, path)
+
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=wh_ok),
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=ha_ok),
+        patch.object(NotifyStateStore, "save", _fail_first_save),
+    ):
+        rc_s = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--notify",
+                "all",
+            ]
+        )
+    assert rc_s == 1
+    assert len(ha_ok.requests) == 1
+    assert len(wh_ok.requests) == 1
+    err_s = capsys.readouterr().err
+    assert "Failed to record notify state" in err_s
+
+    # 6. HA chunked delivery: chunk 1 succeeds (5 keys), chunk 2 fails (1 key) -> partial persist
+    six = [
+        Finding(
+            rule_id="zombie_renewal",
+            severity="high",
+            title=f"Alert {i}",
+            detail="d",
+            account="Liabilities:CardA",
+            currency="USD",
+            amount=Decimal("10.00"),
+            event_date=datetime.date(2026, 11, i + 1),
+            alert_key=f"zombie_renewal:{i:024x}",
+        )
+        for i in range(6)
+    ]
+
+    class _ChunkOpener:
+        def __init__(self) -> None:
+            self.n = 0
+
+        def open(self, req: Any, timeout: float = 10.0) -> _FakeResp:
+            self.n += 1
+            return _FakeResp(status=200 if self.n == 1 else 503)
+
+    ha_n = HomeAssistantNotifier(
+        "http://127.0.0.1:8123",
+        "tok",
+        allow_local_targets=True,
+        min_severity="high",
+    )
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_ChunkOpener(),
+        ),
+    ):
+        delivered, ok = ha_n.deliver(six)
+    assert ok is False
+    assert len(delivered) == 5
+    assert "zombie_renewal:" + f"{5:024x}" not in delivered

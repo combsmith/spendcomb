@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import replace
@@ -817,13 +818,32 @@ def _require_env_value(name: str, env_name: str) -> str:
     return val
 
 
+def _validate_notifier_url_syntax(name: str, ncfg: NotifierConfig, url: str) -> None:
+    if any(ch in url for ch in ("\r", "\n", "\x00")) or any(ch.isspace() for ch in url):
+        raise ConfigurationError(
+            f"Notifier {name!r} URL contains invalid whitespace or control chars"
+        )
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ConfigurationError(f"Notifier {name!r} URL must be a valid http(s) URL")
+    if ncfg.kind == "home_assistant" and ("?" in url or "#" in url):
+        raise ConfigurationError(
+            f"Notifier {name!r} Home Assistant URL must not contain query or fragment"
+        )
+
+
 def _resolve_notifier_env(
     selected: Sequence[tuple[str, NotifierConfig]],
 ) -> dict[str, dict[str, str | None]]:
     resolved: dict[str, dict[str, str | None]] = {}
     for name, ncfg in selected:
         url = _require_env_value(name, ncfg.url_env).strip()
+        _validate_notifier_url_syntax(name, ncfg, url)
         token = _require_env_value(name, ncfg.token_env) if ncfg.token_env is not None else None
+        if token is not None and ("\r" in token or "\n" in token):
+            raise ConfigurationError(
+                f"Notifier {name!r} Home Assistant token must not contain newlines"
+            )
         secret = _require_env_value(name, ncfg.secret_env) if ncfg.secret_env is not None else None
         resolved[name] = {"url": url, "token": token, "secret": secret}
     return resolved
@@ -842,6 +862,8 @@ def _prepare_notifications(
     notify_arg = getattr(args, "notify", None)
     if dry_run and notify_arg is None:
         raise ConfigurationError("--dry-run-notify requires --notify")
+    if dry_run and (getattr(args, "write", False) or getattr(args, "html", None) is not None):
+        raise ConfigurationError("--dry-run-notify cannot be combined with --write or --html")
     if notify_arg is None:
         return [], None, None, {}, False
     cfg, state_path = _resolve_scan_config(args)
@@ -888,31 +910,38 @@ def _write_dry_run_preview(name: str, batch: Sequence[tuple[str, Finding]]) -> N
     for key, finding in batch:
         sys.stderr.write(
             f"  - [{finding.severity.upper()}] {terminal_safe_text(finding.rule_id)} "
-            f"{finding.amount} {finding.currency} {finding.event_date.isoformat()} "
-            f"key={terminal_safe_text(key)}\n"
+            f"{finding.amount} {terminal_safe_text(finding.currency)} "
+            f"{finding.event_date.isoformat()} key={terminal_safe_text(key)}\n"
         )
 
 
-def _refresh_notify_state_quiet(
+def _persist_notify_state_safe(
     name: str,
+    delivered_keys: Sequence[str],
     *,
     active_keys: set[str],
     as_of_date: datetime.date,
     notify_state_path: Path,
-) -> None:
-    with state_file_lock(notify_state_path):
-        latest = NotifyStateStore.load(notify_state_path)
-        before = dict(latest.notifiers.get(name, {}))
-        if not before:
-            return
-        latest.record_delivered_and_prune(
-            name,
-            (),
-            active_keys=active_keys,
-            as_of_date=as_of_date,
-        )
-        if latest.notifiers.get(name, {}) != before:
-            latest.save(notify_state_path)
+    quiet_only: bool = False,
+) -> bool:
+    try:
+        with state_file_lock(notify_state_path):
+            latest = NotifyStateStore.load(notify_state_path)
+            before = dict(latest.notifiers.get(name, {}))
+            if quiet_only and not before:
+                return True
+            latest.record_delivered_and_prune(
+                name,
+                delivered_keys,
+                active_keys=active_keys,
+                as_of_date=as_of_date,
+            )
+            if not quiet_only or latest.notifiers.get(name, {}) != before:
+                latest.save(notify_state_path)
+    except (SpendCombError, OSError, ValueError):
+        sys.stderr.write(f"Failed to record notify state for notifier {name!r}.\n")
+        return False
+    return True
 
 
 def _deliver_single_notifier(
@@ -931,11 +960,13 @@ def _deliver_single_notifier(
     batch = filter_new_findings(findings, min_severity=ncfg.min_severity, seen_fingerprints=seen)
     if not batch:
         if notify_store.notifiers.get(name):
-            _refresh_notify_state_quiet(
+            return _persist_notify_state_safe(
                 name,
+                (),
                 active_keys=active_keys,
                 as_of_date=as_of_date,
                 notify_state_path=notify_state_path,
+                quiet_only=True,
             )
         return True
     try:
@@ -949,18 +980,20 @@ def _deliver_single_notifier(
     except (SpendCombError, OSError, ValueError):
         sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
         return False
-    if not ok:
-        sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
-        return False
-    with state_file_lock(notify_state_path):
-        latest = NotifyStateStore.load(notify_state_path)
-        latest.record_delivered_and_prune(
+    saved = True
+    if delivered_keys:
+        saved = _persist_notify_state_safe(
             name,
             delivered_keys,
             active_keys=active_keys,
             as_of_date=as_of_date,
+            notify_state_path=notify_state_path,
         )
-        latest.save(notify_state_path)
+    if not ok:
+        sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
+        return False
+    if not saved:
+        return False
     sys.stderr.write(f"Sent {len(delivered_keys)} alert(s) via notifier {name!r}.\n")
     return True
 

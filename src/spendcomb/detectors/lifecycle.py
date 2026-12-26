@@ -251,10 +251,6 @@ def detect_duplicate_subscriptions(
     for (mkey, currency), items in sorted(by_merchant.items()):
         for clique in _overlapping_cliques(items):
             accounts = sorted({item.account for item in clique})
-            clique_anchors = sorted(
-                (item.account, (item.dates[0] if item.dates else item.last_date).isoformat())
-                for item in clique
-            )
             latest = max(clique, key=lambda s: s.last_date)
             total = sum((item.annualized_run_rate for item in clique), Decimal("0.00"))
             findings.append(
@@ -273,7 +269,7 @@ def detect_duplicate_subscriptions(
                     merchant_key=mkey,
                     alert_key=build_alert_key(
                         "duplicate_subscription",
-                        json.dumps([currency, mkey, clique_anchors], separators=(",", ":")),
+                        json.dumps([currency, mkey, *accounts], separators=(",", ":")),
                     ),
                 )
             )

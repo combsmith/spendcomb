@@ -88,7 +88,24 @@ def _summarize_burn(
     return annual_items, trailing_items
 
 
-def _assign_alert_keys(findings: Sequence[Finding]) -> list[Finding]:
+def _finding_subject_label(
+    finding: Finding,
+    tx_by_id: dict[str, Transaction],
+    merchant_aliases: dict[str, str],
+) -> str:
+    if finding.merchant_key:
+        return finding.merchant_key
+    tx = tx_by_id.get(finding.tx_id) if finding.tx_id else None
+    if tx is not None:
+        return normalize_merchant(tx.payee, tx.narration, merchant_aliases)
+    return finding.rule_id
+
+
+def _assign_alert_keys(
+    findings: Sequence[Finding],
+    tx_by_id: dict[str, Transaction],
+    merchant_aliases: dict[str, str],
+) -> list[Finding]:
     """Assign stable hashed alert_key values before verdict suppression."""
     counts: dict[tuple[str, str, str, str, str, str], int] = {}
     out: list[Finding] = []
@@ -97,7 +114,7 @@ def _assign_alert_keys(findings: Sequence[Finding]) -> list[Finding]:
             out.append(finding)
             continue
         amt_str = canonical_decimal_str(finding.amount)
-        subject_label = finding.merchant_key or finding.rule_id
+        subject_label = _finding_subject_label(finding, tx_by_id, merchant_aliases)
         date_str = finding.event_date.isoformat()
         counter_key = (
             finding.rule_id,
@@ -243,7 +260,7 @@ def run_scan(
         )
 
     tx_by_id = {tx.tx_id: tx for tx in hydrated}
-    keyed_findings = _assign_alert_keys(raw_findings)
+    keyed_findings = _assign_alert_keys(raw_findings, tx_by_id, cfg.merchant_aliases)
     findings = _filter_suppressed(keyed_findings, tx_by_id, store)
     if cfg.lookback_days is not None:
         findings = [

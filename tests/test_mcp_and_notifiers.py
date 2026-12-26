@@ -207,7 +207,7 @@ def test_home_assistant_notifier_guards_and_send() -> None:
         assert "Software Utility Only" in payload["message"]
         assert notifier.notify(_sample_findings()) == 0
 
-    # persistent_notification + >5 truncation
+    # persistent_notification delivers all 6 findings in chunks of 5 (no silent truncation)
     pn = HomeAssistantNotifier(
         "http://127.0.0.1:8123", "ha-token", allow_local_targets=True, min_severity="high"
     )
@@ -235,13 +235,16 @@ def test_home_assistant_notifier_guards_and_send() -> None:
         patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=pn_opener),
     ):
         assert pn.notify(six_high) == 6
+        assert len(pn_opener.requests) == 2
         assert (
             pn_opener.requests[0].full_url
             == "http://127.0.0.1:8123/api/services/persistent_notification/create"
         )
-        body = json.loads(pn_opener.requests[0].data.decode("utf-8"))
-        assert body["notification_id"] == "spendcomb_alerts"
-        assert "1 more findings" in body["message"]
+        body0 = json.loads(pn_opener.requests[0].data.decode("utf-8"))
+        body1 = json.loads(pn_opener.requests[1].data.decode("utf-8"))
+        assert body0["notification_id"] == "spendcomb_alerts"
+        assert "Alert 4" in body0["message"]
+        assert "Alert 5" in body1["message"]
 
     # Network URLError returns 0 without marking seen
     err_opener = _FakeOpener(raise_http=True)
