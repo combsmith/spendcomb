@@ -30,11 +30,12 @@ _SAFE_CHARS = st.characters(
     payee=st.text(_SAFE_CHARS, min_size=1, max_size=24),
     narration=st.text(_SAFE_CHARS, min_size=0, max_size=24),
     comment=st.text(_SAFE_CHARS, min_size=0, max_size=24),
-    existing_tag=st.sampled_from(["", " #existing", " #travel"]),
+    existing_tag=st.sampled_from(["", " #existing", " #travel", " #anomaly"]),
     include_link=st.booleans(),
     cents=st.integers(min_value=1, max_value=99999),
     flag_tx=st.booleans(),
     verdict=st.sampled_from(["legit", "fraud", "cancel", "ignore"]),
+    second_verdict=st.sampled_from(["legit", "fraud", "cancel", "ignore"]),
 )
 def test_beancount_write_is_valid_idempotent_and_lossless(
     payee: str,
@@ -45,6 +46,7 @@ def test_beancount_write_is_valid_idempotent_and_lossless(
     cents: int,
     flag_tx: bool,
     verdict: str,
+    second_verdict: str,
 ) -> None:
     amount_str = f"{cents // 100}.{cents % 100:02d}"
     link_part = " ^inv-42" if include_link else ""
@@ -80,6 +82,7 @@ def test_beancount_write_is_valid_idempotent_and_lossless(
         _, errors, _ = _load_beancount_uncached(main)
         assert errors == []
         assert posting_a in first and posting_b in first and balance_line in first
+        assert 'spendcomb_status: "reviewed"' in first
         if comment:
             assert first.splitlines()[3].endswith(f"; {comment}")
         if not flag_tx:
@@ -87,3 +90,35 @@ def test_beancount_write_is_valid_idempotent_and_lossless(
         # Re-applying the exact same verdict must be byte-idempotent.
         assert adapter.apply_verdict(rec, write=True) is True
         assert main.read_text(encoding="utf-8") == first
+
+        # Transition to a second verdict: preserve comments/links/other tags/user #anomaly,
+        # clear SpendComb-owned #anomaly on non-fraud, keep 0 load errors & byte-idempotence.
+        rec2 = VerdictRecord(
+            tx_id="PROP-1",
+            fingerprint="fp",
+            verdict=second_verdict,  # type: ignore[arg-type]
+            reviewed_at=datetime.date(2026, 12, 24),
+            note="note2",
+        )
+        assert adapter.apply_verdict(rec2, write=True) is True
+        second = main.read_text(encoding="utf-8")
+        _, errors2, _ = _load_beancount_uncached(main)
+        assert errors2 == []
+        hdr2 = second.splitlines()[3]
+        code2 = hdr2.split(";", 1)[0]
+        assert 'spendcomb_status: "reviewed"' in second
+        assert posting_a in second and posting_b in second and balance_line in second
+        if comment:
+            assert hdr2.endswith(f"; {comment}")
+        if include_link:
+            assert "^inv-42" in code2
+        if existing_tag in (" #existing", " #travel"):
+            assert existing_tag.strip() in code2
+        if existing_tag == " #anomaly":
+            assert " #anomaly" in code2
+        elif second_verdict != "fraud":
+            assert " #anomaly" not in code2
+        else:
+            assert " #anomaly" in code2
+        assert adapter.apply_verdict(rec2, write=True) is True
+        assert main.read_text(encoding="utf-8") == second

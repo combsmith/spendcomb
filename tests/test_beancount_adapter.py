@@ -879,3 +879,136 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
     with pytest.raises(ConfigurationError, match="other_missing"):
         init_adapter.write_subscriptions_bean([])
     assert not init_subs.exists()
+
+
+def test_story41_status_provenance_legacy_v01_and_posted_status(tmp_path: Path) -> None:
+    main = tmp_path / "prov.bean"
+    main.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Clean" "Normal"\n'
+        '  spendcomb_id: "C1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+        '2026-12-01 * "UserTagged" "Keep tag" #anomaly\n'
+        '  spendcomb_id: "U1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+        '2026-12-01 * "Legacy" "From v01" #anomaly\n'
+        '  spendcomb_id: "L1"\n'
+        '  spendcomb_verdict: "fraud"\n'
+        "  Liabilities:CardA -15.00 USD\n"
+        "  Expenses:Misc 15.00 USD\n"
+        '2026-12-02 * "Twin" "Dup"\n'
+        '  spendcomb_id: "T1"\n'
+        "  Liabilities:CardA -25.00 USD\n"
+        "  Expenses:Misc 25.00 USD\n"
+        '2026-12-02 * "Twin" "Dup"\n'
+        '  spendcomb_id: "T2"\n'
+        "  Liabilities:CardA -25.00 USD\n"
+        "  Expenses:Misc 25.00 USD\n"
+        '2026-12-03 ! "Hotel" "User pending"\n'
+        '  spendcomb_id: "P1"\n'
+        "  Liabilities:CardA -99.00 USD\n"
+        "  Expenses:Misc 99.00 USD\n",
+        encoding="utf-8",
+    )
+    default_adapter = BeancountAdapter(main, flag_transactions=False)
+    assert default_adapter.apply_verdict(_verdict("C1", "fraud", "sus"), write=True) is True
+    txt = main.read_text(encoding="utf-8")
+    c_block = txt.split('"Clean"')[1].split('2026-12-01 * "UserTagged"')[0]
+    assert 'spendcomb_status: "reviewed"' in c_block
+    assert 'spendcomb_tagged: "anomaly"' in c_block
+    assert "spendcomb_flagged" not in c_block
+    assert '"Clean" "Normal" #anomaly\n' in txt
+
+    # Re-triage C1 fraud -> legit removes SpendComb-added #anomaly and spendcomb_tagged
+    assert default_adapter.apply_verdict(_verdict("C1", "legit", "ok"), write=True) is True
+    txt = main.read_text(encoding="utf-8")
+    c_block = txt.split('"Clean"')[1].split('2026-12-01 * "UserTagged"')[0]
+    assert 'spendcomb_status: "reviewed"' in c_block
+    assert "spendcomb_tagged" not in c_block
+    assert '"Clean" "Normal"\n' in txt
+
+    # User-written #anomaly survives fraud -> legit and direct legit
+    assert default_adapter.apply_verdict(_verdict("U1", "fraud", "check"), write=True) is True
+    u_block = main.read_text(encoding="utf-8").split('"UserTagged"')[1].split('"Legacy"')[0]
+    assert "spendcomb_tagged" not in u_block
+    assert default_adapter.apply_verdict(_verdict("U1", "legit", "mine"), write=True) is True
+    assert '"UserTagged" "Keep tag" #anomaly\n' in main.read_text(encoding="utf-8")
+
+    # Legacy v0.1.0 fraud entry (no spendcomb_status) clears stale #anomaly on ignore/cancel
+    assert default_adapter.apply_verdict(_verdict("L1", "ignore", "old"), write=True) is True
+    txt = main.read_text(encoding="utf-8")
+    assert '"Legacy" "From v01"\n' in txt
+    assert 'spendcomb_status: "reviewed"' in txt.split('"Legacy"')[1].split('"Twin"')[0]
+
+    # flag_transactions=True flips T1 * -> ! with spendcomb_flagged: "true" yet stays posted
+    flagging = BeancountAdapter(main, flag_transactions=True)
+    assert flagging.apply_verdict(_verdict("T1", "fraud", "dup"), write=True) is True
+    assert flagging.apply_verdict(_verdict("P1", "fraud", "pend"), write=True) is True
+    loaded = {t.tx_id: t for t in flagging.load_transactions()}
+    assert loaded["T1"].status == "posted"
+    assert loaded["T2"].status == "posted"
+    assert loaded["P1"].status == "pending"  # user-flagged ! stays pending
+    assert '2026-12-02 ! "Twin" "Dup" #anomaly\n' in main.read_text(encoding="utf-8")
+    assert 'spendcomb_flagged: "true"' in main.read_text(encoding="utf-8")
+
+    # End-to-end duplicate_charge detection still fires on T1 + T2 even when T1 is `!`
+    from spendcomb.engine import run_scan
+
+    scan_res = run_scan(
+        flagging.load_transactions(),
+        as_of_date=datetime.date(2026, 12, 10),
+    )
+    assert any(
+        f.rule_id == "duplicate_charge" and f.event_date == datetime.date(2026, 12, 2)
+        for f in scan_res.findings
+    )
+
+    # Codex + CodeAnt + PR #68 review: legacy v0.1.0 fraud + `!` preserves ownership on
+    # re-applied `fraud` and cleanly clears `!` + `#anomaly` on subsequent `legit`/`cancel`.
+    leg_bang = tmp_path / "leg_bang.bean"
+    leg_bang.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 ! "LegBang" "v01" #anomaly\n'
+        '  spendcomb_id: "LB1"\n'
+        '  spendcomb_verdict: "fraud"\n'
+        "  Liabilities:CardA -20.00 USD\n"
+        "  Expenses:Misc 20.00 USD\n"
+        '2026-12-01 * "UserDirect" "Mine" #anomaly\n'
+        '  spendcomb_id: "UD1"\n'
+        "  Liabilities:CardA -5.00 USD\n"
+        "  Expenses:Misc 5.00 USD\n",
+        encoding="utf-8",
+    )
+    lb_adapter = BeancountAdapter(leg_bang, flag_transactions=True)
+    assert lb_adapter.apply_verdict(_verdict("LB1", "fraud", "reapply"), write=True) is True
+    lb_txt = leg_bang.read_text(encoding="utf-8")
+    assert 'spendcomb_flagged: "true"' in lb_txt
+    assert 'spendcomb_tagged: "anomaly"' in lb_txt
+    assert {t.tx_id: t for t in lb_adapter.load_transactions()}["LB1"].status == "posted"
+
+    assert lb_adapter.apply_verdict(_verdict("LB1", "cancel", "done"), write=True) is True
+    lb_after = leg_bang.read_text(encoding="utf-8")
+    assert '2026-12-01 * "LegBang" "v01"\n' in lb_after
+    assert "spendcomb_flagged" not in lb_after
+    assert "spendcomb_tagged" not in lb_after
+
+    # Direct legit on user-tagged #anomaly preserves tag
+    assert lb_adapter.apply_verdict(_verdict("UD1", "legit", "ok"), write=True) is True
+    assert '2026-12-01 * "UserDirect" "Mine" #anomaly\n' in leg_bang.read_text(encoding="utf-8")
+
+    # Direct annotate_transaction unflag + tags_to_remove clears stale provenance keys
+    assert lb_adapter.apply_verdict(_verdict("LB1", "fraud", "again"), write=True) is True
+    assert (
+        lb_adapter.annotate_transaction("LB1", unflag=True, tags_to_remove=("anomaly",), write=True)
+        is True
+    )
+    lb_cleared = leg_bang.read_text(encoding="utf-8")
+    assert '2026-12-01 * "LegBang" "v01"\n' in lb_cleared
+    assert "spendcomb_flagged" not in lb_cleared
+    assert "spendcomb_tagged" not in lb_cleared

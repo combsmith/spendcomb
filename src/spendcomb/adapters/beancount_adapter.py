@@ -60,6 +60,17 @@ class _FileSnapshot:
     pre_parse_errors: int
 
 
+@dataclass(frozen=True)
+class _TxLocation:
+    target: Path
+    lineno: int
+    expected_date: datetime.date
+    prior_verdict: VerdictType | None
+    prior_status: str
+    prior_tagged: bool
+    prior_flagged: bool
+
+
 def _split_lf_keepends(text: str) -> list[str]:
     """Split strictly on LF so Unicode breaks (e.g. U+2028) never shift Beancount lineno."""
     if not text:
@@ -355,7 +366,8 @@ def _entry_to_transactions(
     lineno = int(meta.get("lineno") or 0)
     payee = clean_text(str(entry.payee or ""))
     narration = clean_text(str(entry.narration or "")) or payee
-    status: TxStatus = "pending" if str(entry.flag) == "!" else "posted"
+    spendcomb_flagged = str(meta.get("spendcomb_flagged") or "").strip().lower() == "true"
+    status: TxStatus = "pending" if (str(entry.flag) == "!" and not spendcomb_flagged) else "posted"
     grouped = _group_payment_legs(postings)
     return [
         _build_leg_tx(
@@ -452,7 +464,7 @@ def _strip_unquoted_tags(code_part: str, remove_set: set[str]) -> tuple[str, set
     return "".join(out), existing_tags
 
 
-def _rewrite_header_line(
+def _rewrite_header_line_with_delta(
     raw_line: str,
     *,
     expected_date: datetime.date,
@@ -460,8 +472,8 @@ def _rewrite_header_line(
     tags_to_remove: Sequence[str] = (),
     flag_transactions: bool,
     unflag: bool = False,
-) -> str | None:
-    """Safely rewrite a single-line header; return None on multiline header."""
+) -> tuple[str, bool, bool, bool, bool] | None:
+    """Rewrite header; return (line, added_anomaly, flipped_bang, has_bang, has_anomaly)."""
     body, ending = _split_line_ending(raw_line)
     if not _DATE_PREFIX_RE.match(body) or not body.startswith(expected_date.isoformat()):
         return None
@@ -472,14 +484,18 @@ def _rewrite_header_line(
     code_part = body[:comment_idx]
     comment_part = body[comment_idx:]
     date_len = len(expected_date.isoformat())
+    flipped_star_to_bang = False
     if flag_transactions:
-        code_part = code_part[:date_len] + re.sub(
+        new_code = code_part[:date_len] + re.sub(
             r"^(\s+)\*(\s+)", r"\1!\2", code_part[date_len:], count=1
         )
+        flipped_star_to_bang = new_code != code_part
+        code_part = new_code
     elif unflag:
         code_part = code_part[:date_len] + re.sub(
             r"^(\s+)!(\s+)", r"\1*\2", code_part[date_len:], count=1
         )
+    header_has_bang = bool(re.match(r"^\s+!(?:\s|$)", code_part[date_len:]))
     remove_set = {
         f"#{validate_beancount_tag_or_link(raw_tag.lstrip('#'))}" for raw_tag in tags_to_remove
     }
@@ -490,13 +506,42 @@ def _rewrite_header_line(
         if (tag := f"#{validate_beancount_tag_or_link(raw_tag.lstrip('#'))}") not in existing_tokens
     ]
     unique_new = list(dict.fromkeys(new_tags))
+    added_anomaly = "#anomaly" in unique_new
+    header_has_anomaly = added_anomaly or "#anomaly" in existing_tokens
     if unique_new:
         stripped = code_part.rstrip(" \t")
         trailing_ws = code_part[len(stripped) :] or (" " if comment_part else "")
         code_part = f"{stripped} {' '.join(unique_new)}{trailing_ws}"
     elif comment_part and code_part and not code_part[-1].isspace():
         code_part = f"{code_part} "
-    return f"{code_part}{comment_part}{ending}"
+    return (
+        f"{code_part}{comment_part}{ending}",
+        added_anomaly,
+        flipped_star_to_bang,
+        header_has_bang,
+        header_has_anomaly,
+    )
+
+
+def _rewrite_header_line(
+    raw_line: str,
+    *,
+    expected_date: datetime.date,
+    tags_to_add: Sequence[str],
+    tags_to_remove: Sequence[str] = (),
+    flag_transactions: bool,
+    unflag: bool = False,
+) -> str | None:
+    """Safely rewrite a single-line header; return None on multiline header."""
+    result = _rewrite_header_line_with_delta(
+        raw_line,
+        expected_date=expected_date,
+        tags_to_add=tags_to_add,
+        tags_to_remove=tags_to_remove,
+        flag_transactions=flag_transactions,
+        unflag=unflag,
+    )
+    return None if result is None else result[0]
 
 
 def _scan_quoted_state(text: str, *, in_quotes: bool, escaped: bool) -> tuple[bool, bool]:
@@ -547,6 +592,69 @@ def _index_metadata_block(
             block_end += 1
         meta_spans[key] = (start, block_end)
     return indent, meta_spans
+
+
+def _resolve_verdict_ownership(loc: _TxLocation, *, flag_transactions: bool) -> tuple[bool, bool]:
+    is_v01_fraud = loc.prior_verdict == "fraud" and not loc.prior_status
+    owned_anomaly = loc.prior_tagged or is_v01_fraud
+    owned_bang = loc.prior_flagged or (is_v01_fraud and flag_transactions)
+    return owned_anomaly, owned_bang
+
+
+def _extract_tx_location_meta(entry: Any) -> tuple[str, bool, bool]:
+    entry_meta = dict(getattr(entry, "meta", None) or {})
+    prior_status = str(entry_meta.get("spendcomb_status") or "").strip().lower()
+    prior_tagged = str(entry_meta.get("spendcomb_tagged") or "").strip().lower() == "anomaly"
+    prior_flagged = str(entry_meta.get("spendcomb_flagged") or "").strip().lower() == "true"
+    return prior_status, prior_tagged, prior_flagged
+
+
+def _resolve_header_actions(
+    loc: _TxLocation,
+    *,
+    tags_to_remove: Sequence[str],
+    flag_transactions: bool,
+    unflag: bool,
+    unflag_only_if_prior_fraud: bool,
+    only_remove_owned_anomaly: bool,
+) -> tuple[bool, bool, tuple[str, ...], bool]:
+    owned_anomaly, owned_bang = _resolve_verdict_ownership(loc, flag_transactions=flag_transactions)
+    if only_remove_owned_anomaly:
+        eff_remove = tuple(
+            t for t in tags_to_remove if t.lstrip("#").lower() != "anomaly" or owned_anomaly
+        )
+    else:
+        eff_remove = tuple(tags_to_remove)
+    effective_unflag = unflag and (not unflag_only_if_prior_fraud or owned_bang)
+    return owned_anomaly, owned_bang, eff_remove, effective_unflag
+
+
+def _apply_provenance_metadata(
+    eff_meta: dict[str, str],
+    eff_remove: list[str],
+    *,
+    is_fraud_verdict: bool,
+    added_anomaly: bool,
+    owned_anomaly: bool,
+    flipped_star_to_bang: bool,
+    header_has_bang: bool,
+    header_has_anomaly: bool,
+    effective_unflag: bool,
+    owned_bang: bool,
+) -> None:
+    if is_fraud_verdict:
+        if (added_anomaly or owned_anomaly) and header_has_anomaly:
+            eff_meta["spendcomb_tagged"] = "anomaly"
+        else:
+            eff_remove.append("spendcomb_tagged")
+        if (flipped_star_to_bang or owned_bang) and header_has_bang:
+            eff_meta["spendcomb_flagged"] = "true"
+        else:
+            eff_remove.append("spendcomb_flagged")
+        return
+    eff_remove.append("spendcomb_tagged")
+    if effective_unflag or not owned_bang or not header_has_bang:
+        eff_remove.append("spendcomb_flagged")
 
 
 def _update_metadata_block(
@@ -754,20 +862,24 @@ class BeancountAdapter:
         bc_data: Any,
         *,
         fallback_fingerprint: str = "",
-    ) -> tuple[Path, int, datetime.date, VerdictType | None] | None:
-        fp_matches: list[tuple[Path, int, datetime.date, VerdictType | None]] = []
+    ) -> _TxLocation | None:
+        fp_matches: list[_TxLocation] = []
         for entry in entries:
+            prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
             for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
                 refs = dict(tx.external_refs)
                 rel_file = refs.get("source_file", "")
                 lineno = int(refs.get("source_line", "0"))
                 if not rel_file or lineno <= 0:
                     continue
-                loc = (
-                    _confine_path(self.ledger_root / rel_file, self.ledger_root),
-                    lineno,
-                    tx.posted_date,
-                    tx.verdict,
+                loc = _TxLocation(
+                    target=_confine_path(self.ledger_root / rel_file, self.ledger_root),
+                    lineno=lineno,
+                    expected_date=tx.posted_date,
+                    prior_verdict=tx.verdict,
+                    prior_status=prior_status,
+                    prior_tagged=prior_tagged,
+                    prior_flagged=prior_flagged,
                 )
                 if tx.tx_id == tx_id:
                     return loc
@@ -790,6 +902,9 @@ class BeancountAdapter:
         flag: bool | None = None,
         unflag: bool = False,
         unflag_only_if_prior_fraud: bool = False,
+        only_remove_owned_anomaly: bool = False,
+        track_verdict_provenance: bool = False,
+        is_fraud_verdict: bool = False,
         fallback_fingerprint: str = "",
         write: bool = False,
     ) -> bool:
@@ -805,35 +920,63 @@ class BeancountAdapter:
         with _ledger_lock(self.ledger_root):
             _, bc_data = _import_beancount()
             pre_entries, pre_errors, pre_options = _load_beancount_uncached(self.main_bean)
-            fresh_loc = self._find_tx_location(
+            loc = self._find_tx_location(
                 pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
             )
-            if fresh_loc is None:
+            if loc is None:
                 return False
-            raw_target, lineno, expected_date, prior_verdict = fresh_loc
-            target = _confine_path(raw_target, self.ledger_root)
+            target = _confine_path(loc.target, self.ledger_root)
             original = _read_utf8_strict(target)
             lines = _split_lf_keepends(original)
-            header_idx = lineno - 1
+            header_idx = loc.lineno - 1
             if header_idx < 0 or header_idx >= len(lines):
                 return False
-            effective_unflag = unflag and (
-                not unflag_only_if_prior_fraud
-                or (self.flag_transactions and prior_verdict == "fraud")
+            owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = (
+                _resolve_header_actions(
+                    loc,
+                    tags_to_remove=tags_to_remove,
+                    flag_transactions=self.flag_transactions,
+                    unflag=unflag,
+                    unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
+                    only_remove_owned_anomaly=only_remove_owned_anomaly,
+                )
             )
-            rewritten = _rewrite_header_line(
+            delta = _rewrite_header_line_with_delta(
                 lines[header_idx],
-                expected_date=expected_date,
+                expected_date=loc.expected_date,
                 tags_to_add=tags,
-                tags_to_remove=tags_to_remove,
+                tags_to_remove=eff_tags_to_remove,
                 flag_transactions=use_flag,
                 unflag=effective_unflag,
             )
-            if rewritten is None:
+            if delta is None:
                 # Multiline header or shifted line — leave .bean untouched cleanly.
                 return False
+            rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = (
+                delta
+            )
+            eff_meta = dict(metadata or {})
+            eff_remove = list(keys_to_remove)
+            if track_verdict_provenance:
+                _apply_provenance_metadata(
+                    eff_meta,
+                    eff_remove,
+                    is_fraud_verdict=is_fraud_verdict,
+                    added_anomaly=added_anomaly,
+                    owned_anomaly=owned_anomaly,
+                    flipped_star_to_bang=flipped_star_to_bang,
+                    header_has_bang=header_has_bang,
+                    header_has_anomaly=header_has_anomaly,
+                    effective_unflag=effective_unflag,
+                    owned_bang=owned_bang,
+                )
+            else:
+                if effective_unflag or not header_has_bang:
+                    eff_remove.append("spendcomb_flagged")
+                if not header_has_anomaly:
+                    eff_remove.append("spendcomb_tagged")
             lines[header_idx] = rewritten
-            _update_metadata_block(lines, header_idx, metadata or {}, keys_to_remove=keys_to_remove)
+            _update_metadata_block(lines, header_idx, eff_meta, keys_to_remove=eff_remove)
             updated = "".join(lines)
             if updated == original:
                 return True
@@ -855,6 +998,7 @@ class BeancountAdapter:
         tags_to_remove = () if is_fraud else ("anomaly",)
         meta = {
             "spendcomb_verdict": verdict.verdict,
+            "spendcomb_status": "reviewed",
             "spendcomb_reviewed_at": validate_iso_date(verdict.reviewed_at.isoformat()),
         }
         keys_to_remove: tuple[str, ...] = ()
@@ -871,6 +1015,9 @@ class BeancountAdapter:
             flag=self.flag_transactions and is_fraud,
             unflag=not is_fraud,
             unflag_only_if_prior_fraud=not is_fraud,
+            only_remove_owned_anomaly=True,
+            track_verdict_provenance=True,
+            is_fraud_verdict=is_fraud,
             fallback_fingerprint=verdict.fingerprint,
             write=True,
         )

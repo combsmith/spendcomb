@@ -672,3 +672,58 @@ option "operating_currency" "USD"
     c_store = StateStore.load(cancel_dir / "state.yaml")
     assert c_store.subscriptions["stream-alias"].status == "canceled"
     assert c_store.verdicts["tx-stream-1"].merchant_key == "streamco"
+
+
+def test_fava_verdict_flag_transactions_default_and_true(tmp_path: Path) -> None:
+    from spendcomb.adapters import BeancountAdapter
+
+    for flag_val in (False, True):
+        sub = tmp_path / f"flag_{flag_val}"
+        sub.mkdir()
+        bean = sub / "main.bean"
+        cfg = sub / "spendcomb.yaml"
+        cfg.write_text(f"flag_transactions: {'true' if flag_val else 'false'}\n", encoding="utf-8")
+        bean.write_text(
+            'option "title" "Flag Test"\n'
+            'option "operating_currency" "USD"\n'
+            '2026-01-01 custom "fava-extension" "spendcomb.fava" '
+            "\"{'state_path': 'state.yaml', 'config_path': 'spendcomb.yaml', "
+            "'write_beancount': True}\"\n"
+            "2026-01-01 open Liabilities:Card USD\n"
+            "2026-01-01 open Expenses:Shopping USD\n"
+            '2026-11-05 * "AlertCo" "Charge"\n'
+            '  spendcomb_id: "tx-flag-1"\n'
+            "  Expenses:Shopping   50.00 USD\n"
+            "  Liabilities:Card   -50.00 USD\n",
+            encoding="utf-8",
+        )
+        app = create_app([bean], load=True)
+        app.config["TESTING"] = True
+        client = app.test_client()
+        root = client.get("/", follow_redirects=False)
+        slug = (
+            root.headers["Location"].strip("/").split("/")[0]
+            if root.status_code == 302
+            else "flag-test"
+        )
+        csrf = _extract_csrf(
+            client.get(f"/{slug}/extension/SpendCombExtension/").get_data(as_text=True)
+        )
+        resp = client.post(
+            f"/{slug}/extension/SpendCombExtension/verdict",
+            json={"tx_id": "tx-flag-1", "verdict": "fraud", "reviewed_at": "2026-11-10"},
+            headers={"X-SpendComb-CSRF": csrf},
+        )
+        assert resp.status_code == 200
+        text = bean.read_text(encoding="utf-8")
+        assert 'spendcomb_status: "reviewed"' in text
+        assert 'spendcomb_tagged: "anomaly"' in text
+        if flag_val:
+            assert '2026-11-05 ! "AlertCo" "Charge" #anomaly' in text
+            assert 'spendcomb_flagged: "true"' in text
+            assert BeancountAdapter(bean, flag_transactions=True).load_transactions()[0].status == (
+                "posted"
+            )
+        else:
+            assert '2026-11-05 * "AlertCo" "Charge" #anomaly' in text
+            assert "spendcomb_flagged" not in text

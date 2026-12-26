@@ -671,3 +671,53 @@ def test_cli_refund_set_passes_requested_at(tmp_path: Path) -> None:
     assert StateStore.load(sf).subscriptions["old-app"].refund_requested_at == datetime.date(
         2026, 12, 5
     )
+
+
+def test_cli_verdict_set_honors_config_flag_transactions(tmp_path: Path) -> None:
+    from spendcomb.adapters import BeancountAdapter
+
+    for flag_val in (False, True):
+        sub = tmp_path / f"cli_flag_{flag_val}"
+        sub.mkdir()
+        bean = sub / "main.bean"
+        cfg = sub / "spendcomb.yaml"
+        state = sub / "state.yaml"
+        cfg.write_text(f"flag_transactions: {'true' if flag_val else 'false'}\n", encoding="utf-8")
+        bean.write_text(
+            'option "operating_currency" "USD"\n'
+            "2026-01-01 open Liabilities:Card USD\n"
+            "2026-01-01 open Expenses:Shop USD\n"
+            '2026-11-01 * "Shop" "Charge"\n'
+            '  spendcomb_id: "CLI-F1"\n'
+            "  Expenses:Shop  20.00 USD\n"
+            "  Liabilities:Card  -20.00 USD\n",
+            encoding="utf-8",
+        )
+        rc = cli.main(
+            [
+                "verdict",
+                "set",
+                "CLI-F1",
+                "fraud",
+                "--config",
+                str(cfg),
+                "--state",
+                str(state),
+                "--target",
+                str(bean),
+                "--write",
+            ]
+        )
+        assert rc == 0
+        txt = bean.read_text(encoding="utf-8")
+        assert 'spendcomb_status: "reviewed"' in txt
+        assert 'spendcomb_tagged: "anomaly"' in txt
+        if flag_val:
+            assert '2026-11-01 ! "Shop" "Charge" #anomaly' in txt
+            assert 'spendcomb_flagged: "true"' in txt
+            assert BeancountAdapter(bean, flag_transactions=True).load_transactions()[0].status == (
+                "posted"
+            )
+        else:
+            assert '2026-11-01 * "Shop" "Charge" #anomaly' in txt
+            assert "spendcomb_flagged" not in txt
