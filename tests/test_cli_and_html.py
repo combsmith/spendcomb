@@ -2008,3 +2008,309 @@ def test_cli_annotate_remap_with_included_file_and_explicit_id(
     assert "EXPL-1" in verdicts
     post_ids = {t.tx_id for t in beancount_adapter.BeancountAdapter(main).load_transactions()}
     assert set(verdicts) <= post_ids
+
+
+def _extract_embedded_json(html: str) -> dict[str, object]:
+    import re
+
+    m = re.search(r'<script type="application/json" id="spendcomb-data">(.*?)</script>', html)
+    assert m is not None
+    return json.loads(m.group(1))  # type: ignore[no-any-return]
+
+
+def _format_cmd_from_finding(data: dict[str, object], f: dict[str, object], action: str) -> str:
+    """Mirror html_report.py command builders to execute them through cli.main()."""
+    import shlex
+
+    def _q(val: object) -> str:
+        return shlex.quote(str(val))
+
+    state_path = data.get("state_path")
+    target_path = data.get("target_path")
+    state_arg = f" --state={_q(state_path)}" if state_path else ""
+    if action == "refund":
+        slug = f.get("subscription_slug") or f.get("merchant_key") or f.get("rule_id")
+        cmd = (
+            "spendcomb refund set --write"
+            + state_arg
+            + f" --expected-amount={_q('<AMOUNT>')}"
+            + f" --due-by={_q('<YYYY-MM-DD>')}"
+            + f" --account={_q(f['account'])}"
+            + f" --currency={_q(f['currency'])}"
+            + f" --cadence={_q(f.get('cadence') or 'monthly')}"
+        )
+        if f.get("merchant_pattern"):
+            cmd += f" --merchant-match={_q(f['merchant_pattern'])}"
+        if target_path:
+            cmd += f" --target={_q(target_path)}"
+        return f"{cmd} -- {_q(slug)}"
+
+    fp_arg = f" --fingerprint={_q(f['fingerprint'])}" if f.get("fingerprint") else ""
+    extra = ""
+    if action == "cancel":
+        slug = f.get("subscription_slug") or f.get("merchant_key") or f.get("rule_id")
+        extra += f" --subscription-slug={_q(slug)}"
+        extra += f" --expected-amount={_q(f['amount'])}"
+        extra += f" --account={_q(f['account'])}"
+        extra += f" --currency={_q(f['currency'])}"
+        extra += f" --cadence={_q(f.get('cadence') or 'monthly')}"
+        if f.get("merchant_pattern"):
+            extra += f" --merchant-key={_q(f['merchant_pattern'])}"
+        if target_path:
+            extra += f" --target={_q(target_path)}"
+    return f"spendcomb verdict set --write{state_arg}{fp_arg}{extra} -- {_q(f['tx_id'])} {action}"
+
+
+def test_story78_triage_slug_resolution_and_html_commands(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import shlex
+
+    from spendcomb.engine import run_scan
+    from spendcomb.exceptions import ConfigurationError
+    from spendcomb.models import SubscriptionRule, Transaction
+    from spendcomb.state import StateStore
+
+    # 1. HTML contains all 5 actions, exact CSP, zero innerHTML, control-char check on target_path
+    s_res = ScanResult(
+        as_of_date=datetime.date(2026, 12, 23),
+        transactions_scanned=0,
+    )
+    sample_html = render_html_report(s_res, state_path=tmp_path / "state.yaml")
+    for label in ('"Legit"', '"Cancel"', '"Fraud"', '"Ignore"', '"Refund Set"'):
+        assert label in sample_html
+    assert (
+        "content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\""
+        in (sample_html)
+    )
+    assert "innerHTML" not in sample_html
+    with pytest.raises(ConfigurationError, match="control"):
+        render_html_report(s_res, target_path=Path("bad\nledger.bean"))
+
+    # 2. Untracked CSV cancel creates canceled rule -> later charge raises zombie_renewal
+    csv_1 = tmp_path / "hist.csv"
+    csv_1.write_text(
+        "date,payee,amount\n"
+        "2026-08-01,StreamPlus,10.00\n"
+        "2026-09-01,StreamPlus,10.00\n"
+        "2026-10-01,StreamPlus,10.00\n"
+        "2026-11-01,StreamPlus,18.00\n",
+        encoding="utf-8",
+    )
+    state_csv = tmp_path / "state_csv.yaml"
+    html_csv = tmp_path / "report.html"
+    assert cli.main(["scan", str(csv_1), "--state", str(state_csv), "--html", str(html_csv)]) == 0
+    capsys.readouterr()
+    data = _extract_embedded_json(html_csv.read_text(encoding="utf-8"))
+    assert "target_path" not in data
+    hike = next(f for f in data["findings"] if f["rule_id"] == "price_hike")  # type: ignore[attr-defined]
+    cancel_cmd = _format_cmd_from_finding(data, hike, "cancel")
+    assert cli.main(shlex.split(cancel_cmd)[1:]) == 0
+    capsys.readouterr()
+    assert StateStore.load(state_csv).subscriptions["streamplus"].status == "canceled"
+
+    # Unedited refund set placeholders exit 1 cleanly and leave state.yaml unchanged
+    before_bytes = state_csv.read_bytes()
+    refund_cmd = _format_cmd_from_finding(data, hike, "refund")
+    assert "<AMOUNT>" in refund_cmd and "<YYYY-MM-DD>" in refund_cmd
+    assert cli.main(shlex.split(refund_cmd)[1:]) == 1
+    capsys.readouterr()
+    assert state_csv.read_bytes() == before_bytes
+
+    # Next charge after canceled_at (today) raises zombie_renewal
+    later_date = (datetime.date.today() + datetime.timedelta(days=10)).isoformat()
+    csv_2 = tmp_path / "hist2.csv"
+    csv_2.write_text(
+        csv_1.read_text(encoding="utf-8") + f"{later_date},StreamPlus,18.00\n",
+        encoding="utf-8",
+    )
+    assert cli.main(["scan", str(csv_2), "--state", str(state_csv), "--json"]) == 0
+    out2 = json.loads(capsys.readouterr().out)
+    assert any(f["rule_id"] == "zombie_renewal" for f in out2["findings"])
+
+    # 3. Tracked rule preserves expected_refund/refund_due_by; second card gets distinct slug
+    txs_two = [
+        Transaction(
+            tx_id="a1",
+            posted_date=datetime.date(2026, 8, 1),
+            account="Liabilities:CardA",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("10.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="a2",
+            posted_date=datetime.date(2026, 9, 1),
+            account="Liabilities:CardA",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("10.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="a3",
+            posted_date=datetime.date(2026, 10, 1),
+            account="Liabilities:CardA",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("15.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="b1",
+            posted_date=datetime.date(2026, 8, 1),
+            account="Liabilities:CardB",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("10.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="b2",
+            posted_date=datetime.date(2026, 9, 1),
+            account="Liabilities:CardB",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("10.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="b3",
+            posted_date=datetime.date(2026, 10, 1),
+            account="Liabilities:CardB",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("15.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="c1",
+            posted_date=datetime.date(2026, 8, 1),
+            account="Liabilities:CardA",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("10.00"),
+            currency="EUR",
+        ),
+        Transaction(
+            tx_id="c2",
+            posted_date=datetime.date(2026, 9, 1),
+            account="Liabilities:CardA",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("10.00"),
+            currency="EUR",
+        ),
+        Transaction(
+            tx_id="c3",
+            posted_date=datetime.date(2026, 10, 1),
+            account="Liabilities:CardA",
+            payee="CloudNet",
+            narration="m",
+            amount=Decimal("15.00"),
+            currency="EUR",
+        ),
+    ]
+    st_two = tmp_path / "two.yaml"
+    StateStore(
+        subscriptions={
+            "cloudnet": SubscriptionRule(
+                slug="cloudnet",
+                merchant_match="cloudnet",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("10.00"),
+                status="active",
+                expected_refund=Decimal("5.00"),
+                refund_due_by=datetime.date(2026, 11, 15),
+            )
+        }
+    ).save(st_two)
+    res_two = run_scan(
+        txs_two, state=StateStore.load(st_two), as_of_date=datetime.date(2026, 10, 5)
+    )
+    hikes_two = [f for f in res_two.findings if f.rule_id == "price_hike"]
+    assert len(hikes_two) == 3
+    slugs_by_pair = {(f.account, f.currency): f.subscription_slug for f in hikes_two}
+    assert slugs_by_pair[("Liabilities:CardA", "USD")] == "cloudnet"
+    assert len(set(slugs_by_pair.values())) == 3
+
+    two_html = render_html_report(res_two, state_path=st_two)
+    two_data = _extract_embedded_json(two_html)
+    card_b_f = next(
+        f
+        for f in two_data["findings"]  # type: ignore[attr-defined]
+        if f["account"] == "Liabilities:CardB" and f["rule_id"] == "price_hike"
+    )
+    assert cli.main(shlex.split(_format_cmd_from_finding(two_data, card_b_f, "cancel"))[1:]) == 0
+    capsys.readouterr()
+    after_b = StateStore.load(st_two)
+    assert after_b.subscriptions["cloudnet"].status == "active"
+    assert after_b.subscriptions["cloudnet"].expected_refund == Decimal("5.00")
+    assert after_b.subscriptions["cloudnet"].refund_due_by == datetime.date(2026, 11, 15)
+    assert after_b.subscriptions[card_b_f["subscription_slug"]].status == "canceled"
+
+    # Tracked CardA cancel preserves expected_refund and refund_due_by
+    card_a_f = next(
+        f
+        for f in two_data["findings"]  # type: ignore[attr-defined]
+        if f["account"] == "Liabilities:CardA"
+        and f["currency"] == "USD"
+        and f["rule_id"] == "price_hike"
+    )
+    assert cli.main(shlex.split(_format_cmd_from_finding(two_data, card_a_f, "cancel"))[1:]) == 0
+    capsys.readouterr()
+    after_a = StateStore.load(st_two)
+    assert after_a.subscriptions["cloudnet"].status == "canceled"
+    assert after_a.subscriptions["cloudnet"].expected_refund == Decimal("5.00")
+    assert after_a.subscriptions["cloudnet"].refund_due_by == datetime.date(2026, 11, 15)
+
+    # 4. Single vs multi Beancount target_path (HTML only; omitted from --json)
+    d1 = tmp_path / "b1"
+    d2 = tmp_path / "b2"
+    d1.mkdir()
+    d2.mkdir()
+    bean1 = d1 / "main.bean"
+    bean2 = d2 / "main.bean"
+    tpl = (
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-10-01 * "Shop" "One"\n'
+        "  Expenses:Media  15.00 USD\n"
+        "  Liabilities:CardA  -15.00 USD\n"
+    )
+    bean1.write_text(tpl, encoding="utf-8")
+    bean2.write_text(tpl, encoding="utf-8")
+    h1 = tmp_path / "b1.html"
+    h2 = tmp_path / "b2.html"
+    assert cli.main(["scan", str(bean1), "--html", str(h1), "--json"]) == 0
+    j1 = json.loads(capsys.readouterr().out)
+    assert "target_path" not in j1
+    assert _extract_embedded_json(h1.read_text(encoding="utf-8"))["target_path"] == str(bean1)
+
+    assert cli.main(["scan", str(bean1), "--source", str(bean2), "--html", str(h2)]) == 0
+    capsys.readouterr()
+    multi_data = _extract_embedded_json(h2.read_text(encoding="utf-8"))
+    assert "target_path" not in multi_data
+    assert multi_data.get("beancount_target_ambiguous") is True
+
+    # 5. Untracked same-merchant across 2 accounts with no rules suffixes both; regex chars escaped
+    res_no_rules = run_scan(txs_two, as_of_date=datetime.date(2026, 10, 5))
+    nr_slugs = [f.subscription_slug for f in res_no_rules.findings if f.rule_id == "price_hike"]
+    assert len(set(nr_slugs)) == 3
+    assert all(s and s.startswith("cloudnet-") for s in nr_slugs)
+
+    from spendcomb.triage import resolve_subscription_slug
+
+    slug_re, pat_re, _ = resolve_subscription_slug(
+        account="Liabilities:CardA",
+        currency="USD",
+        merchant_label="app[plus]+",
+        rules=[],
+        conflicting_bases={"app-plus"},
+    )
+    assert slug_re.startswith("app-plus-")
+    assert pat_re == r"app\[plus\]\+"

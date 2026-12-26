@@ -623,10 +623,10 @@ def _load_sandbox_result(
     return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
 
 
-def _load_scan_result(args: argparse.Namespace) -> ScanResult:
+def _load_scan_result_with_targets(args: argparse.Namespace) -> tuple[ScanResult, list[Path]]:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
-        return _load_sandbox_result(args, cfg, state_path)
+        return _load_sandbox_result(args, cfg, state_path), []
     source_specs = _collect_cli_sources(args)
     if not source_specs:
         raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")
@@ -642,15 +642,24 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
             f"across {len(source_specs)} sources.\n"
         )
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    for bean_target in _unique_beancount_targets(source_specs):
+    bean_targets = _unique_beancount_targets(source_specs)
+    for bean_target in bean_targets:
         store = _merge_beancount_store(store, bean_target, state_path)
-    return run_scan(
-        txs,
-        config=cfg,
-        state=store,
-        as_of_date=_parse_optional_iso(args.as_of),
-        removed_ids=removed_ids,
+    return (
+        run_scan(
+            txs,
+            config=cfg,
+            state=store,
+            as_of_date=_parse_optional_iso(args.as_of),
+            removed_ids=removed_ids,
+        ),
+        bean_targets,
     )
+
+
+def _load_scan_result(args: argparse.Namespace) -> ScanResult:
+    result, _ = _load_scan_result_with_targets(args)
+    return result
 
 
 def _format_findings_text(findings: Sequence[Finding]) -> str:
@@ -1050,6 +1059,7 @@ def _emit_scan_command(
     args: argparse.Namespace,
     result: ScanResult,
     *,
+    beancount_targets: Sequence[Path] = (),
     notify_prepared: tuple[
         list[tuple[str, NotifierConfig]],
         Path | None,
@@ -1063,7 +1073,15 @@ def _emit_scan_command(
     findings = _filter_findings(args, result)
     filtered_result = replace(result, findings=tuple(findings))
     if args.html is not None:
-        write_html_report(filtered_result, _sanitize_cli_path(args.html), state_path=state_path)
+        html_target = beancount_targets[0] if len(beancount_targets) == 1 else None
+        ambiguous = len(beancount_targets) > 1
+        write_html_report(
+            filtered_result,
+            _sanitize_cli_path(args.html),
+            state_path=state_path,
+            target_path=html_target,
+            beancount_target_ambiguous=ambiguous,
+        )
     if args.as_json:
         payload = scan_result_to_dict(filtered_result, state_path=state_path)
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
@@ -1305,15 +1323,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_verdict(args)
         if args.command == "refund":
             return _handle_refund(args)
+        bean_targets: list[Path] = []
         if args.command == "scan" and getattr(args, "annotate_ledger", False):
             notify_prepared = _prepare_notifications(args)
             result = _run_scan_and_annotate(args)
+            pos = list(getattr(args, "targets", ()))
+            if len(pos) == 1:
+                bean_targets = [_sanitize_cli_path(pos[0])]
         elif args.command == "scan" and getattr(args, "write", False):
             raise ConfigurationError("--write on scan requires --annotate-ledger")
         else:
             notify_prepared = _prepare_notifications(args)
-            result = _load_scan_result(args)
-        return _emit_scan_command(args, result, notify_prepared=notify_prepared)
+            result, bean_targets = _load_scan_result_with_targets(args)
+        return _emit_scan_command(
+            args,
+            result,
+            beancount_targets=bean_targets,
+            notify_prepared=notify_prepared,
+        )
     except (
         SpendCombError,
         OSError,
