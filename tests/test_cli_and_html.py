@@ -1777,3 +1777,28 @@ def test_cli_scan_annotate_ledger_dry_run_write_remap_and_exits(
     )
     assert "no tx" in summary and "already reviewed" in summary
     assert "multiline header" in summary and "outside root" in summary
+
+    # Regression (PRRT_kwDOWfeIgs7JBg4j): un-ID'd same-day Shop8 pair stays idempotent on run #2.
+    shop8 = tmp_path / "shop8.bean"
+    shop8.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:General USD\n"
+        '2026-12-01 * "Shop8" "a"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n"
+        '2026-12-01 * "Shop8" "b"\n'
+        "  Expenses:General  35.00 USD\n"
+        "  Liabilities:CardA  -35.00 USD\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(["scan", str(shop8), "--as-of", "2026-12-10", "--annotate-ledger", "--write"]) == 0
+    )
+    s8_first = shop8.read_text(encoding="utf-8")
+    assert s8_first.count('spendcomb_status: "flagged"') == 1
+    assert (
+        cli.main(["scan", str(shop8), "--as-of", "2026-12-10", "--annotate-ledger", "--write"]) == 0
+    )
+    assert shop8.read_text(encoding="utf-8") == s8_first
+    assert shop8.read_text(encoding="utf-8").count('spendcomb_status: "flagged"') == 1
