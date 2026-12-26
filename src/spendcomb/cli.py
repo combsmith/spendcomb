@@ -87,6 +87,12 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
         default=None,
         help="Built-in CSV bank preset, configured csv_profiles name, or 'auto'.",
     )
+    parser.add_argument(
+        "--csv-rules",
+        type=Path,
+        default=None,
+        help="Path to an hledger .csv.rules file (safe 6-directive subset; CSV only).",
+    )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")
     parser.add_argument("--html", type=Path, default=None, help="Write read-only HTML report.")
@@ -158,6 +164,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="CSV bank preset, configured csv_profiles name, or 'auto' for --target.",
     )
+    vset.add_argument(
+        "--csv-rules",
+        type=Path,
+        default=None,
+        help="Path to an hledger .csv.rules file (safe 6-directive subset) for --target.",
+    )
     vset.add_argument("--state", type=Path, default=Path("state.yaml"))
     vset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     vset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
@@ -208,12 +220,17 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
     cfg = load_config(cfg_path)
     if args.lookback_days is not None and args.lookback_days < 1:
         raise ConfigurationError(f"--lookback-days must be >= 1, got {args.lookback_days}")
+    csv_rules_path = _sanitize_cli_path(args.csv_rules) if args.csv_rules is not None else None
+    eff_preset = args.csv_preset if args.csv_preset is not None else cfg.csv_preset
+    if eff_preset is not None and csv_rules_path is not None:
+        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
     if (
         args.lookback_days is not None
         or args.active_only
         or args.enable_ml
         or args.csv_amount_sign is not None
         or args.csv_preset is not None
+        or csv_rules_path is not None
     ):
         cfg = replace(
             cfg,
@@ -226,7 +243,8 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
             csv_amount_sign_overridden=(
                 True if args.csv_amount_sign is not None else cfg.csv_amount_sign_overridden
             ),
-            csv_preset=args.csv_preset if args.csv_preset is not None else cfg.csv_preset,
+            csv_preset=eff_preset,
+            csv_rules=csv_rules_path if csv_rules_path is not None else cfg.csv_rules,
         )
     return cfg, state_path
 
@@ -236,6 +254,8 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     if args.sandbox:
         if cfg.csv_preset is not None:
             raise ConfigurationError("--csv-preset cannot be used with --sandbox")
+        if cfg.csv_rules is not None:
+            raise ConfigurationError("--csv-rules cannot be used with --sandbox")
         txs, store, default_as_of = sandbox_dataset()
         if state_path is not None:
             store = StateStore.load(state_path)
@@ -248,6 +268,8 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     if raw_target.lower().startswith(("https://", "http://")):
         if cfg.csv_preset is not None:
             raise ConfigurationError("--csv-preset is only valid for CSV inputs")
+        if cfg.csv_rules is not None:
+            raise ConfigurationError("--csv-rules is only valid for CSV inputs")
         if args.fmt not in ("auto", "simplefin"):
             raise ConfigurationError("URL targets are only supported for --format simplefin")
         txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
@@ -431,8 +453,14 @@ def _ensure_canceled_rule(
     matched_tx = None
     if safe_target is not None:
         csv_preset = getattr(args, "csv_preset", None)
+        raw_rules = getattr(args, "csv_rules", None)
+        csv_rules = _sanitize_cli_path(raw_rules) if raw_rules is not None else None
+        if csv_preset is not None and csv_rules is not None:
+            raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
         if csv_preset is not None:
             cfg = replace(cfg, csv_preset=csv_preset)
+        if csv_rules is not None:
+            cfg = replace(cfg, csv_rules=csv_rules)
         _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
         fp_match = None
         for tx in txs:

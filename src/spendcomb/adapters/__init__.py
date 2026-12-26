@@ -12,6 +12,7 @@ from spendcomb.adapters.beancount_adapter import BeancountAdapter, load_beancoun
 from spendcomb.adapters.csv_adapter import CsvAdapter, load_csv_transactions
 from spendcomb.adapters.firefly_adapter import FireflyAdapter, load_firefly_transactions
 from spendcomb.adapters.hledger_adapter import HledgerAdapter, load_hledger_transactions
+from spendcomb.adapters.hledger_rules import load_hledger_rules_profile
 from spendcomb.adapters.ofx_adapter import OfxAdapter, load_ofx_transactions
 from spendcomb.adapters.plaid_adapter import (
     PlaidAdapter,
@@ -82,9 +83,15 @@ def load_transactions_bundle(
     """Load transactions plus optional removed_ids for single-pass reconciliation."""
     cfg = config or SpendCombConfig()
     resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
+    if cfg.csv_preset is not None and cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
     if cfg.csv_preset is not None and resolved_fmt != "csv":
         raise ConfigurationError(
             f"--csv-preset is only valid for CSV inputs, got format {resolved_fmt!r}"
+        )
+    if cfg.csv_rules is not None and resolved_fmt != "csv":
+        raise ConfigurationError(
+            f"--csv-rules is only valid for CSV inputs, got format {resolved_fmt!r}"
         )
     if resolved_fmt == "simplefin":
         return (
@@ -95,6 +102,18 @@ def load_transactions_bundle(
     path = Path(target)
     if resolved_fmt == "csv":
         sign_override = cfg.csv_amount_sign if cfg.csv_amount_sign_overridden else None
+        if cfg.csv_rules is not None:
+            profile = load_hledger_rules_profile(cfg.csv_rules)
+            return (
+                resolved_fmt,
+                load_csv_transactions(
+                    path,
+                    profile=profile,
+                    preset_name=cfg.csv_rules.name,
+                    amount_sign=sign_override,
+                ),
+                frozenset(),
+            )
         if cfg.csv_preset == "auto":
             return (
                 resolved_fmt,
@@ -168,6 +187,7 @@ __all__ = [
     "load_beancount_transactions",
     "load_csv_transactions",
     "load_firefly_transactions",
+    "load_hledger_rules_profile",
     "load_hledger_transactions",
     "load_ofx_transactions",
     "load_plaid_raw",

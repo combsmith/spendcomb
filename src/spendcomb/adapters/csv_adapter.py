@@ -43,6 +43,8 @@ _YEAR_FIRST_DATE_RE = re.compile(
     r"^(\d{4})(-|/)(\d{1,2})\2(\d{1,2})"
     r"(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?))?$"
 )
+_YEAR_FIRST_DOT_DATE_RE = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})$")
+_ISO_CURRENCY_RE = re.compile(r"^[A-Za-z]{3}$")
 _CURRENCY_SYMBOLS = "$€£¥"
 _ALLOWED_AMOUNT_CHARS_RE = re.compile(r"^[0-9.,]+$")
 _ALLOWED_AMOUNT_CHARS_SPACE_RE = re.compile(r"^[0-9., \u00a0]+$")
@@ -127,7 +129,11 @@ def _parse_year_first_match(
         ) from exc
 
 
-def _infer_date_order(rows: list[tuple[int, dict[str, str]]]) -> str | None:
+def _infer_date_order(
+    rows: list[tuple[int, dict[str, str]]],
+    *,
+    allow_dotted_year_first: bool = False,
+) -> str | None:
     """Infer whole-file slash date order (DMY vs MDY), failing closed on ambiguity."""
     evidence: str | None = None
     first_ambig: tuple[int, str, str] | None = None
@@ -138,7 +144,9 @@ def _infer_date_order(rows: list[tuple[int, dict[str, str]]]) -> str | None:
                 f"CSV line {line_no} column {col!r} is missing a date; "
                 "use YYYY-MM-DD or pass date_format."
             )
-        if _YEAR_FIRST_DATE_RE.fullmatch(token):
+        if _YEAR_FIRST_DATE_RE.fullmatch(token) or (
+            allow_dotted_year_first and _YEAR_FIRST_DOT_DATE_RE.fullmatch(token)
+        ):
             continue
         match = _SLASH_DATE_RE.fullmatch(token)
         if match is None:
@@ -181,6 +189,7 @@ def _parse_date(
     *,
     date_format: str | None,
     inferred_order: str | None,
+    allow_dotted_year_first: bool = False,
     line_no: int,
     col: str,
 ) -> datetime.date:
@@ -195,6 +204,19 @@ def _parse_date(
             ) from exc
     if (year_match := _YEAR_FIRST_DATE_RE.fullmatch(token)) is not None:
         return _parse_year_first_match(year_match, token, line_no=line_no, col=col)
+    if (
+        allow_dotted_year_first
+        and (dot_match := _YEAR_FIRST_DOT_DATE_RE.fullmatch(token)) is not None
+    ):
+        try:
+            return datetime.date(
+                int(dot_match.group(1)), int(dot_match.group(2)), int(dot_match.group(3))
+            )
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"CSV line {line_no} column {col!r} has invalid date {token!r}; "
+                "convert dates to YYYY-MM-DD or pass date_format."
+            ) from exc
     if inferred_order is not None and _SLASH_DATE_RE.fullmatch(token):
         try:
             return datetime.datetime.strptime(token, inferred_order).date()
@@ -521,6 +543,8 @@ def _row_to_transaction(
     inferred_order: str | None,
     decimal_separator: DecimalSeparator,
     thousands_separator: str | None = None,
+    allow_dotted_year_first: bool = False,
+    strict_iso_currency: bool = False,
     line_no: int,
 ) -> Transaction:
     date_col, date_raw = _pick_with_col(row, _DATE_KEYS)
@@ -528,6 +552,7 @@ def _row_to_transaction(
         date_raw,
         date_format=date_format,
         inferred_order=inferred_order,
+        allow_dotted_year_first=allow_dotted_year_first,
         line_no=line_no,
         col=date_col,
     )
@@ -542,6 +567,11 @@ def _row_to_transaction(
     )
     account = clean_text(_pick(row, _ACCOUNT_KEYS)) or default_account
     currency = (_pick(row, _CURRENCY_KEYS) or default_currency).upper()
+    if strict_iso_currency and not _ISO_CURRENCY_RE.fullmatch(currency):
+        raise ConfigurationError(
+            f"CSV line {line_no} has invalid currency {currency!r}; "
+            "use a 3-letter ISO currency code (e.g., USD, EUR) instead of a symbol."
+        )
     status = _resolve_status(_pick(row, _STATUS_KEYS))
     pending_id = _pick(row, _PENDING_KEYS) or None
 
@@ -692,16 +722,24 @@ def _load_with_profile(
             match_preset_headers(header_row, active_profile, active_label)
         data_rows = non_empty_after[1:]
     else:
-        if active_profile.skip_rows >= len(physical_rows):
-            raise ConfigurationError(
-                f"CSV skip_rows={active_profile.skip_rows} skips all {len(physical_rows)} rows"
-            )
         header_row = None
-        data_rows = [
-            (line_no, raw_row)
-            for line_no, raw_row in physical_rows[active_profile.skip_rows :]
-            if any(cell.strip() for cell in raw_row)
-        ]
+        if active_profile.skip_non_empty_rows:
+            if active_profile.skip_rows > len(non_empty_all):
+                raise ConfigurationError(
+                    f"CSV skip_rows={active_profile.skip_rows} exceeds "
+                    f"{len(non_empty_all)} non-empty rows"
+                )
+            data_rows = non_empty_all[active_profile.skip_rows :]
+        else:
+            if active_profile.skip_rows >= len(physical_rows):
+                raise ConfigurationError(
+                    f"CSV skip_rows={active_profile.skip_rows} skips all {len(physical_rows)} rows"
+                )
+            data_rows = [
+                (line_no, raw_row)
+                for line_no, raw_row in physical_rows[active_profile.skip_rows :]
+                if any(cell.strip() for cell in raw_row)
+            ]
 
     indices = _resolve_profile_indices(
         header_row,
@@ -733,7 +771,11 @@ def _load_with_profile(
     eff_acct = default_account_override or active_profile.default_account
     eff_cur = default_currency_override or active_profile.default_currency
 
-    inferred_order = None if eff_fmt is not None else _infer_date_order(rows)
+    inferred_order = (
+        None
+        if eff_fmt is not None
+        else _infer_date_order(rows, allow_dotted_year_first=active_profile.allow_dotted_year_first)
+    )
     default_dec: DecimalSeparator = "," if active_profile.thousands_separator == "." else "."
     resolved_sep: DecimalSeparator = (
         eff_dec
@@ -758,6 +800,8 @@ def _load_with_profile(
             inferred_order=inferred_order,
             decimal_separator=resolved_sep,
             thousands_separator=active_profile.thousands_separator,
+            allow_dotted_year_first=active_profile.allow_dotted_year_first,
+            strict_iso_currency=active_profile.strict_iso_currency,
             line_no=line_no,
         )
         for line_no, row in rows

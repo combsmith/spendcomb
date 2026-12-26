@@ -71,6 +71,9 @@ class CsvProfile:
     has_header: bool = True
     expected_headers: tuple[tuple[str, ...], ...] = ()
     search_preamble: bool = False
+    skip_non_empty_rows: bool = False
+    allow_dotted_year_first: bool = False
+    strict_iso_currency: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.delimiter, str) or len(self.delimiter) != 1:

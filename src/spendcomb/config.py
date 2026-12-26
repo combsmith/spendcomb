@@ -43,6 +43,7 @@ class SpendCombConfig:
     csv_amount_sign_overridden: bool = False
     csv_profiles: dict[str, CsvProfile] = field(default_factory=dict)
     csv_preset: str | None = None
+    csv_rules: Path | None = None
 
 
 def _dec(

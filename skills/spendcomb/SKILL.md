@@ -27,6 +27,7 @@ spendcomb scan --sandbox --json
 spendcomb scan path/to/ledger.bean --lookback-days 90 --active-only --json
 spendcomb scan path/to/export.csv --html report.html
 spendcomb scan path/to/export.csv --csv-preset auto --html report.html
+spendcomb scan path/to/export.csv --csv-rules path/to/bank.csv.rules --json
 spendcomb scan path/to/firefly.json --format firefly --markdown
 spendcomb anomalies path/to/ledger.bean --severity high
 spendcomb subscriptions path/to/ledger.bean --active-only
