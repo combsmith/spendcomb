@@ -299,6 +299,14 @@ class PinnedDir:
         except (OSError, ValueError):
             return
 
+    def unlink_if_exists(self, name: str) -> None:
+        """Unlink name inside this pinned directory, ignoring only FileNotFoundError."""
+        _check_name(name)
+        try:
+            os.unlink(self._target(name), **self._dir_kw())
+        except FileNotFoundError:
+            return
+
     def _write_temp(
         self,
         name: str,

@@ -531,3 +531,351 @@ def test_beancount_pr62_review_regressions(tmp_path: Path) -> None:
 
     cleaned, _ = _strip_unquoted_tags('2026-12-01 * "A" "B"  #anomaly  foo#anomaly', {"#anomaly"})
     assert cleaned == '2026-12-01 * "A" "B" foo#anomaly'
+
+
+def test_multifile_commit_rollback_midwrite_and_new_file_cleanup(tmp_path: Path) -> None:
+    from spendcomb.adapters.beancount_adapter import _ledger_lock, _load_beancount_uncached
+
+    main = tmp_path / "main.bean"
+    part_a = tmp_path / "part_a.bean"
+    part_b = tmp_path / "part_b.bean"
+    new_c = tmp_path / "new_c.bean"
+    main_orig = (
+        'option "operating_currency" "USD"\n'
+        'include "part_a.bean"\n'
+        'include "part_b.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+    )
+    a_orig = (
+        '2026-12-01 * "Alpha" "One"\n  Liabilities:CardA -10.00 USD\n  Expenses:Misc 10.00 USD\n'
+    )
+    b_orig = (
+        '2026-12-02 * "Beta" "Two"\n  Liabilities:CardA -20.00 USD\n  Expenses:Misc 20.00 USD\n'
+    )
+    main.write_text(main_orig, encoding="utf-8")
+    part_a.write_text(a_orig, encoding="utf-8")
+    part_b.write_text(b_orig, encoding="utf-8")
+    adapter = BeancountAdapter(main)
+
+    # 1. Invalid 2nd file rolls back 1st AND deletes newly created 3rd file
+    with _ledger_lock(adapter.ledger_root):
+        pre_e, pre_err, pre_opts = _load_beancount_uncached(main)
+        with pytest.raises(LedgerRollbackError, match="rolled back"):
+            adapter._commit_bean_edits(
+                [
+                    (part_a, a_orig + "; harmless edit\n"),
+                    (part_b, "2026-12-02 * BROKEN SYNTAX\n"),
+                    (new_c, "; brand new file\n"),
+                ],
+                pre_entries=pre_e,
+                pre_errors=pre_err,
+                pre_options=pre_opts,
+                expected_entry_count=None,
+            )
+    assert part_a.read_text(encoding="utf-8") == a_orig
+    assert part_b.read_text(encoding="utf-8") == b_orig
+    assert not new_c.exists()
+
+    # 2. Failure midway during writing 2nd file restores 1st file to exact bytes
+    real_restore = BeancountAdapter._restore_target
+    write_count = 0
+
+    def _fail_second(target: Path, original: str, orig_mode: int) -> None:
+        nonlocal write_count
+        write_count += 1
+        if target == part_b and write_count == 2:
+            raise OSError("disk full")
+        real_restore(target, original, orig_mode)
+
+    with (
+        patch.object(BeancountAdapter, "_restore_target", side_effect=_fail_second),
+        _ledger_lock(adapter.ledger_root),
+    ):
+        pre_e, pre_err, pre_opts = _load_beancount_uncached(main)
+        with pytest.raises(OSError, match="disk full"):
+            adapter._commit_bean_edits(
+                [
+                    (part_a, a_orig + "; edit 1\n"),
+                    (part_b, b_orig + "; edit 2\n"),
+                ],
+                pre_entries=pre_e,
+                pre_errors=pre_err,
+                pre_options=pre_opts,
+                expected_entry_count=None,
+            )
+    assert part_a.read_text(encoding="utf-8") == a_orig
+    assert part_b.read_text(encoding="utf-8") == b_orig
+
+
+def test_write_subscriptions_bean_rollback_included_and_unincluded(tmp_path: Path) -> None:
+    bad_series = [
+        SubscriptionSeries(
+            merchant_key="streamflix",
+            account="Liabilities:CardA",
+            currency="USD",
+            cadence="monthly",
+            median_amount=Decimal("14.99"),
+            latest_amount=Decimal("14.99"),
+            trailing_12m_total=Decimal("179.88"),
+            annualized_run_rate=Decimal("179.88"),
+            last_date=datetime.date(2026, 12, 5),
+            charge_count=12,
+        )
+    ]
+
+    # Case A: subscriptions.bean IS included in main.bean
+    inc_dir = tmp_path / "inc"
+    inc_dir.mkdir()
+    inc_main = inc_dir / "main.bean"
+    inc_subs = inc_dir / "subscriptions.bean"
+    inc_subs_orig = "; prior valid\n"
+    inc_subs.write_text(inc_subs_orig, encoding="utf-8")
+    inc_main.write_text(
+        'option "operating_currency" "USD"\ninclude "subscriptions.bean"\n',
+        encoding="utf-8",
+    )
+    inc_adapter = BeancountAdapter(inc_main)
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter.validate_iso_date",
+            return_value="BAD-DATE",
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        inc_adapter.write_subscriptions_bean(bad_series)
+    assert inc_subs.read_text(encoding="utf-8") == inc_subs_orig
+
+    # Case B: subscriptions.bean is NOT included in main.bean (pre-existing + newly created)
+    uninc_dir = tmp_path / "uninc"
+    uninc_dir.mkdir()
+    uninc_main = uninc_dir / "main.bean"
+    uninc_main.write_text('option "operating_currency" "USD"\n', encoding="utf-8")
+    uninc_subs = uninc_dir / "subscriptions.bean"
+    uninc_adapter = BeancountAdapter(uninc_main)
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter.validate_iso_date",
+            return_value="BAD-DATE",
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        uninc_adapter.write_subscriptions_bean(bad_series)
+    assert not uninc_subs.exists()
+
+    uninc_subs.write_text(inc_subs_orig, encoding="utf-8")
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter.validate_iso_date",
+            return_value="BAD-DATE",
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        uninc_adapter.write_subscriptions_bean(bad_series)
+    assert uninc_subs.read_text(encoding="utf-8") == inc_subs_orig
+
+
+def test_u2028_comment_line_shift_crlf_and_two_load_invariant(tmp_path: Path) -> None:
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+
+    # Four U+2028 chars in comment above two same-day transactions (live v0.1.0 bug)
+    main = tmp_path / "u2028.bean"
+    src = (
+        'option "operating_currency" "USD"\r\n'
+        "2026-01-01 open Liabilities:CardA USD\r\n"
+        "2026-01-01 open Expenses:Misc USD\r\n"
+        "; note \u2028a \u2028b \u2028c \u2028d\r\n"
+        '2026-12-01 * "First" "Keep clean"\r\n'
+        '  spendcomb_id: "FIRST-1"\r\n'
+        "  Liabilities:CardA -10.00 USD\r\n"
+        "  Expenses:Misc 10.00 USD\r\n"
+        '2026-12-01 * "Second" "Tag me"\r\n'
+        '  spendcomb_id: "SECOND-2"\r\n'
+        "  Liabilities:CardA -20.00 USD\r\n"
+        "  Expenses:Misc 20.00 USD\r\n"
+    )
+    main.write_bytes(src.encode("utf-8"))
+    adapter = BeancountAdapter(main)
+    calls = 0
+
+    def _counting_load(path: Path) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        return real_load(path)
+
+    with patch(
+        "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+        side_effect=_counting_load,
+    ):
+        assert adapter.apply_verdict(_verdict("SECOND-2", "fraud", "dup"), write=True) is True
+    assert calls == 2
+    out_bytes = main.read_bytes()
+    out_text = out_bytes.decode("utf-8")
+    assert b"\r\n" in out_bytes
+    assert '"First" "Keep clean"\r\n' in out_text
+    assert '"Second" "Tag me" #anomaly\r\n' in out_text
+    assert 'spendcomb_verdict: "fraud"\r\n' in out_text
+
+
+def test_pr67_review_regressions(tmp_path: Path) -> None:
+    import os
+
+    from spendcomb.adapters.beancount_adapter import (
+        _FileSnapshot,
+        _ledger_lock,
+        _load_beancount_uncached,
+        _split_lf_keepends,
+    )
+    from spendcomb.exceptions import ConfigurationError
+
+    # P1-1: intra-root symlink (and broken symlink) refused before .resolve()
+    root = tmp_path / "sym"
+    root.mkdir()
+    main = root / "main.bean"
+    main_orig = 'option "operating_currency" "USD"\n2026-01-01 open Liabilities:CardA USD\n'
+    main.write_text(main_orig, encoding="utf-8")
+    (root / "subscriptions.bean").symlink_to(main)
+    (root / "broken.bean").symlink_to(root / "missing.bean")
+    sym_adapter = BeancountAdapter(main, ledger_root=root)
+    with pytest.raises(UnsafeEndpointError, match="symlink"):
+        sym_adapter.write_subscriptions_bean([])
+    assert main.read_text(encoding="utf-8") == main_orig
+    with pytest.raises(UnsafeEndpointError, match="symlink"):
+        sym_adapter.write_subscriptions_bean([], output_name="broken.bean")
+    assert not (root / "missing.bean").exists()
+
+    # P1-2: _restore_snapshots attempts every file and surfaces failed unlinks
+    f1 = root / "f1.bean"
+    f2 = root / "f2.bean"
+    f3 = root / "f3.bean"
+    f1.write_text("; mut1\n", encoding="utf-8")
+    f2.write_text("; mut2\n", encoding="utf-8")
+    f3.write_text("; new3\n", encoding="utf-8")
+    snaps = [
+        _FileSnapshot(f1, True, "; orig1\n", b"; orig1\n", 0o600, True, 0),
+        _FileSnapshot(f2, True, "; orig2\n", b"; orig2\n", 0o600, True, 0),
+        _FileSnapshot(f3, False, "", b"", 0o600, False, 0),
+    ]
+    real_restore = BeancountAdapter._restore_target
+
+    def _fail_f2(target: Path, original: str, orig_mode: int) -> None:
+        if target == f2:
+            raise OSError("perm denied")
+        real_restore(target, original, orig_mode)
+
+    with (
+        patch.object(BeancountAdapter, "_restore_target", side_effect=_fail_f2),
+        patch(
+            "spendcomb._safe_io.PinnedDir.unlink_if_exists",
+            side_effect=OSError("unlink denied"),
+        ),
+        pytest.raises(LedgerRollbackError, match=r"Rollback incomplete.*f3\.bean.*f2\.bean"),
+    ):
+        BeancountAdapter._restore_snapshots(snaps)
+    assert f1.read_text(encoding="utf-8") == "; orig1\n"
+
+    # P2-1: cross-file masking & unincluded->included smuggling both roll back
+    mask_dir = tmp_path / "mask"
+    mask_dir.mkdir()
+    m_main = mask_dir / "main.bean"
+    m_uninc = mask_dir / "notes.bean"
+    m_main_orig = 'option "operating_currency" "USD"\n2026-01-01 open Liabilities:CardA USD\n'
+    m_uninc_bad = "2026-12-01 * BROKEN SYNTAX\n"
+    m_main.write_text(m_main_orig, encoding="utf-8")
+    m_uninc.write_text(m_uninc_bad, encoding="utf-8")
+    m_adapter = BeancountAdapter(m_main, ledger_root=mask_dir)
+    with _ledger_lock(m_adapter.ledger_root):
+        pe, perr, popts = _load_beancount_uncached(m_main)
+        with pytest.raises(LedgerRollbackError, match="rolled back"):
+            m_adapter._commit_bean_edits(
+                [
+                    (m_uninc, "; fixed syntax\n"),
+                    (m_main, m_main_orig + "2026-12-02 * BROKEN\n"),
+                ],
+                pre_entries=pe,
+                pre_errors=perr,
+                pre_options=popts,
+            )
+    assert m_main.read_text(encoding="utf-8") == m_main_orig
+    assert m_uninc.read_text(encoding="utf-8") == m_uninc_bad
+
+    # Smuggling: unincluded broken file newly included into main.bean
+    with _ledger_lock(m_adapter.ledger_root):
+        pe, perr, popts = _load_beancount_uncached(m_main)
+        with pytest.raises(LedgerRollbackError, match="rolled back"):
+            m_adapter._commit_bean_edits(
+                [(m_main, m_main_orig + 'include "notes.bean"\n')],
+                pre_entries=pe,
+                pre_errors=perr,
+                pre_options=popts,
+            )
+    assert m_main.read_text(encoding="utf-8") == m_main_orig
+
+    # Included -> unincluded flip without adding errors succeeds; duplicate target rejected
+    inc_flip = tmp_path / "flip"
+    inc_flip.mkdir()
+    fl_main = inc_flip / "main.bean"
+    fl_part = inc_flip / "part.bean"
+    fl_main.write_text('option "operating_currency" "USD"\ninclude "part.bean"\n', encoding="utf-8")
+    fl_part.write_text("2026-12-01 * BROKEN\n", encoding="utf-8")
+    fl_adapter = BeancountAdapter(fl_main, ledger_root=inc_flip)
+    with _ledger_lock(fl_adapter.ledger_root):
+        pe, perr, popts = _load_beancount_uncached(fl_main)
+        with pytest.raises(ConfigurationError, match="Duplicate target"):
+            fl_adapter._commit_bean_edits(
+                [(fl_part, "; a\n"), (fl_part, "; b\n")],
+                pre_entries=pe,
+                pre_errors=perr,
+                pre_options=popts,
+            )
+        fl_adapter._commit_bean_edits(
+            [(fl_main, 'option "operating_currency" "USD"\n')],
+            pre_entries=pe,
+            pre_errors=perr,
+            pre_options=popts,
+        )
+    assert 'include "part.bean"' not in fl_main.read_text(encoding="utf-8")
+
+    # P3: BaseException cleanup of newly created file, 0o600 mode, and U+0085 / \x0c splitting
+    fresh_subs = inc_flip / "subscriptions.bean"
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+            side_effect=[
+                _load_beancount_uncached(fl_main),
+                RuntimeError("boom"),
+            ],
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        fl_adapter.write_subscriptions_bean([])
+    assert not fresh_subs.exists()
+    out_subs = fl_adapter.write_subscriptions_bean([])
+    assert (os.stat(out_subs).st_mode & 0o777) == 0o600
+
+    assert _split_lf_keepends("a\u0085b\x0cc\nd\n") == ["a\u0085b\x0cc\n", "d\n"]
+    assert _split_lf_keepends("") == []
+
+    # Codex PRRT_kwDOWfeIgs7JAXKI: create missing subscriptions.bean already included by main.bean
+    init_dir = tmp_path / "init_subs"
+    init_dir.mkdir()
+    init_main = init_dir / "main.bean"
+    init_subs = init_dir / "subscriptions.bean"
+    init_main.write_text(
+        'option "operating_currency" "USD"\ninclude "subscriptions.bean"\n',
+        encoding="utf-8",
+    )
+    init_adapter = BeancountAdapter(init_main, ledger_root=init_dir)
+    created = init_adapter.write_subscriptions_bean([])
+    assert created == init_subs.resolve() and init_subs.exists()
+    # Unrelated missing include still fails closed
+    init_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        'include "other_missing.bean"\n',
+        encoding="utf-8",
+    )
+    init_subs.unlink()
+    with pytest.raises(ConfigurationError, match="other_missing"):
+        init_adapter.write_subscriptions_bean([])
+    assert not init_subs.exists()

@@ -16,6 +16,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
 - Added `--csv-rules <path>` (`spendcomb.adapters.hledger_rules`) supporting a safe, fail-closed 6-directive subset of hledger `.csv.rules` files (`skip`, `fields`, `date-format`, `decimal-mark`, `separator`, `currency` as 3-letter ISO codes) with `YYYY.MM.DD` default date support, zero subprocess/include execution, and `--csv-preset` mutual exclusivity across scan and `verdict set` commands (`#38`, closes `#35`).
 
 ### Fixed
+- Unified multi-file atomic Beancount commit/rollback (`BeancountAdapter._commit_bean_edits`, deleting newly created targets on rollback, validating unincluded edited files via `beancount.parser.parser.parse_file`, and routing `write_subscriptions_bean()` through it) and switched Beancount header line indexing to LF-only splitting (`_split_lf_keepends`) so Unicode line breaks (`U+2028`) inside comments never shift target line numbers (`#40`).
 - Hardened PII scanner, pre-push/pre-commit hooks, `.gitleaks.toml` allowlist scoping (`condition = "AND"`), and CI commit-range verification (`#50`).
 - Corrected `mutmut` 3.8.1 exit-code classification in `scripts/check_mutation_thresholds.py` (`{1,3}` killed, `{36,-24,24,152,255}` timeout, `{0}` survived, `{5,33}` no-tests, other/unrun excluded from denominator).
 - Wired `scripts/pypi_onboard.py --dry-run` (with optional `--check-pypi`) and `importlib.util.find_spec`-based build tool checks.
