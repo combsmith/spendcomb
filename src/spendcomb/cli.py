@@ -615,7 +615,7 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     )
     for warning in dict.fromkeys(csv_warnings):
         sys.stderr.write(warning + "\n")
-    if overlap_report.collapsed_count > 0:
+    if len(source_specs) > 1:
         sys.stderr.write(
             f"Collapsed {overlap_report.collapsed_count} overlapping row(s) "
             f"across {len(source_specs)} sources.\n"

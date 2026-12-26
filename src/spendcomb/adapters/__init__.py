@@ -236,6 +236,7 @@ def _load_source_batches(
         else cfg
     )
     batches: list[tuple[str, Sequence[Transaction]]] = []
+    pending_warnings: list[str] = []
     all_removed: set[str] = set()
     for target, resolved_fmt, label in resolved_specs:
         src_cfg = cfg if resolved_fmt == "csv" else non_csv_cfg
@@ -243,9 +244,11 @@ def _load_source_batches(
         if resolved_fmt == "csv" and csv_warnings_out is not None:
             warning = check_csv_sign_inversion(txs)
             if warning:
-                csv_warnings_out.append(warning)
+                pending_warnings.append(warning)
         batches.append((label, txs))
         all_removed.update(removed)
+    if csv_warnings_out is not None:
+        csv_warnings_out.extend(pending_warnings)
     return batches, frozenset(all_removed)
 
 
