@@ -472,8 +472,8 @@ def _rewrite_header_line_with_delta(
     tags_to_remove: Sequence[str] = (),
     flag_transactions: bool,
     unflag: bool = False,
-) -> tuple[str, bool, bool, bool] | None:
-    """Rewrite a header and report (line, added_anomaly, flipped_star_to_bang, header_has_bang)."""
+) -> tuple[str, bool, bool, bool, bool] | None:
+    """Rewrite header; return (line, added_anomaly, flipped_bang, has_bang, has_anomaly)."""
     body, ending = _split_line_ending(raw_line)
     if not _DATE_PREFIX_RE.match(body) or not body.startswith(expected_date.isoformat()):
         return None
@@ -507,6 +507,7 @@ def _rewrite_header_line_with_delta(
     ]
     unique_new = list(dict.fromkeys(new_tags))
     added_anomaly = "#anomaly" in unique_new
+    header_has_anomaly = added_anomaly or "#anomaly" in existing_tokens
     if unique_new:
         stripped = code_part.rstrip(" \t")
         trailing_ws = code_part[len(stripped) :] or (" " if comment_part else "")
@@ -518,6 +519,7 @@ def _rewrite_header_line_with_delta(
         added_anomaly,
         flipped_star_to_bang,
         header_has_bang,
+        header_has_anomaly,
     )
 
 
@@ -599,6 +601,34 @@ def _resolve_verdict_ownership(loc: _TxLocation, *, flag_transactions: bool) -> 
     return owned_anomaly, owned_bang
 
 
+def _extract_tx_location_meta(entry: Any) -> tuple[str, bool, bool]:
+    entry_meta = dict(getattr(entry, "meta", None) or {})
+    prior_status = str(entry_meta.get("spendcomb_status") or "").strip().lower()
+    prior_tagged = str(entry_meta.get("spendcomb_tagged") or "").strip().lower() == "anomaly"
+    prior_flagged = str(entry_meta.get("spendcomb_flagged") or "").strip().lower() == "true"
+    return prior_status, prior_tagged, prior_flagged
+
+
+def _resolve_header_actions(
+    loc: _TxLocation,
+    *,
+    tags_to_remove: Sequence[str],
+    flag_transactions: bool,
+    unflag: bool,
+    unflag_only_if_prior_fraud: bool,
+    only_remove_owned_anomaly: bool,
+) -> tuple[bool, bool, tuple[str, ...], bool]:
+    owned_anomaly, owned_bang = _resolve_verdict_ownership(loc, flag_transactions=flag_transactions)
+    if only_remove_owned_anomaly:
+        eff_remove = tuple(
+            t for t in tags_to_remove if t.lstrip("#").lower() != "anomaly" or owned_anomaly
+        )
+    else:
+        eff_remove = tuple(tags_to_remove)
+    effective_unflag = unflag and (not unflag_only_if_prior_fraud or owned_bang)
+    return owned_anomaly, owned_bang, eff_remove, effective_unflag
+
+
 def _apply_provenance_metadata(
     eff_meta: dict[str, str],
     eff_remove: list[str],
@@ -607,17 +637,17 @@ def _apply_provenance_metadata(
     added_anomaly: bool,
     owned_anomaly: bool,
     flipped_star_to_bang: bool,
-    prior_flagged: bool,
     header_has_bang: bool,
+    header_has_anomaly: bool,
     effective_unflag: bool,
     owned_bang: bool,
 ) -> None:
     if is_fraud_verdict:
-        if added_anomaly or owned_anomaly:
+        if (added_anomaly or owned_anomaly) and header_has_anomaly:
             eff_meta["spendcomb_tagged"] = "anomaly"
         else:
             eff_remove.append("spendcomb_tagged")
-        if (flipped_star_to_bang or prior_flagged) and header_has_bang:
+        if (flipped_star_to_bang or owned_bang) and header_has_bang:
             eff_meta["spendcomb_flagged"] = "true"
         else:
             eff_remove.append("spendcomb_flagged")
@@ -835,12 +865,7 @@ class BeancountAdapter:
     ) -> _TxLocation | None:
         fp_matches: list[_TxLocation] = []
         for entry in entries:
-            entry_meta = dict(getattr(entry, "meta", None) or {})
-            prior_status = str(entry_meta.get("spendcomb_status") or "").strip().lower()
-            prior_tagged = (
-                str(entry_meta.get("spendcomb_tagged") or "").strip().lower() == "anomaly"
-            )
-            prior_flagged = str(entry_meta.get("spendcomb_flagged") or "").strip().lower() == "true"
+            prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
             for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
                 refs = dict(tx.external_refs)
                 rel_file = refs.get("source_file", "")
@@ -906,17 +931,16 @@ class BeancountAdapter:
             header_idx = loc.lineno - 1
             if header_idx < 0 or header_idx >= len(lines):
                 return False
-            owned_anomaly, owned_bang = _resolve_verdict_ownership(
-                loc, flag_transactions=self.flag_transactions
-            )
-            eff_tags_to_remove = (
-                tuple(
-                    t for t in tags_to_remove if t.lstrip("#").lower() != "anomaly" or owned_anomaly
+            owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = (
+                _resolve_header_actions(
+                    loc,
+                    tags_to_remove=tags_to_remove,
+                    flag_transactions=self.flag_transactions,
+                    unflag=unflag,
+                    unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
+                    only_remove_owned_anomaly=only_remove_owned_anomaly,
                 )
-                if only_remove_owned_anomaly
-                else tags_to_remove
             )
-            effective_unflag = unflag and (not unflag_only_if_prior_fraud or owned_bang)
             delta = _rewrite_header_line_with_delta(
                 lines[header_idx],
                 expected_date=loc.expected_date,
@@ -928,7 +952,9 @@ class BeancountAdapter:
             if delta is None:
                 # Multiline header or shifted line — leave .bean untouched cleanly.
                 return False
-            rewritten, added_anomaly, flipped_star_to_bang, header_has_bang = delta
+            rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = (
+                delta
+            )
             eff_meta = dict(metadata or {})
             eff_remove = list(keys_to_remove)
             if track_verdict_provenance:
@@ -939,11 +965,16 @@ class BeancountAdapter:
                     added_anomaly=added_anomaly,
                     owned_anomaly=owned_anomaly,
                     flipped_star_to_bang=flipped_star_to_bang,
-                    prior_flagged=loc.prior_flagged,
                     header_has_bang=header_has_bang,
+                    header_has_anomaly=header_has_anomaly,
                     effective_unflag=effective_unflag,
                     owned_bang=owned_bang,
                 )
+            else:
+                if effective_unflag or not header_has_bang:
+                    eff_remove.append("spendcomb_flagged")
+                if not header_has_anomaly:
+                    eff_remove.append("spendcomb_tagged")
             lines[header_idx] = rewritten
             _update_metadata_block(lines, header_idx, eff_meta, keys_to_remove=eff_remove)
             updated = "".join(lines)
