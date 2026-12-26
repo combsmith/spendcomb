@@ -417,6 +417,13 @@ def persist_verdict_mutation(
     )
 
 
+def _require_new_rule_fields(account: str, currency: str) -> None:
+    if not account:
+        raise ConfigurationError("account is required for new refund rules")
+    if not currency:
+        raise ConfigurationError("currency is required for new refund rules")
+
+
 def _apply_state_refund(
     raw_store: StateStore,
     *,
@@ -435,6 +442,7 @@ def _apply_state_refund(
     if action == "set":
         assert expected_refund is not None and refund_due_by is not None
         if slug not in raw_store.subscriptions:
+            _require_new_rule_fields(account, currency)
             raw_store.subscriptions[slug] = SubscriptionRule(
                 slug=slug,
                 merchant_match=merchant_match,
@@ -552,6 +560,7 @@ def _append_new_refund_bean(
 ) -> RefundMutationResult:
     from spendcomb.adapters.beancount_adapter import _included_paths, _load_beancount_uncached
 
+    _require_new_rule_fields(account, currency)
     new_rule = SubscriptionRule(
         slug=slug,
         merchant_match=merchant_match,
@@ -701,21 +710,21 @@ def persist_refund_mutation(
                     cadence=cadence,
                     merchant_match=eff_match,
                 )
-        _apply_state_refund(
-            raw_store,
-            action=action,
-            slug=slug,
-            expected_refund=expected_refund,
-            refund_due_by=refund_due_by,
-            requested_at=requested_at,
-            cleared_at=cleared_at,
-            account=account,
-            currency=currency,
-            cadence=cadence,
-            merchant_match=eff_match,
-            merchant_match_explicit=merchant_match_explicit,
-        )
-        raw_store.save(state_path)
+            _apply_state_refund(
+                raw_store,
+                action=action,
+                slug=slug,
+                expected_refund=expected_refund,
+                refund_due_by=refund_due_by,
+                requested_at=requested_at,
+                cleared_at=cleared_at,
+                account=account,
+                currency=currency,
+                cadence=cadence,
+                merchant_match=eff_match,
+                merchant_match_explicit=merchant_match_explicit,
+            )
+            raw_store.save(state_path)
     return RefundMutationResult(
         action=action, slug=slug, destination="state.yaml", subs_bean_updated=False
     )

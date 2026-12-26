@@ -544,10 +544,11 @@ class SpendCombExtension(FavaExtensionBase):
             if req_raw is not None and str(req_raw).strip() != ""
             else None
         )
+        # account/currency are only required when a new rule is created; that
+        # is enforced in persist_refund_mutation once the slug is known.
         acct_raw = str(payload.get("account") or "").strip()
-        if not acct_raw:
-            raise ConfigurationError("account is required for new refund rules")
-        currency = validate_currency(str(payload.get("currency") or "").strip())
+        currency_raw = str(payload.get("currency") or "").strip()
+        currency = validate_currency(currency_raw) if currency_raw else ""
         cadence_raw = str(payload.get("cadence", "monthly")).strip().lower()
         cadence = cadence_raw if cadence_raw in _VALID_CADENCES else "monthly"
         raw_match = str(payload.get("merchant_match") or "").strip()
@@ -560,7 +561,7 @@ class SpendCombExtension(FavaExtensionBase):
             "expected_refund": expected,
             "refund_due_by": due_by,
             "requested_at": requested_at,
-            "account": cfg.account_aliases.get(acct_raw, acct_raw),
+            "account": cfg.account_aliases.get(acct_raw, acct_raw) if acct_raw else "",
             "currency": currency,
             "cadence": cast(CadenceType, cadence),
             "merchant_match": raw_match or None,
