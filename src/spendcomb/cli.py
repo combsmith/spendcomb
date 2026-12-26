@@ -19,6 +19,7 @@ from spendcomb import __version__
 from spendcomb._safe_io import reject_symlink_ancestors
 from spendcomb.adapters import (
     BeancountAdapter,
+    detect_format,
     load_simplefin_transactions,
     load_transactions_auto,
     load_transactions_bundle,
@@ -222,7 +223,8 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
         raise ConfigurationError(f"--lookback-days must be >= 1, got {args.lookback_days}")
     csv_rules_path = _sanitize_cli_path(args.csv_rules) if args.csv_rules is not None else None
     eff_preset = args.csv_preset if args.csv_preset is not None else cfg.csv_preset
-    if eff_preset is not None and csv_rules_path is not None:
+    eff_rules = csv_rules_path if csv_rules_path is not None else cfg.csv_rules
+    if eff_preset is not None and eff_rules is not None:
         raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
     if (
         args.lookback_days is not None
@@ -244,7 +246,7 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
                 True if args.csv_amount_sign is not None else cfg.csv_amount_sign_overridden
             ),
             csv_preset=eff_preset,
-            csv_rules=csv_rules_path if csv_rules_path is not None else cfg.csv_rules,
+            csv_rules=eff_rules,
         )
     return cfg, state_path
 
@@ -443,24 +445,23 @@ def _ensure_canceled_rule(
     slug: str,
     canceled_at: datetime.date,
     safe_target: Path | None,
+    cfg: SpendCombConfig,
 ) -> None:
     expected: Decimal | None = None
     if args.expected_amount is not None:
         expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
     if slug in store.subscriptions:
         return
-    cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
     matched_tx = None
     if safe_target is not None:
         csv_preset = getattr(args, "csv_preset", None)
         raw_rules = getattr(args, "csv_rules", None)
         csv_rules = _sanitize_cli_path(raw_rules) if raw_rules is not None else None
-        if csv_preset is not None and csv_rules is not None:
+        eff_preset = csv_preset if csv_preset is not None else cfg.csv_preset
+        eff_rules = csv_rules if csv_rules is not None else cfg.csv_rules
+        if eff_preset is not None and eff_rules is not None:
             raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
-        if csv_preset is not None:
-            cfg = replace(cfg, csv_preset=csv_preset)
-        if csv_rules is not None:
-            cfg = replace(cfg, csv_rules=csv_rules)
+        cfg = replace(cfg, csv_preset=eff_preset, csv_rules=eff_rules)
         _, txs = load_transactions_auto(safe_target, fmt=args.fmt, config=cfg)
         fp_match = None
         for tx in txs:
@@ -523,6 +524,22 @@ def _handle_verdict(args: argparse.Namespace) -> int:
         return 1
     state_path = _sanitize_cli_path(args.state)
     safe_target = _sanitize_cli_path(args.target) if args.target is not None else None
+    cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
+    raw_preset = getattr(args, "csv_preset", None)
+    raw_rules = getattr(args, "csv_rules", None)
+    safe_rules = _sanitize_cli_path(raw_rules) if raw_rules is not None else None
+    eff_preset = raw_preset if raw_preset is not None else cfg.csv_preset
+    eff_rules = safe_rules if safe_rules is not None else cfg.csv_rules
+    if eff_preset is not None and eff_rules is not None:
+        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
+    if (raw_preset is not None or safe_rules is not None) and safe_target is None:
+        raise ConfigurationError("--csv-preset/--csv-rules on verdict set require --target")
+    if safe_target is not None and (raw_preset is not None or safe_rules is not None):
+        target_fmt = detect_format(safe_target) if args.fmt == "auto" else args.fmt.lower()
+        if target_fmt != "csv":
+            raise ConfigurationError(
+                f"--csv-preset/--csv-rules are only valid for CSV targets, got {target_fmt!r}"
+            )
     store = StateStore.load(state_path)
     reviewed_at = _parse_iso_or_today(args.reviewed_at)
     canceled_at = _parse_optional_iso(args.canceled_at) or reviewed_at
@@ -535,6 +552,7 @@ def _handle_verdict(args: argparse.Namespace) -> int:
             slug=slug,
             canceled_at=canceled_at,
             safe_target=safe_target,
+            cfg=cfg,
         )
     rec = store.record_verdict(
         tx_id=args.tx_id,
@@ -551,7 +569,6 @@ def _handle_verdict(args: argparse.Namespace) -> int:
     with store.staged_save(state_path) as commit_state:
         bean_note = ""
         if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
-            cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
             annotated = BeancountAdapter(
                 safe_target,
                 flag_transactions=cfg.flag_transactions,

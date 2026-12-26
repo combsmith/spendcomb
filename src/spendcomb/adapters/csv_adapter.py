@@ -46,6 +46,71 @@ _YEAR_FIRST_DATE_RE = re.compile(
 )
 _YEAR_FIRST_DOT_DATE_RE = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})$")
 _ISO_CURRENCY_RE = ISO_CURRENCY_RE
+_SPACE_PAD_REGEX_PARTS: dict[str, str] = {
+    "%%": "%",
+    "%Y": r"\d{4}",
+    "%y": r"\d{2}",
+    "%m": r"\d{1,2}",
+    "%-m": r"\d{1,2}",
+    "%_m": r"[ 0]?[1-9]|1[0-2]",
+    "%d": r"\d{1,2}",
+    "%-d": r"\d{1,2}",
+    "%_d": r"[ 0]?[1-9]|[12]\d|3[01]",
+    "%e": r"[ 0]?[1-9]|[12]\d|3[01]",
+    "%b": r"[A-Za-z]+",
+    "%h": r"[A-Za-z]+",
+    "%B": r"[A-Za-z]+",
+    "%F": r"\d{4}-\d{1,2}-\d{1,2}",
+    "%D": r"\d{1,2}/\d{1,2}/\d{2}",
+    "%H": r"\d{1,2}",
+    "%-H": r"\d{1,2}",
+    "%I": r"\d{1,2}",
+    "%-I": r"\d{1,2}",
+    "%M": r"\d{1,2}",
+    "%-M": r"\d{1,2}",
+    "%S": r"\d{1,2}",
+    "%-S": r"\d{1,2}",
+    "%p": r"[APap][Mm]",
+    "%z": r"[+-]\d{4}",
+    "%Z": r"[A-Za-z/_+-]+",
+}
+_SPACE_PAD_TARGETS = frozenset({"%_m", "%_d", "%e"})
+
+
+def _normalize_space_padded_date(token: str, space_fmt: str) -> str:
+    """Normalize %_m/%_d/%e space-padded digits to two-digit form for strptime."""
+    parts: list[str] = ["^"]
+    pad_groups: list[str] = []
+    idx = 0
+    g_idx = 0
+    while idx < len(space_fmt):
+        if space_fmt[idx] != "%":
+            parts.append(re.escape(space_fmt[idx]))
+            idx += 1
+            continue
+        tok3 = space_fmt[idx : idx + 3]
+        tok2 = space_fmt[idx : idx + 2]
+        tok = tok3 if tok3 in _SPACE_PAD_REGEX_PARTS else tok2
+        piece = _SPACE_PAD_REGEX_PARTS[tok]
+        if tok in _SPACE_PAD_TARGETS:
+            gname = f"p{g_idx}"
+            g_idx += 1
+            pad_groups.append(gname)
+            parts.append(f"(?P<{gname}>{piece})")
+        else:
+            parts.append(piece)
+        idx += len(tok)
+    parts.append("$")
+    match = re.fullmatch("".join(parts), token)
+    if match is None:
+        return token
+    chars = token
+    for gname in sorted(pad_groups, key=lambda g: match.start(g), reverse=True):
+        start, end = match.span(gname)
+        chars = chars[:start] + match.group(gname).strip().zfill(2) + chars[end:]
+    return chars
+
+
 _CURRENCY_SYMBOLS = "$€£¥"
 _ALLOWED_AMOUNT_CHARS_RE = re.compile(r"^[0-9.,]+$")
 _ALLOWED_AMOUNT_CHARS_SPACE_RE = re.compile(r"^[0-9., \u00a0]+$")
@@ -189,6 +254,7 @@ def _parse_date(
     raw: str,
     *,
     date_format: str | None,
+    space_padded_date_format: str | None = None,
     inferred_order: str | None,
     allow_dotted_year_first: bool = False,
     line_no: int,
@@ -196,8 +262,13 @@ def _parse_date(
 ) -> datetime.date:
     token = raw.strip()
     if date_format is not None:
+        candidate = (
+            _normalize_space_padded_date(token, space_padded_date_format)
+            if space_padded_date_format is not None
+            else token
+        )
         try:
-            return datetime.datetime.strptime(token, date_format).date()
+            return datetime.datetime.strptime(candidate, date_format).date()
         except ValueError as exc:
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} date {token!r} does not match "
@@ -473,6 +544,7 @@ def _resolve_amount(
     *,
     decimal_separator: DecimalSeparator,
     thousands_separator: str | None = None,
+    preserve_debit_credit_sign: bool = False,
     line_no: int,
 ) -> Decimal:
     amt_col, raw_amt = _pick_with_col(row, _AMOUNT_KEYS)
@@ -484,7 +556,7 @@ def _resolve_amount(
             line_no=line_no,
             col=amt_col,
         )
-        return -value if amount_sign == "outflow_negative" else value
+        return value.copy_negate() if amount_sign == "outflow_negative" else value
     debit_col, raw_debit = _pick_with_col(row, _DEBIT_KEYS)
     credit_col, raw_credit = _pick_with_col(row, _CREDIT_KEYS)
     if not raw_debit and not raw_credit:
@@ -492,38 +564,46 @@ def _resolve_amount(
             f"CSV line {line_no} is missing amount, debit, or credit column values; "
             "add an amount, debit, or credit column value."
         )
-    debit_dec = (
-        abs(
-            _parse_decimal(
-                raw_debit,
-                decimal_separator=decimal_separator,
-                thousands_separator=thousands_separator,
-                line_no=line_no,
-                col=debit_col,
-            )
+    debit_raw_dec = (
+        _parse_decimal(
+            raw_debit,
+            decimal_separator=decimal_separator,
+            thousands_separator=thousands_separator,
+            line_no=line_no,
+            col=debit_col,
         )
         if raw_debit
         else Decimal("0")
     )
-    credit_dec = (
-        abs(
-            _parse_decimal(
-                raw_credit,
-                decimal_separator=decimal_separator,
-                thousands_separator=thousands_separator,
-                line_no=line_no,
-                col=credit_col,
-            )
+    credit_raw_dec = (
+        _parse_decimal(
+            raw_credit,
+            decimal_separator=decimal_separator,
+            thousands_separator=thousands_separator,
+            line_no=line_no,
+            col=credit_col,
         )
         if raw_credit
         else Decimal("0")
     )
+    if preserve_debit_credit_sign:
+        if debit_raw_dec != 0 and credit_raw_dec != 0:
+            raise ConfigurationError(
+                f"CSV line {line_no} has non-zero values in both debit and credit columns"
+            )
+        if credit_raw_dec != 0:
+            return credit_raw_dec.copy_negate()
+        if debit_raw_dec != 0:
+            return debit_raw_dec
+        return Decimal("0")
+    debit_dec = debit_raw_dec.copy_abs()
+    credit_dec = credit_raw_dec.copy_abs()
     if debit_dec > 0 and credit_dec > 0:
         raise ConfigurationError(
             f"CSV line {line_no} has non-zero values in both debit and credit columns"
         )
     if credit_dec > 0:
-        return -credit_dec
+        return credit_dec.copy_negate()
     if debit_dec > 0:
         return debit_dec
     return Decimal("0")
@@ -541,17 +621,20 @@ def _row_to_transaction(
     default_currency: str,
     seen_ids: dict[str, int],
     date_format: str | None,
+    space_padded_date_format: str | None = None,
     inferred_order: str | None,
     decimal_separator: DecimalSeparator,
     thousands_separator: str | None = None,
     allow_dotted_year_first: bool = False,
     strict_iso_currency: bool = False,
+    preserve_debit_credit_sign: bool = False,
     line_no: int,
 ) -> Transaction:
     date_col, date_raw = _pick_with_col(row, _DATE_KEYS)
     posted_date = _parse_date(
         date_raw,
         date_format=date_format,
+        space_padded_date_format=space_padded_date_format,
         inferred_order=inferred_order,
         allow_dotted_year_first=allow_dotted_year_first,
         line_no=line_no,
@@ -564,6 +647,7 @@ def _row_to_transaction(
         amount_sign,
         decimal_separator=decimal_separator,
         thousands_separator=thousands_separator,
+        preserve_debit_credit_sign=preserve_debit_credit_sign,
         line_no=line_no,
     )
     account = clean_text(_pick(row, _ACCOUNT_KEYS)) or default_account
@@ -671,7 +755,7 @@ def _load_with_profile(
         active_label, active_profile, detected_idx = detect_csv_preset(raw_bytes)
     else:
         active_profile = profile
-    text = _decode_csv_bytes(raw_bytes, encoding=active_profile.encoding, strict=True).lstrip(
+    text = _decode_csv_bytes(raw_bytes, encoding=active_profile.encoding, strict=True).removeprefix(
         "\ufeff"
     )
     physical_rows: list[tuple[int, list[str]]] = []
@@ -790,6 +874,9 @@ def _load_with_profile(
         )
     )
     seen_ids: dict[str, int] = {}
+    eff_space_fmt = (
+        None if date_format_override is not None else active_profile.space_padded_date_format
+    )
     return [
         _row_to_transaction(
             row,
@@ -798,11 +885,13 @@ def _load_with_profile(
             default_currency=eff_cur,
             seen_ids=seen_ids,
             date_format=eff_fmt,
+            space_padded_date_format=eff_space_fmt,
             inferred_order=inferred_order,
             decimal_separator=resolved_sep,
             thousands_separator=active_profile.thousands_separator,
             allow_dotted_year_first=active_profile.allow_dotted_year_first,
             strict_iso_currency=active_profile.strict_iso_currency,
+            preserve_debit_credit_sign=active_profile.preserve_debit_credit_sign,
             line_no=line_no,
         )
         for line_no, row in rows

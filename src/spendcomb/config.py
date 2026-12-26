@@ -7,7 +7,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
-from spendcomb._safe_io import load_bounded_yaml
+from spendcomb._safe_io import load_bounded_yaml, reject_symlink_ancestors
 from spendcomb.csv_profiles import CsvProfile, parse_csv_profile
 from spendcomb.exceptions import ConfigurationError
 
@@ -135,6 +135,11 @@ def load_config(path: Path | None) -> SpendCombConfig:
         raise ConfigurationError(
             f"trial_convert_min_days ({trial_min}) must be <= trial_convert_max_days ({trial_max})"
         )
+    csv_preset = _optional_nonempty_str(data, "csv_preset")
+    raw_rules = _optional_nonempty_str(data, "csv_rules")
+    csv_rules = reject_symlink_ancestors(raw_rules) if raw_rules is not None else None
+    if csv_preset is not None and csv_rules is not None:
+        raise ConfigurationError("csv_preset and csv_rules cannot be used together")
     return SpendCombConfig(
         price_hike_min_amount=_dec(data, "price_hike_min_amount", Decimal("1.00")),
         price_hike_min_pct=_dec(data, "price_hike_min_pct", Decimal("5.0")),
@@ -160,7 +165,18 @@ def load_config(path: Path | None) -> SpendCombConfig:
         csv_amount_sign=_csv_amount_sign(data),
         csv_amount_sign_overridden=data.get("csv_amount_sign") is not None,
         csv_profiles=_csv_profiles(data),
+        csv_preset=csv_preset,
+        csv_rules=csv_rules,
     )
+
+
+def _optional_nonempty_str(raw: dict[str, Any], key: str) -> str | None:
+    if key not in raw or raw[key] is None:
+        return None
+    val = raw[key]
+    if not isinstance(val, str) or not val.strip():
+        raise ConfigurationError(f"{key} must be a non-empty string")
+    return val.strip()
 
 
 def _csv_profiles(raw: dict[str, Any]) -> dict[str, CsvProfile]:

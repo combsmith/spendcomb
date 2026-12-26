@@ -9,9 +9,11 @@ from pathlib import Path
 
 import pytest
 
+from spendcomb.adapters import load_transactions_auto
 from spendcomb.adapters.csv_adapter import load_csv_transactions
 from spendcomb.adapters.hledger_rules import load_hledger_rules_profile
 from spendcomb.cli import main
+from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.exceptions import ConfigurationError, InputLimitError
 
 
@@ -323,3 +325,159 @@ def test_cli_csv_rules_sibling_ignored_and_safety_limits(
         mp.setenv("SPENDCOMB_MAX_DOCUMENT_BYTES", "10")
         with pytest.raises(InputLimitError):
             load_hledger_rules_profile(rules)
+
+
+def test_pr66_review_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # P1 #1: Unicode whitespace-prefixed lines fail closed instead of being skipped
+    uni_rules = tmp_path / "uni.rules"
+    uni_rules.write_text(
+        "fields date, amount\n\u00a0include /etc/passwd\n\u2003if FOO\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_hledger_rules_profile(uni_rules)
+    assert "line 2 (indented)" in str(exc_info.value)
+    assert "line 3 (indented)" in str(exc_info.value)
+
+    # P1 #2: incomplete date-format (missing year/month/day) fails closed
+    for bad_pat in ("%m/%d", "%H:%M", "literal"):
+        p = tmp_path / "inc_fmt.rules"
+        p.write_text(f"fields date, amount\ndate-format {bad_pat}\n", encoding="utf-8")
+        with pytest.raises(ConfigurationError, match=r"year, month, and day"):
+            load_hledger_rules_profile(p)
+
+    # Valid %D, %b, %% and space-padded %Y-%_m-%d / %e/%_m/%Y (Codex PRRT_kwDOWfeIgs7JAH7q)
+    for pat, sample, expected in [
+        ("%D", "03/04/26", datetime.date(2026, 3, 4)),
+        ("%% %d-%b-%Y", "% 04-Mar-2026", datetime.date(2026, 3, 4)),
+        ("%Y-%_m-%d", "2026- 3-04", datetime.date(2026, 3, 4)),
+        ("%e/%_m/%Y", " 4/ 3/2026", datetime.date(2026, 3, 4)),
+    ]:
+        r = tmp_path / "sp_fmt.rules"
+        r.write_text(f"fields date, amount\ndate-format {pat}\n", encoding="utf-8")
+        c = tmp_path / "sp_fmt.csv"
+        c.write_text(f"{sample},-1.00\n", encoding="utf-8")
+        assert (
+            load_csv_transactions(c, profile=load_hledger_rules_profile(r))[0].posted_date
+            == expected
+        )
+
+    # Codex PRRT_kwDOWfeIgs7JAH7i: preserve signed values in amount-in and amount-out
+    signed_r = tmp_path / "signed.rules"
+    signed_r.write_text("fields date, amount-in, amount-out\n", encoding="utf-8")
+    signed_c = tmp_path / "signed.csv"
+    signed_c.write_text(
+        "2026-11-01,0,-10.00\n2026-11-02,-10.00,0\n2026-11-03,5.00,0\n2026-11-04,0,7.50\n",
+        encoding="utf-8",
+    )
+    assert [
+        t.amount
+        for t in load_csv_transactions(signed_c, profile=load_hledger_rules_profile(signed_r))
+    ] == [Decimal("-10.00"), Decimal("10.00"), Decimal("-5.00"), Decimal("7.50")]
+
+    # Dual non-zero signed amount-in/amount-out still fails closed
+    dual_c = tmp_path / "dual_signed.csv"
+    dual_c.write_text("2026-11-01,-1.00,-2.00\n", encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=r"both debit and credit"):
+        load_csv_transactions(dual_c, profile=load_hledger_rules_profile(signed_r))
+
+    # CodeAnt + Codex + P2 #3: numbered posting fields, quoted commas, and inline comments
+    for bad_fields in [
+        "fields date, amount, amount2-in\n",
+        "fields date, amount, amount1-out\n",
+        "fields date, amount, balance1\n",
+        "fields date, amount, account2\n",
+        'fields date, description, "a, b", amount\n',
+        "fields date, amount, description # cols\n",
+    ]:
+        p = tmp_path / "bad_f.rules"
+        p.write_text(bad_fields, encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            load_hledger_rules_profile(p)
+
+    # P2 #5: literal tab separator (separator \t and separator\t\t)
+    for sep_line in ("separator \t", "separator\t\t"):
+        r = tmp_path / "lit_tab.rules"
+        r.write_text(f"{sep_line}\nfields date, amount\n", encoding="utf-8")
+        orig_bytes = r.read_bytes()
+        c = tmp_path / "lit_tab.csv"
+        c.write_text("2026-11-01\t-3.25\n", encoding="utf-8")
+        assert load_csv_transactions(c, profile=load_hledger_rules_profile(r))[0].amount == Decimal(
+            "3.25"
+        )
+        assert r.read_bytes() == orig_bytes
+
+    # P3 #3: >28-digit Decimal precision preserved without rounding
+    huge = "1" * 30 + ".25"
+    huge_r = tmp_path / "huge.rules"
+    huge_r.write_text("fields date, amount\n", encoding="utf-8")
+    huge_c = tmp_path / "huge.csv"
+    huge_c.write_text(f"2026-11-01,-{huge}\n", encoding="utf-8")
+    assert load_csv_transactions(huge_c, profile=load_hledger_rules_profile(huge_r))[0].amount == (
+        Decimal(huge)
+    )
+
+    # P2 #1 & #2: verdict set unconditional validation, Plaid early-return, and YAML conflicts
+    valid_r = tmp_path / "ok.rules"
+    valid_r.write_text("fields date, amount\n", encoding="utf-8")
+    valid_c = tmp_path / "ok.csv"
+    valid_c.write_text("2026-11-01,-4.00\n", encoding="utf-8")
+    plaid_json = tmp_path / "plaid.json"
+    plaid_json.write_text('{"added":[],"modified":[],"removed":[]}\n', encoding="utf-8")
+    state = tmp_path / "state.yaml"
+
+    with pytest.raises(ConfigurationError, match=r"only valid for CSV"):
+        load_transactions_auto(plaid_json, config=SpendCombConfig(csv_rules=valid_r))
+    assert (
+        main(
+            [
+                "verdict",
+                "set",
+                "t1",
+                "legit",
+                "--target",
+                str(valid_c),
+                "--csv-rules",
+                str(valid_r),
+                "--csv-preset",
+                "chase",
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert main(["verdict", "set", "t1", "legit", "--csv-rules", str(valid_r), "--write"]) == 1
+    assert (
+        main(
+            [
+                "verdict",
+                "set",
+                "t1",
+                "legit",
+                "--target",
+                str(plaid_json),
+                "--csv-rules",
+                str(valid_r),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 1
+    )
+
+    cfg_preset = tmp_path / "cfg_preset.yaml"
+    cfg_preset.write_text("csv_preset: chase\n", encoding="utf-8")
+    assert (
+        main(["scan", str(valid_c), "--config", str(cfg_preset), "--csv-rules", str(valid_r)]) == 1
+    )
+    cfg_rules = tmp_path / "cfg_rules.yaml"
+    cfg_rules.write_text(f'csv_rules: "{valid_r}"\n', encoding="utf-8")
+    assert main(["scan", str(valid_c), "--config", str(cfg_rules), "--csv-preset", "auto"]) == 1
+    cfg_both = tmp_path / "cfg_both.yaml"
+    cfg_both.write_text(f'csv_preset: chase\ncsv_rules: "{valid_r}"\n', encoding="utf-8")
+    with pytest.raises(ConfigurationError, match=r"cannot be used together"):
+        load_config(cfg_both)
+    capsys.readouterr()

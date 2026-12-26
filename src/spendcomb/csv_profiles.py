@@ -74,6 +74,8 @@ class CsvProfile:
     skip_non_empty_rows: bool = False
     allow_dotted_year_first: bool = False
     strict_iso_currency: bool = False
+    preserve_debit_credit_sign: bool = False
+    space_padded_date_format: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.delimiter, str) or len(self.delimiter) != 1:

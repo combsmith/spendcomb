@@ -75,15 +75,7 @@ def detect_format(target: Path | str) -> str:
     raise ConfigurationError(f"Unsupported input format for {path}")
 
 
-def load_transactions_bundle(
-    target: Path | str,
-    *,
-    fmt: str = "auto",
-    config: SpendCombConfig | None = None,
-) -> tuple[str, list[Transaction], frozenset[str]]:
-    """Load transactions plus optional removed_ids for single-pass reconciliation."""
-    cfg = config or SpendCombConfig()
-    resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
+def _validate_csv_options(resolved_fmt: str, cfg: SpendCombConfig) -> None:
     if cfg.csv_preset is not None and cfg.csv_rules is not None:
         raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
     if cfg.csv_preset is not None and resolved_fmt != "csv":
@@ -94,6 +86,18 @@ def load_transactions_bundle(
         raise ConfigurationError(
             f"--csv-rules is only valid for CSV inputs, got format {resolved_fmt!r}"
         )
+
+
+def load_transactions_bundle(
+    target: Path | str,
+    *,
+    fmt: str = "auto",
+    config: SpendCombConfig | None = None,
+) -> tuple[str, list[Transaction], frozenset[str]]:
+    """Load transactions plus optional removed_ids for single-pass reconciliation."""
+    cfg = config or SpendCombConfig()
+    resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
+    _validate_csv_options(resolved_fmt, cfg)
     if resolved_fmt == "simplefin":
         return (
             resolved_fmt,
@@ -163,6 +167,7 @@ def load_transactions_auto(
     """Load normalized transactions using explicit or auto-detected adapter format."""
     cfg = config or SpendCombConfig()
     resolved_fmt = detect_format(target) if fmt == "auto" else fmt.lower()
+    _validate_csv_options(resolved_fmt, cfg)
     if resolved_fmt == "plaid":
         return resolved_fmt, load_plaid_transactions(
             Path(target),
