@@ -20,9 +20,8 @@ from spendcomb import __version__
 from spendcomb._safe_io import reject_symlink_ancestors
 from spendcomb.adapters import (
     detect_format,
-    load_simplefin_transactions,
+    load_sources,
     load_transactions_auto,
-    load_transactions_bundle,
 )
 from spendcomb.beancount_mutations import (
     is_beancount_target,
@@ -31,7 +30,6 @@ from spendcomb.beancount_mutations import (
     state_file_lock,
 )
 from spendcomb.config import SpendCombConfig, load_config
-from spendcomb.csv_profiles import check_csv_sign_inversion
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, SpendCombError
 from spendcomb.models import (
@@ -58,26 +56,45 @@ if TYPE_CHECKING:
     from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
 
 _SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
+_VALID_FORMATS = (
+    "auto",
+    "csv",
+    "ofx",
+    "plaid",
+    "simplefin",
+    "hledger",
+    "firefly",
+    "actual",
+    "beancount",
+)
 
 
 def _add_scan_options(parser: argparse.ArgumentParser) -> None:
-    parser.add_argument("target", nargs="?", help="Input ledger/export path or URL.")
+    parser.add_argument(
+        "targets",
+        nargs="*",
+        help="Input ledger/export path(s) or SimpleFIN URL(s).",
+    )
+    parser.add_argument(
+        "--source",
+        action="append",
+        default=[],
+        dest="sources",
+        help="Additional input ledger/export path or SimpleFIN URL (repeatable).",
+    )
+    parser.add_argument(
+        "--source-format",
+        action="append",
+        default=[],
+        dest="source_formats",
+        help="Format override paired with --source by order (repeatable).",
+    )
     parser.add_argument("--sandbox", action="store_true", help="Run on synthetic demo dataset.")
     parser.add_argument(
         "--format",
         dest="fmt",
         default="auto",
-        choices=(
-            "auto",
-            "csv",
-            "ofx",
-            "plaid",
-            "simplefin",
-            "hledger",
-            "firefly",
-            "actual",
-            "beancount",
-        ),
+        choices=_VALID_FORMATS,
         help="Input adapter format (default: auto).",
     )
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
@@ -405,9 +422,14 @@ def _validate_annotate_target(args: argparse.Namespace, cfg: SpendCombConfig) ->
         raise ConfigurationError("--annotate-ledger cannot be used with --sandbox")
     if cfg.csv_preset is not None or cfg.csv_rules is not None:
         raise ConfigurationError("--csv-preset/--csv-rules cannot be used with --annotate-ledger")
-    if not args.target:
-        raise SpendCombError("Provide a Beancount target path")
-    raw_target = str(args.target)
+    pos_targets = list(getattr(args, "targets", ()))
+    extra_sources = list(getattr(args, "sources", ()))
+    extra_formats = list(getattr(args, "source_formats", ()))
+    if extra_sources or extra_formats or len(pos_targets) != 1:
+        raise ConfigurationError(
+            "--annotate-ledger accepts exactly one Beancount target (no --source)"
+        )
+    raw_target = str(pos_targets[0])
     if raw_target.lower().startswith(("https://", "http://")):
         raise ConfigurationError("--annotate-ledger requires a Beancount ledger file")
     sanitized_target = _sanitize_cli_path(raw_target)
@@ -522,44 +544,85 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
     return result
 
 
+def _collect_cli_sources(args: argparse.Namespace) -> list[tuple[Path | str, str]]:
+    pos_targets = [str(t) for t in getattr(args, "targets", ())]
+    extra_sources = [str(s) for s in getattr(args, "sources", ())]
+    extra_formats = [str(f).lower() for f in getattr(args, "source_formats", ())]
+    if extra_formats and len(extra_formats) != len(extra_sources):
+        raise ConfigurationError(
+            f"--source-format count ({len(extra_formats)}) must match --source count "
+            f"({len(extra_sources)})"
+        )
+    for fmt_name in extra_formats:
+        if fmt_name not in _VALID_FORMATS:
+            raise ConfigurationError(f"Unsupported --source-format: {fmt_name!r}")
+
+    specs: list[tuple[Path | str, str]] = []
+    for raw in pos_targets:
+        stripped = raw.strip()
+        item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw)
+        specs.append((item, args.fmt))
+    for idx, raw in enumerate(extra_sources):
+        stripped = raw.strip()
+        item = stripped if "://" in stripped else _sanitize_cli_path(raw)
+        fmt_val = extra_formats[idx] if extra_formats else args.fmt
+        specs.append((item, fmt_val))
+    return specs
+
+
+def _unique_beancount_targets(source_specs: Sequence[tuple[Path | str, str]]) -> list[Path]:
+    bean_roots: set[Path] = set()
+    bean_targets: list[Path] = []
+    for item, raw_fmt in source_specs:
+        if isinstance(item, Path) and is_beancount_target(item, raw_fmt):
+            root = item.resolve().parent
+            if root not in bean_roots:
+                bean_roots.add(root)
+                bean_targets.append(item)
+    return bean_targets
+
+
+def _load_sandbox_result(
+    args: argparse.Namespace,
+    cfg: SpendCombConfig,
+    state_path: Path | None,
+) -> ScanResult:
+    if getattr(args, "targets", ()) or getattr(args, "sources", ()):
+        raise ConfigurationError("--sandbox cannot be combined with targets or --source")
+    if getattr(args, "source_formats", ()):
+        raise ConfigurationError("--source-format cannot be used with --sandbox")
+    if cfg.csv_preset is not None:
+        raise ConfigurationError("--csv-preset cannot be used with --sandbox")
+    if cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-rules cannot be used with --sandbox")
+    txs, store, default_as_of = sandbox_dataset()
+    if state_path is not None:
+        store = StateStore.load(state_path)
+    as_of = _parse_iso_or_today(args.as_of) if args.as_of else default_as_of
+    return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
+
+
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
-        if cfg.csv_preset is not None:
-            raise ConfigurationError("--csv-preset cannot be used with --sandbox")
-        if cfg.csv_rules is not None:
-            raise ConfigurationError("--csv-rules cannot be used with --sandbox")
-        txs, store, default_as_of = sandbox_dataset()
-        if state_path is not None:
-            store = StateStore.load(state_path)
-        as_of = _parse_iso_or_today(args.as_of) if args.as_of else default_as_of
-        return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
-    if not args.target:
-        raise SpendCombError("Provide a target path/URL or pass --sandbox")
-    raw_target = str(args.target)
-    removed_ids: frozenset[str] = frozenset()
-    resolved_fmt = ""
-    sanitized_target: Path | None = None
-    if raw_target.lower().startswith(("https://", "http://")):
-        if cfg.csv_preset is not None:
-            raise ConfigurationError("--csv-preset is only valid for CSV inputs")
-        if cfg.csv_rules is not None:
-            raise ConfigurationError("--csv-rules is only valid for CSV inputs")
-        if args.fmt not in ("auto", "simplefin"):
-            raise ConfigurationError("URL targets are only supported for --format simplefin")
-        txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
-    else:
-        sanitized_target = _sanitize_cli_path(raw_target)
-        resolved_fmt, txs, removed_ids = load_transactions_bundle(
-            sanitized_target, fmt=args.fmt, config=cfg
+        return _load_sandbox_result(args, cfg, state_path)
+    source_specs = _collect_cli_sources(args)
+    if not source_specs:
+        raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")
+    csv_warnings: list[str] = []
+    txs, removed_ids, overlap_report = load_sources(
+        source_specs, config=cfg, csv_warnings_out=csv_warnings
+    )
+    for warning in dict.fromkeys(csv_warnings):
+        sys.stderr.write(warning + "\n")
+    if len(source_specs) > 1:
+        sys.stderr.write(
+            f"Collapsed {overlap_report.collapsed_count} overlapping row(s) "
+            f"across {len(source_specs)} sources.\n"
         )
-        if resolved_fmt == "csv":
-            warning = check_csv_sign_inversion(txs)
-            if warning:
-                sys.stderr.write(warning + "\n")
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    if resolved_fmt == "beancount" and sanitized_target is not None:
-        store = _merge_beancount_store(store, sanitized_target, state_path)
+    for bean_target in _unique_beancount_targets(source_specs):
+        store = _merge_beancount_store(store, bean_target, state_path)
     return run_scan(
         txs,
         config=cfg,

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from spendcomb._safe_io import read_bounded_text
+from spendcomb._safe_io import read_bounded_text, redact_url
 from spendcomb.adapters.actual_adapter import ActualAdapter, load_actual_transactions
 from spendcomb.adapters.beancount_adapter import BeancountAdapter, load_beancount_transactions
 from spendcomb.adapters.constants import ISO_CURRENCY_RE
@@ -25,6 +27,11 @@ from spendcomb.config import SpendCombConfig
 from spendcomb.csv_profiles import resolve_csv_profile
 from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import Transaction
+from spendcomb.normalize import (
+    CollapsedRow,
+    OverlapReport,
+    collapse_cross_source_overlaps,
+)
 
 
 def _sniff_json_format(payload: Any) -> str:
@@ -47,10 +54,14 @@ def _sniff_json_format(payload: Any) -> str:
 
 def detect_format(target: Path | str) -> str:
     """Infer ledger/export adapter format from URL scheme, extension, or JSON keys."""
-    raw = str(target)
+    raw = str(target).strip()
     if raw.lower().startswith(("https://", "http://")):
         return "simplefin"
-    path = Path(target)
+    if "://" in raw:
+        raise ConfigurationError(
+            f"URL targets are only supported for --format simplefin: {redact_url(raw)}"
+        )
+    path = Path(raw)
     if path.is_dir():
         if (path / "db.sqlite").is_file():
             return "actual"
@@ -179,16 +190,107 @@ def load_transactions_auto(
     return resolved_fmt, txs
 
 
+def _source_label(target: Path | str) -> str:
+    raw = str(target).strip()
+    if raw.lower().startswith(("https://", "http://")) or "://" in raw:
+        return redact_url(raw)
+    return raw
+
+
+def _is_url_source(target: Path | str) -> bool:
+    return str(target).strip().lower().startswith(("https://", "http://"))
+
+
+def _resolve_source_specs(
+    sources: Sequence[tuple[Path | str, str]],
+) -> list[tuple[Path | str, str, str]]:
+    resolved: list[tuple[Path | str, str, str]] = []
+    for target, raw_fmt in sources:
+        stripped = str(target).strip()
+        is_http = _is_url_source(target)
+        if "://" in stripped and not is_http:
+            raise ConfigurationError(
+                f"URL targets are only supported for --format simplefin: {redact_url(stripped)}"
+            )
+        norm_target: Path | str = stripped if is_http else target
+        fmt_lower = raw_fmt.lower()
+        if is_http and fmt_lower not in ("auto", "simplefin"):
+            raise ConfigurationError("URL targets are only supported for --format simplefin")
+        resolved_fmt = detect_format(norm_target) if fmt_lower == "auto" else fmt_lower
+        if is_http and resolved_fmt != "simplefin":
+            raise ConfigurationError("URL targets are only supported for --format simplefin")
+        resolved.append((norm_target, resolved_fmt, _source_label(norm_target)))
+    return resolved
+
+
+def _load_source_batches(
+    resolved_specs: Sequence[tuple[Path | str, str, str]],
+    cfg: SpendCombConfig,
+    csv_warnings_out: list[str] | None,
+) -> tuple[list[tuple[str, Sequence[Transaction]]], frozenset[str]]:
+    from spendcomb.csv_profiles import check_csv_sign_inversion
+
+    non_csv_cfg = (
+        replace(cfg, csv_preset=None, csv_rules=None)
+        if (cfg.csv_preset is not None or cfg.csv_rules is not None)
+        else cfg
+    )
+    batches: list[tuple[str, Sequence[Transaction]]] = []
+    pending_warnings: list[str] = []
+    all_removed: set[str] = set()
+    for target, resolved_fmt, label in resolved_specs:
+        src_cfg = cfg if resolved_fmt == "csv" else non_csv_cfg
+        _, txs, removed = load_transactions_bundle(target, fmt=resolved_fmt, config=src_cfg)
+        if resolved_fmt == "csv" and csv_warnings_out is not None:
+            warning = check_csv_sign_inversion(txs)
+            if warning:
+                pending_warnings.append(warning)
+        batches.append((label, txs))
+        all_removed.update(removed)
+    if csv_warnings_out is not None:
+        csv_warnings_out.extend(pending_warnings)
+    return batches, frozenset(all_removed)
+
+
+def load_sources(
+    sources: Sequence[tuple[Path | str, str]],
+    *,
+    config: SpendCombConfig | None = None,
+    csv_warnings_out: list[str] | None = None,
+) -> tuple[list[Transaction], frozenset[str], OverlapReport]:
+    """Load one or more sources, union removed_ids, and collapse cross-source overlaps."""
+    if not sources:
+        raise ConfigurationError("Provide at least one input source")
+    cfg = config or SpendCombConfig()
+    if cfg.csv_preset is not None and cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
+    resolved_specs = _resolve_source_specs(sources)
+    csv_count = sum(1 for _, resolved_fmt, _ in resolved_specs if resolved_fmt == "csv")
+    if csv_count == 0 and (cfg.csv_preset is not None or cfg.csv_rules is not None):
+        _validate_csv_options(resolved_specs[0][1], cfg)
+    batches, merged_removed = _load_source_batches(resolved_specs, cfg, csv_warnings_out)
+    merged_txs, overlap_report = collapse_cross_source_overlaps(
+        batches,
+        removed_ids=merged_removed,
+        account_aliases=cfg.account_aliases or None,
+        merchant_aliases=cfg.merchant_aliases or None,
+    )
+    return merged_txs, merged_removed, overlap_report
+
+
 __all__ = [
     "ActualAdapter",
     "BeancountAdapter",
+    "CollapsedRow",
     "CsvAdapter",
     "FireflyAdapter",
     "HledgerAdapter",
     "ISO_CURRENCY_RE",
     "OfxAdapter",
+    "OverlapReport",
     "PlaidAdapter",
     "SimpleFinAdapter",
+    "collapse_cross_source_overlaps",
     "detect_format",
     "load_actual_transactions",
     "load_beancount_transactions",
@@ -200,6 +302,7 @@ __all__ = [
     "load_plaid_raw",
     "load_plaid_transactions",
     "load_simplefin_transactions",
+    "load_sources",
     "load_transactions_auto",
     "load_transactions_bundle",
 ]
