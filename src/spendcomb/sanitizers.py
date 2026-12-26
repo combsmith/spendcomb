@@ -12,8 +12,10 @@ _TERMINAL_ESCAPE_RE = re.compile(
     r"|\x1b[\]PX^_][^\x07\x1b\x9c]*(?:\x07|\x1b\\|\x9c)?"
     r"|\x1b[ -/]*[0-~]?"
 )
-_TERMINAL_WHITESPACE_RE = re.compile(r"[\t\n\v\f\r]+")
-_TERMINAL_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_TERMINAL_WHITESPACE_RE = re.compile(r"[\t\n\v\f\r\u2028\u2029]+")
+_TERMINAL_CONTROL_RE = re.compile(
+    r"[\x00-\x1f\x7f-\x9f\ud800-\udfff\u200b-\u200f\u202a-\u202e\u2066-\u2069\u061c\ufeff]"
+)
 
 _ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CURRENCY_RE = re.compile(r"^[A-Z][A-Z0-9'._-]{0,23}$")
