@@ -1503,3 +1503,45 @@ def test_pr76_coderabbit_regressions(
     assert ok is False
     assert len(delivered) == 5
     assert "zombie_renewal:" + f"{5:024x}" not in delivered
+
+
+def test_html_path_must_not_collide_with_notify_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = tmp_path / "spendcomb.yaml"
+    _write_notifier_config(cfg)
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/x")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "s3cret")
+    shared = tmp_path / "notify-state.yaml"
+    code = main(
+        [
+            "scan",
+            "--sandbox",
+            "--config",
+            str(cfg),
+            "--notify",
+            "hook_main",
+            "--notify-state",
+            str(shared),
+            "--html",
+            str(shared),
+        ]
+    )
+    assert code == 1
+    assert not shared.exists()
+
+
+def test_notify_state_save_refuses_over_document_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from spendcomb.exceptions import InputLimitError
+
+    path = tmp_path / "notify-state.yaml"
+    store = NotifyStateStore()
+    store.notifiers["a"] = {"k1": datetime.date(2026, 1, 1)}
+    store.save(path)
+    before = path.read_text()
+    monkeypatch.setenv("SPENDCOMB_MAX_DOCUMENT_BYTES", "10")
+    with pytest.raises(InputLimitError):
+        store.save(path)
+    assert path.read_text() == before

@@ -869,6 +869,11 @@ def _prepare_notifications(
     cfg, state_path = _resolve_scan_config(args)
     selected = _select_notifiers(args, cfg)
     notify_state_path = _resolve_notify_state_path(args, state_path)
+    html_arg = getattr(args, "html", None)
+    if html_arg is not None:
+        html_path = _sanitize_cli_path(html_arg)
+        if html_path.resolve(strict=False) == notify_state_path.resolve(strict=False):
+            raise ConfigurationError("--html must not point to the same file as --notify-state")
     notify_store = NotifyStateStore.load(notify_state_path)
     env_map = {} if dry_run else _resolve_notifier_env(selected)
     return selected, notify_state_path, notify_store, env_map, cfg.allow_local_targets

@@ -10,7 +10,12 @@ from typing import Any
 
 import yaml
 
-from spendcomb._safe_io import PinnedDir, load_bounded_yaml, reject_symlink_ancestors
+from spendcomb._safe_io import (
+    PinnedDir,
+    load_bounded_yaml,
+    max_document_bytes,
+    reject_symlink_ancestors,
+)
 from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.sanitizers import validate_iso_date
 
@@ -141,5 +146,10 @@ class NotifyStateStore:
         """Atomically persist notify-state.yaml via PinnedDir with mode 0600."""
         safe_path = reject_symlink_ancestors(path)
         serialized = self._serialize()
+        if len(serialized.encode("utf-8")) > max_document_bytes():
+            raise InputLimitError(
+                "notify-state would exceed the document size limit "
+                "(SPENDCOMB_MAX_DOCUMENT_BYTES); existing file left unchanged"
+            )
         with PinnedDir(safe_path.parent, create=True) as pdir:
             return pdir.write_atomic(safe_path.name, lambda h: h.write(serialized), mode=0o600)
