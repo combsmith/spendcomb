@@ -14,9 +14,6 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-if TYPE_CHECKING:
-    from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
-
 import yaml
 
 from spendcomb import __version__
@@ -36,7 +33,7 @@ from spendcomb.beancount_mutations import (
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.csv_profiles import check_csv_sign_inversion
 from spendcomb.engine import run_scan
-from spendcomb.exceptions import ConfigurationError, SpendCombError
+from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, SpendCombError
 from spendcomb.models import (
     CadenceType,
     Finding,
@@ -56,6 +53,9 @@ from spendcomb.state import (
     tx_fingerprint,
 )
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict, write_html_report
+
+if TYPE_CHECKING:
+    from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
 
 _SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
 
@@ -324,8 +324,29 @@ def _build_bc_id_remap(
     for rel_file, old_list in pre_by_file.items():
         new_list = post_by_file.get(rel_file, ())
         if len(old_list) != len(new_list):
-            continue
+            raise LedgerRollbackError(
+                f"Transaction count changed in {rel_file} during annotation "
+                f"({len(old_list)}->{len(new_list)}); rolled back."
+            )
         for old_tx, new_tx in zip(old_list, new_list, strict=True):
+            old_sig = (
+                old_tx.posted_date,
+                old_tx.account,
+                old_tx.currency,
+                old_tx.amount,
+                old_tx.payee,
+            )
+            new_sig = (
+                new_tx.posted_date,
+                new_tx.account,
+                new_tx.currency,
+                new_tx.amount,
+                new_tx.payee,
+            )
+            if old_sig != new_sig:
+                raise LedgerRollbackError(
+                    f"Transaction identity mismatch in {rel_file} during annotation; rolled back."
+                )
             if old_tx.tx_id.startswith("bc-") and old_tx.tx_id != new_tx.tx_id:
                 acct = normalize_account(new_tx.account, cfg.account_aliases)
                 mkey = normalize_merchant(new_tx.payee, new_tx.narration, cfg.merchant_aliases)
@@ -336,31 +357,67 @@ def _build_bc_id_remap(
     return remap
 
 
+def _remap_single_verdict(
+    key: str,
+    rec: VerdictRecord,
+    remap: Mapping[str, tuple[str, str]],
+) -> tuple[str, VerdictRecord, bool]:
+    if key not in remap:
+        return key, rec, False
+    new_id, new_fp = remap[key]
+    placeholder_fp = tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), key)
+    eff_fp = (
+        new_fp if (not rec.fingerprint or rec.fingerprint == placeholder_fp) else rec.fingerprint
+    )
+    return new_id, replace(rec, tx_id=new_id, fingerprint=eff_fp), True
+
+
 def _remap_saved_verdicts(raw_store: StateStore, remap: Mapping[str, tuple[str, str]]) -> int:
     if not remap or not raw_store.verdicts:
         return 0
     new_verdicts: dict[str, VerdictRecord] = {}
     remapped = 0
     for key, rec in raw_store.verdicts.items():
-        if key in remap:
-            new_id, new_fp = remap[key]
-            placeholder_fp = tx_fingerprint("unknown", "USD", rec.reviewed_at, Decimal("0"), key)
-            eff_fp = (
-                new_fp
-                if (not rec.fingerprint or rec.fingerprint == placeholder_fp)
-                else rec.fingerprint
-            )
-            if new_id in new_verdicts:
-                raise ConfigurationError(f"Verdict ID collision while remapping {key} -> {new_id}")
-            new_verdicts[new_id] = replace(rec, tx_id=new_id, fingerprint=eff_fp)
-            remapped += 1
-        else:
-            if key in new_verdicts:
-                raise ConfigurationError(f"Verdict ID collision on {key}")
-            new_verdicts[key] = rec
+        dst_id, updated_rec, changed = _remap_single_verdict(key, rec, remap)
+        if dst_id in new_verdicts:
+            raise ConfigurationError(f"Verdict ID collision while remapping {key} -> {dst_id}")
+        new_verdicts[dst_id] = updated_rec
+        remapped += int(changed)
     if remapped > 0:
         raw_store.verdicts = new_verdicts
     return remapped
+
+
+def _remap_scan_result(result: ScanResult, remap: Mapping[str, tuple[str, str]]) -> ScanResult:
+    if not remap:
+        return result
+    new_findings = tuple(
+        replace(f, tx_id=remap[f.tx_id][0]) if (f.tx_id and f.tx_id in remap) else f
+        for f in result.findings
+    )
+    new_subs = tuple(
+        replace(s, tx_ids=tuple(remap[tid][0] if tid in remap else tid for tid in s.tx_ids))
+        for s in result.subscriptions
+    )
+    return replace(result, findings=new_findings, subscriptions=new_subs)
+
+
+def _validate_annotate_target(args: argparse.Namespace, cfg: SpendCombConfig) -> Path:
+    if args.sandbox:
+        raise ConfigurationError("--annotate-ledger cannot be used with --sandbox")
+    if cfg.csv_preset is not None or cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-preset/--csv-rules cannot be used with --annotate-ledger")
+    if not args.target:
+        raise SpendCombError("Provide a Beancount target path")
+    raw_target = str(args.target)
+    if raw_target.lower().startswith(("https://", "http://")):
+        raise ConfigurationError("--annotate-ledger requires a Beancount ledger file")
+    sanitized_target = _sanitize_cli_path(raw_target)
+    if not is_beancount_target(sanitized_target, args.fmt):
+        raise ConfigurationError(
+            f"--annotate-ledger requires a Beancount ledger file, got {sanitized_target.name}"
+        )
+    return sanitized_target.resolve()
 
 
 def _format_annotate_summary(batch_res: BatchAnnotateResult, *, write: bool, remapped: int) -> str:
@@ -399,21 +456,7 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
     from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
 
     cfg, state_path = _resolve_scan_config(args)
-    if args.sandbox:
-        raise ConfigurationError("--annotate-ledger cannot be used with --sandbox")
-    if cfg.csv_preset is not None or cfg.csv_rules is not None:
-        raise ConfigurationError("--csv-preset/--csv-rules cannot be used with --annotate-ledger")
-    if not args.target:
-        raise SpendCombError("Provide a Beancount target path")
-    raw_target = str(args.target)
-    if raw_target.lower().startswith(("https://", "http://")):
-        raise ConfigurationError("--annotate-ledger requires a Beancount ledger file")
-    sanitized_target = _sanitize_cli_path(raw_target)
-    if not is_beancount_target(sanitized_target, args.fmt):
-        raise ConfigurationError(
-            f"--annotate-ledger requires a Beancount ledger file, got {sanitized_target.name}"
-        )
-    resolved_target = sanitized_target.resolve()
+    resolved_target = _validate_annotate_target(args, cfg)
     ledger_root = resolved_target.parent
     adapter = BeancountAdapter(
         resolved_target,
@@ -424,11 +467,16 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
     )
     remapped = 0
     with ExitStack() as stack:
-        if args.write and state_path is not None:
-            stack.enter_context(state_file_lock(state_path))
-        stack.enter_context(_ledger_lock(adapter.ledger_root))
+        if args.write:
+            if state_path is not None:
+                stack.enter_context(state_file_lock(state_path))
+            stack.enter_context(_ledger_lock(adapter.ledger_root))
         _, bc_data = _import_beancount()
         pre_entries, pre_errors, pre_options = _load_beancount_uncached(adapter.main_bean)
+        if not pre_entries and pre_errors:
+            raise ConfigurationError(
+                f"Beancount file {resolved_target.name} contains parser errors and no entries"
+            )
         pre_txs: list[Transaction] = []
         for entry in pre_entries:
             pre_txs.extend(
@@ -447,26 +495,28 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
             state=scan_store,
             as_of_date=_parse_optional_iso(args.as_of),
         )
-        batch_res, post_entries = adapter._annotate_findings_batch_locked(
-            result.findings,
-            write=args.write,
-            pre_loaded=(pre_entries, pre_errors, pre_options),
-        )
-        if (
-            args.write
-            and post_entries is not None
-            and state_path is not None
-            and raw_store.verdicts
-        ):
+
+        def _after_bean_commit(post_entries: list[object]) -> None:
+            nonlocal remapped, result
             post_txs: list[Transaction] = []
             for entry in post_entries:
                 post_txs.extend(
                     _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
                 )
             remap = _build_bc_id_remap(pre_txs, post_txs, cfg)
-            remapped = _remap_saved_verdicts(raw_store, remap)
-            if remapped > 0:
-                raw_store.save(state_path)
+            if state_path is not None and raw_store.verdicts:
+                count = _remap_saved_verdicts(raw_store, remap)
+                if count > 0:
+                    raw_store.save(state_path)
+                    remapped = count
+            result = _remap_scan_result(result, remap)
+
+        batch_res, _ = adapter._annotate_findings_batch_locked(
+            result.findings,
+            write=args.write,
+            pre_loaded=(pre_entries, pre_errors, pre_options),
+            post_commit=_after_bean_commit if args.write else None,
+        )
     sys.stderr.write(_format_annotate_summary(batch_res, write=args.write, remapped=remapped))
     return result
 

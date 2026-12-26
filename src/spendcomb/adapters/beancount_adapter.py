@@ -9,7 +9,7 @@ import io
 import os
 import re
 import stat
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from decimal import Decimal
@@ -893,6 +893,7 @@ class BeancountAdapter:
         pre_errors: Sequence[Any],
         pre_options: Mapping[str, Any],
         expected_entry_count: int | None = None,
+        post_commit: Callable[[list[Any]], None] | None = None,
     ) -> list[Any] | None:
         """Apply multi-file edits atomically under an already-held _ledger_lock."""
         if not edits:
@@ -909,12 +910,15 @@ class BeancountAdapter:
             self._restore_snapshots(written)
             raise
         try:
-            return self._validate_post_commit(
+            post_entries = self._validate_post_commit(
                 changed,
                 pre_entries=pre_entries,
                 pre_errors=pre_errors,
                 expected_entry_count=expected_entry_count,
             )
+            if post_commit is not None:
+                post_commit(post_entries)
+            return post_entries
         except BaseException:
             self._restore_snapshots(written)
             raise
@@ -1251,6 +1255,7 @@ class BeancountAdapter:
         *,
         write: bool = False,
         pre_loaded: tuple[list[Any], list[Any], dict[str, Any]] | None = None,
+        post_commit: Callable[[list[Any]], None] | None = None,
     ) -> tuple[BatchAnnotateResult, list[Any] | None]:
         _, bc_data = _import_beancount()
         if pre_loaded is None:
@@ -1292,6 +1297,7 @@ class BeancountAdapter:
                     pre_errors=pre_errors,
                     pre_options=pre_options,
                     expected_entry_count=len(pre_entries),
+                    post_commit=post_commit,
                 )
             except LedgerRollbackError:
                 raise
