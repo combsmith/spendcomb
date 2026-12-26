@@ -74,6 +74,30 @@ Install `spendcomb[fava]` and add to your main Beancount file:
 
 Set `SPENDCOMB_READ_ONLY=1` (or `'read_only': True`) to disable all POST mutations. By default, Beancount writeback keeps `flag_transactions: false` (all verdicts record `spendcomb_status: "reviewed"` and `spendcomb_*` metadata; `fraud` verdicts add `#anomaly` with `spendcomb_tagged: "anomaly"` without flipping `*` to `!`). Re-triaging `fraud` to `legit`, `ignore`, or `cancel` removes only SpendComb-owned `#anomaly` tags, leaving user-authored `#anomaly` tags untouched (note: legacy v0.1.0 entries carrying `spendcomb_verdict: "fraud"` without `spendcomb_status` are treated as SpendComb-owned for migration). When `flag_transactions: true` flips `*` to `!` on `fraud`, SpendComb records `spendcomb_flagged: "true"` and keeps loading the entry as `posted` so duplicate-charge detection is unaffected (user-written `!` entries remain `pending`). Pass `--config spendcomb.yaml` to `spendcomb verdict set` so the CLI respects `flag_transactions`. See [ADR 0005](docs/adr/0005-beancount-flagging-and-review-status.md).
 
+### Two-File Beancount Subscriptions
+
+SpendComb separates generated recurring-charge output from user-curated subscription rules ([ADR 0006](docs/adr/0006-beancount-two-file-subscriptions.md)). Include both files from your main ledger:
+
+```beancount
+include "spendcomb-detected.bean" ; regenerated and overwritten by SpendComb
+include "subscriptions.bean"      ; user-owned, never overwritten by SpendComb
+```
+
+Example entry in `subscriptions.bean`:
+
+```beancount
+2026-11-30 custom "spendcomb-subscription" "streamco" 14.99 USD
+  account: "Liabilities:CardA"
+  cadence: "monthly"
+  merchant_match: "streamco"
+  status: "canceled"
+  canceled_at: 2026-11-30
+  expected_refund: 5.00 USD
+  refund_due_by: 2026-12-15
+```
+
+`spendcomb.adapters.beancount_subscriptions` also reads SpendComb-shaped `custom "subscription"` directives as read-only (`read_only=True`) and skips unrelated schemas. Generated entries in `spendcomb-detected.bean` are never loaded as user rules.
+
 ### Notifiers (Webhook & Home Assistant)
 
 - `spendcomb.notifiers.WebhookNotifier`: JSON webhook (signed with HMAC-SHA256 `X-SpendComb-Signature` when `secret` is configured) with SSRF blocking, severity floor, and fingerprint deduplication recorded only after HTTP 2xx.
