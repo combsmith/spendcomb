@@ -26,16 +26,25 @@ _SEVERITY_RANK: dict[str, int] = {"low": 1, "medium": 2, "high": 3}
 _TRANSPORT_ERRORS = (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError)
 
 
+MAX_NOTIFIER_TIMEOUT_S = 300.0
+
+
 def validate_notifier_timeout(timeout: float) -> float:
-    """Validate that a notifier request timeout is a finite positive number."""
+    """Validate that a notifier request timeout is a finite number in (0, 300]."""
     if isinstance(timeout, bool):
-        raise ConfigurationError("Notifier timeout must be a finite positive number")
+        raise ConfigurationError(
+            f"Notifier timeout must be a finite number in (0, {MAX_NOTIFIER_TIMEOUT_S}]"
+        )
     try:
         val = float(timeout)
-    except (TypeError, ValueError) as exc:
-        raise ConfigurationError("Notifier timeout must be a finite positive number") from exc
-    if not math.isfinite(val) or val <= 0.0:
-        raise ConfigurationError("Notifier timeout must be a finite positive number")
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ConfigurationError(
+            f"Notifier timeout must be a finite number in (0, {MAX_NOTIFIER_TIMEOUT_S}]"
+        ) from exc
+    if not math.isfinite(val) or val <= 0.0 or val > MAX_NOTIFIER_TIMEOUT_S:
+        raise ConfigurationError(
+            f"Notifier timeout must be a finite number in (0, {MAX_NOTIFIER_TIMEOUT_S}]"
+        )
     return val
 
 

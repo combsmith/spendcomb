@@ -32,15 +32,35 @@ def _require_decimal(value: Decimal, field_name: str) -> Decimal:
     return value
 
 
+_MAX_PLAIN_DECIMAL_LEN = 64
+
+
 def canonical_decimal_str(value: Decimal) -> str:
-    """Format a finite Decimal canonically without scientific notation or trailing zeros."""
+    """Format a finite Decimal canonically without ambient precision or huge expansion."""
     _require_decimal(value, "value")
     if value == Decimal("0"):
         return "0"
-    text = format(value.normalize(), "f")
-    if "." in text:
-        text = text.rstrip("0").rstrip(".")
-    return "0" if text in ("", "-0") else text
+    sign, digits, exp = value.as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError(f"value must be finite, got {value!r}")
+    digits_str = "".join(str(d) for d in digits).lstrip("0")
+    if not digits_str:
+        return "0"
+    stripped = digits_str.rstrip("0")
+    eff_exp = exp + (len(digits_str) - len(stripped))
+    prefix = "-" if sign else ""
+    if eff_exp >= 0 and len(stripped) + eff_exp <= _MAX_PLAIN_DECIMAL_LEN:
+        return f"{prefix}{stripped}{'0' * eff_exp}"
+    if eff_exp < 0:
+        frac_len = -eff_exp
+        if max(len(stripped), frac_len + 1) <= _MAX_PLAIN_DECIMAL_LEN:
+            if len(stripped) > frac_len:
+                split = len(stripped) - frac_len
+                return f"{prefix}{stripped[:split]}.{stripped[split:]}"
+            return f"{prefix}0.{'0' * (frac_len - len(stripped))}{stripped}"
+    adj_exp = eff_exp + len(stripped) - 1
+    mantissa = f"{stripped[0]}.{stripped[1:]}" if len(stripped) > 1 else stripped
+    return f"{prefix}{mantissa}e{adj_exp:+d}"
 
 
 def build_alert_key(rule_id: str, subject: str) -> str:

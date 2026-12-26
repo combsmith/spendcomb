@@ -10,7 +10,7 @@ first_time_high_amount: "250.00"
 dormant_days: 90
 trial_max_amount: "5.00"
 flag_transactions: false
-allow_local_targets: false
+allow_local_targets: false  # global: applies to all remote sources and notifiers in this file
 
 account_aliases:
   "Card Ending 1111": "Liabilities:CardA"

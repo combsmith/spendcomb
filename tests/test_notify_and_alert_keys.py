@@ -151,7 +151,7 @@ def test_thirty_day_simulation_sends_each_problem_once_across_line_shift(
     start = datetime.date(2026, 10, 6)
 
     with (
-        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
     ):
         for offset in range(30):
@@ -416,7 +416,7 @@ def test_partial_delivery_failure_retries_only_failed_notifier_and_redacts_secre
     ha_fail_opener = _RecordingOpener(status=503)
 
     with (
-        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=wh_opener),
         patch(
             "spendcomb.notifiers.home_assistant.resolve_pinned_address",
@@ -656,7 +656,7 @@ def test_ttl_pruning_keeps_full_scan_active_keys_on_verify_refunds(
     monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "s3cr3t")
     opener = _RecordingOpener(status=200)
     with (
-        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
     ):
         rc = main(
@@ -691,7 +691,7 @@ def test_home_assistant_notifier_requires_pinned_connection_and_ssrf_blocks() ->
 
     with patch(
         "spendcomb.notifiers.home_assistant.resolve_pinned_address",
-        return_value="93.184.216.34",
+        return_value="192.0.2.1",
     ):
         notifier = HomeAssistantNotifier(
             "https://ha.example.com",
@@ -714,7 +714,7 @@ def test_home_assistant_notifier_requires_pinned_connection_and_ssrf_blocks() ->
     with (
         patch(
             "spendcomb.notifiers.home_assistant.resolve_pinned_address",
-            return_value="93.184.216.34",
+            return_value="192.0.2.1",
         ) as mock_pin,
         patch(
             "spendcomb.notifiers.home_assistant.build_safe_opener",
@@ -725,7 +725,7 @@ def test_home_assistant_notifier_requires_pinned_connection_and_ssrf_blocks() ->
     assert ok is True
     assert keys == ["refund_overdue:abcdef0123456789abcdef01"]
     mock_pin.assert_called_once()
-    assert mock_build.call_args.kwargs.get("pinned_address") == "93.184.216.34"
+    assert mock_build.call_args.kwargs.get("pinned_address") == "192.0.2.1"
 
     # Legacy findings without alert_key retain rule|fp|tx_id dedup compatibility
     legacy = Finding(
@@ -836,7 +836,7 @@ def test_notify_state_validation_and_other_commands(
     monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
     opener = _RecordingOpener(status=200)
     with (
-        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
     ):
         assert (
@@ -888,7 +888,7 @@ def test_notify_state_validation_and_other_commands(
     # Separate notify-state confirms subscriptions --notify sends its selected findings
     subs_ns = tmp_path / "subs-notify.yaml"
     with (
-        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
         patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
     ):
         assert (
@@ -912,3 +912,355 @@ def test_notify_state_validation_and_other_commands(
         )
     assert len(opener.requests) == 2
     assert subs_ns.exists()
+
+
+def test_pr76_adversarial_regressions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import decimal
+    import os
+
+    from spendcomb.detectors.lifecycle import detect_duplicate_subscriptions
+    from spendcomb.notifiers.webhook import validate_notifier_timeout
+
+    # P1 #1: state.yaml collision (same path, hardlink) and missing/extra keys rejected intact
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    _write_sim_bean(bean)
+    _write_sim_state(state)
+    _write_notifier_config(cfg, include_ha=False)
+    orig_state = state.read_bytes()
+
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "syn-" + "val-1")
+    assert (
+        main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--notify-state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--notify",
+                "hook_main",
+            ]
+        )
+        == 1
+    )
+    assert state.read_bytes() == orig_state
+
+    hardlink_ns = tmp_path / "hl-notify.yaml"
+    os.link(state, hardlink_ns)
+    assert (
+        main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--notify-state",
+                str(hardlink_ns),
+                "--config",
+                str(cfg),
+                "--notify",
+                "hook_main",
+            ]
+        )
+        == 1
+    )
+    assert state.read_bytes() == orig_state
+
+    # Passing state.yaml directly as --notify-state (without --state) fails closed
+    assert (
+        main(
+            [
+                "scan",
+                "--sandbox",
+                "--notify-state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--notify",
+                "hook_main",
+            ]
+        )
+        == 1
+    )
+    assert state.read_bytes() == orig_state
+    with pytest.raises(ConfigurationError):
+        NotifyStateStore.load(state)
+
+    # P3 #7: missing notifiers, extra key (without echoing key name), float 1.0, directory
+    for fname, body in (
+        ("no_notif.yaml", "version: 1\n"),
+        ("extra.yaml", "version: 1\nnotifiers: {}\nsecret_key_probe: 1\n"),
+        ("float_ver.yaml", "version: 1.0\nnotifiers: {}\n"),
+    ):
+        bad = tmp_path / fname
+        bad.write_text(body, encoding="utf-8")
+        with pytest.raises(ConfigurationError) as exc_info:
+            NotifyStateStore.load(bad)
+        assert "secret_key_probe" not in str(exc_info.value)
+    sub_dir = tmp_path / "a_dir"
+    sub_dir.mkdir()
+    with pytest.raises(ConfigurationError):
+        NotifyStateStore.load(sub_dir)
+
+    # P2 #2 & #4: quiet-scan TTL refresh/pruning + exact day 90 vs 91 + backdated --as-of
+    ns_path = tmp_path / "notify-state.yaml"
+    res = run_scan(
+        [
+            Transaction(
+                tx_id="q1",
+                posted_date=datetime.date(2026, 10, 5),
+                account="Liabilities:CardA",
+                payee="DupStore",
+                narration="1",
+                amount=Decimal("40.00"),
+                currency="USD",
+            ),
+            Transaction(
+                tx_id="q2",
+                posted_date=datetime.date(2026, 10, 5),
+                account="Liabilities:CardA",
+                payee="DupStore",
+                narration="2",
+                amount=Decimal("40.00"),
+                currency="USD",
+            ),
+        ],
+        state=StateStore.load(state),
+        as_of_date=datetime.date(2026, 10, 6),
+    )
+    active_keys = {f.alert_key for f in res.findings if f.alert_key}
+    assert len(active_keys) == 2
+    key_d90 = "zombie_renewal:111111111111111111111111"
+    key_d91 = "zombie_renewal:222222222222222222222222"
+    base_day = datetime.date(2026, 10, 6)
+    seed_entries = {k: base_day for k in active_keys}
+    seed_entries[key_d90] = base_day
+    seed_entries[key_d91] = base_day - datetime.timedelta(days=1)
+    NotifyStateStore(version=1, notifiers={"hook_main": seed_entries}).save(ns_path)
+
+    day_90_later = base_day + datetime.timedelta(days=90)
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address") as dns_mock,
+        patch("spendcomb.notifiers.webhook.build_safe_opener") as open_mock,
+    ):
+        rc_q = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                day_90_later.isoformat(),
+                "--notify",
+                "hook_main",
+            ]
+        )
+    assert rc_q == 0
+    dns_mock.assert_not_called()
+    open_mock.assert_not_called()
+    after_q = NotifyStateStore.load(ns_path)
+    bucket_q = after_q.notifiers["hook_main"]
+    assert key_d90 in bucket_q
+    assert key_d91 not in bucket_q
+    for ak in active_keys:
+        assert bucket_q[ak] == day_90_later
+
+    # Backdated --as-of never rolls last_seen backwards
+    after_q.record_delivered_and_prune(
+        "hook_main",
+        list(active_keys),
+        active_keys=active_keys,
+        as_of_date=datetime.date(2026, 1, 1),
+    )
+    for ak in active_keys:
+        assert after_q.notifiers["hook_main"][ak] == day_90_later
+
+    # P2 #3: canonical_decimal_str immune to ambient precision & extreme exponents
+    with decimal.localcontext() as ctx:
+        ctx.prec = 2
+        assert canonical_decimal_str(Decimal("19.99")) == "19.99"
+        assert canonical_decimal_str(Decimal("20.40")) == "20.4"
+    d_a = Decimal("123456789012345678901234567890.01")
+    d_b = Decimal("123456789012345678901234567891.00")
+    assert canonical_decimal_str(d_a) != canonical_decimal_str(d_b)
+    huge_a = canonical_decimal_str(Decimal("1E50000"))
+    huge_b = canonical_decimal_str(Decimal("10E49999"))
+    assert huge_a == huge_b == "1e+50000"
+    assert len(huge_a) < 32
+    with pytest.raises(ValueError):
+        canonical_decimal_str(Decimal("sNaN"))
+
+    # P2 #5 & P3 #8: broken YAML, unknown secret-like key, anchor merge, huge timeout
+    broken_cfg = tmp_path / "broken.yaml"
+    broken_cfg.write_text("notifiers:\n  h:\n    secret: 'unclosed-MY_FAKE_TOK_999\n", "utf-8")
+    with pytest.raises(ConfigurationError) as exc_y:
+        load_config(broken_cfg)
+    assert "MY_FAKE_TOK_999" not in str(exc_y.value)
+    assert main(["scan", "--sandbox", "--config", str(broken_cfg), "--notify", "h"]) == 1
+    assert "MY_FAKE_TOK_999" not in capsys.readouterr().err
+
+    key_leak_cfg = tmp_path / "key_leak.yaml"
+    key_leak_cfg.write_text(
+        "notifiers:\n  h:\n    kind: webhook\n    url_env: SC_URL\n"
+        "    'https://hooks.example.com/sec-123': true\n",
+        "utf-8",
+    )
+    with pytest.raises(ConfigurationError) as exc_k:
+        load_config(key_leak_cfg)
+    assert "sec-123" not in str(exc_k.value)
+
+    anchor_cfg = tmp_path / "anchor.yaml"
+    anchor_cfg.write_text(
+        "base: &b\n  token: 'anchor-tok-777'\nnotifiers:\n  h:\n    kind: webhook\n"
+        "    url_env: SC_URL\n    <<: *b\n",
+        "utf-8",
+    )
+    with pytest.raises(ConfigurationError) as exc_a:
+        load_config(anchor_cfg)
+    assert "token" in str(exc_a.value)
+    assert "anchor-tok-777" not in str(exc_a.value)
+
+    huge_timeout_cfg = tmp_path / "huge_t.yaml"
+    huge_timeout_cfg.write_text(
+        f"notifiers:\n  h:\n    kind: webhook\n    url_env: SC_URL\n    timeout: {10**400}\n",
+        "utf-8",
+    )
+    with pytest.raises(ConfigurationError):
+        load_config(huge_timeout_cfg)
+    with pytest.raises(ConfigurationError):
+        validate_notifier_timeout(10**400)
+    with pytest.raises(ConfigurationError):
+        validate_notifier_timeout(301.0)
+
+    # P2 #6: duplicate_subscription distinguishes distinct cliques, stays stable while active
+    def _mk_s(acct: str, d0: datetime.date, d1: datetime.date) -> SubscriptionSeries:
+        return SubscriptionSeries(
+            merchant_key="mediax",
+            account=acct,
+            currency="USD",
+            cadence="monthly",
+            median_amount=Decimal("10.00"),
+            latest_amount=Decimal("10.00"),
+            trailing_12m_total=Decimal("20.00"),
+            annualized_run_rate=Decimal("120.00"),
+            last_date=d1,
+            charge_count=2,
+            amounts=(Decimal("10.00"), Decimal("10.00")),
+            dates=(d0, d1),
+            tx_ids=(f"{acct}-1", f"{acct}-2"),
+        )
+
+    c_2025 = [
+        _mk_s("Liabilities:CardA", datetime.date(2025, 1, 1), datetime.date(2025, 2, 1)),
+        _mk_s("Liabilities:CardB", datetime.date(2025, 1, 2), datetime.date(2025, 2, 2)),
+    ]
+    c_2026 = [
+        _mk_s("Liabilities:CardA", datetime.date(2026, 1, 1), datetime.date(2026, 2, 1)),
+        _mk_s("Liabilities:CardB", datetime.date(2026, 1, 2), datetime.date(2026, 2, 2)),
+    ]
+    c_2026_next_month = [
+        _mk_s("Liabilities:CardA", datetime.date(2026, 1, 1), datetime.date(2026, 3, 1)),
+        _mk_s("Liabilities:CardB", datetime.date(2026, 1, 2), datetime.date(2026, 3, 2)),
+    ]
+    ds_both = detect_duplicate_subscriptions(c_2025 + c_2026, [])
+    assert len(ds_both) == 2
+    assert ds_both[0].alert_key != ds_both[1].alert_key
+    ds_2026_a = detect_duplicate_subscriptions(c_2026, [])[0]
+    ds_2026_b = detect_duplicate_subscriptions(c_2026_next_month, [])[0]
+    assert ds_2026_a.alert_key == ds_2026_b.alert_key
+
+    # CLI combinations: --dry-run-notify --fail-on-high, zero env reads, missing dir not created
+    missing_dir_ns = tmp_path / "does_not_exist" / "notify-state.yaml"
+    monkeypatch.delenv("TEST_SC_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("TEST_SC_WEBHOOK_SECRET", raising=False)
+    with patch("os.environ.get", wraps=os.environ.get) as env_spy:
+        rc_dry = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--notify",
+                "hook_main",
+                "--notify-state",
+                str(missing_dir_ns),
+                "--dry-run-notify",
+                "--fail-on-high",
+            ]
+        )
+    assert rc_dry == 2
+    assert not missing_dir_ns.parent.exists()
+    queried = {call.args[0] for call in env_spy.call_args_list if call.args}
+    assert "TEST_SC_WEBHOOK_URL" not in queried
+    assert "TEST_SC_WEBHOOK_SECRET" not in queried
+
+    # --annotate-ledger --write --notify aborts before mutating .bean on unset env
+    bean_bytes_orig = bean.read_bytes()
+    assert (
+        main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--annotate-ledger",
+                "--write",
+                "--notify",
+                "hook_main",
+            ]
+        )
+        == 1
+    )
+    assert bean.read_bytes() == bean_bytes_orig
+
+    # Valid --annotate-ledger --write --notify updates both .bean and notify-state.yaml
+    ann_ns = tmp_path / "ann-notify.yaml"
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "syn-" + "val-2")
+    ann_opener = _RecordingOpener(status=200)
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="192.0.2.1"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=ann_opener),
+    ):
+        rc_ann = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--annotate-ledger",
+                "--write",
+                "--notify",
+                "hook_main",
+                "--notify-state",
+                str(ann_ns),
+            ]
+        )
+    assert rc_ann == 0
+    assert 'spendcomb_status: "flagged"' in bean.read_text(encoding="utf-8")
+    assert ann_ns.exists()
+    assert len(ann_opener.requests) == 1

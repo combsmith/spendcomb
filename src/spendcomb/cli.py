@@ -773,10 +773,21 @@ def _write_text_output(
 
 def _resolve_notify_state_path(args: argparse.Namespace, state_path: Path | None) -> Path:
     if args.notify_state is not None:
-        return _sanitize_cli_path(args.notify_state)
+        notify_state_path = _sanitize_cli_path(args.notify_state)
+    elif state_path is not None:
+        notify_state_path = _sanitize_cli_path(state_path.parent / "notify-state.yaml")
+    else:
+        notify_state_path = _sanitize_cli_path(Path("notify-state.yaml"))
     if state_path is not None:
-        return _sanitize_cli_path(state_path.parent / "notify-state.yaml")
-    return _sanitize_cli_path(Path("notify-state.yaml"))
+        same_path = notify_state_path.resolve(strict=False) == state_path.resolve(strict=False)
+        same_inode = (
+            notify_state_path.exists()
+            and state_path.exists()
+            and os.path.samefile(notify_state_path, state_path)
+        )
+        if same_path or same_inode:
+            raise ConfigurationError("--notify-state must not point to the same file as --state")
+    return notify_state_path
 
 
 def _select_notifiers(
@@ -797,31 +808,24 @@ def _select_notifiers(
     return [(name, cfg.notifiers[name])]
 
 
+def _require_env_value(name: str, env_name: str) -> str:
+    val = os.environ.get(env_name)
+    if not val or not val.strip():
+        raise ConfigurationError(
+            f"Notifier {name!r} requires environment variable {env_name} to be set"
+        )
+    return val
+
+
 def _resolve_notifier_env(
     selected: Sequence[tuple[str, NotifierConfig]],
 ) -> dict[str, dict[str, str | None]]:
     resolved: dict[str, dict[str, str | None]] = {}
     for name, ncfg in selected:
-        url = os.environ.get(ncfg.url_env)
-        if not url or not url.strip():
-            raise ConfigurationError(
-                f"Notifier {name!r} requires environment variable {ncfg.url_env} to be set"
-            )
-        token: str | None = None
-        secret: str | None = None
-        if ncfg.token_env is not None:
-            token = os.environ.get(ncfg.token_env)
-            if not token or not token.strip():
-                raise ConfigurationError(
-                    f"Notifier {name!r} requires environment variable {ncfg.token_env} to be set"
-                )
-        if ncfg.secret_env is not None:
-            secret = os.environ.get(ncfg.secret_env)
-            if not secret or not secret.strip():
-                raise ConfigurationError(
-                    f"Notifier {name!r} requires environment variable {ncfg.secret_env} to be set"
-                )
-        resolved[name] = {"url": url.strip(), "token": token, "secret": secret}
+        url = _require_env_value(name, ncfg.url_env).strip()
+        token = _require_env_value(name, ncfg.token_env) if ncfg.token_env is not None else None
+        secret = _require_env_value(name, ncfg.secret_env) if ncfg.secret_env is not None else None
+        resolved[name] = {"url": url, "token": token, "secret": secret}
     return resolved
 
 
@@ -889,6 +893,28 @@ def _write_dry_run_preview(name: str, batch: Sequence[tuple[str, Finding]]) -> N
         )
 
 
+def _refresh_notify_state_quiet(
+    name: str,
+    *,
+    active_keys: set[str],
+    as_of_date: datetime.date,
+    notify_state_path: Path,
+) -> None:
+    with state_file_lock(notify_state_path):
+        latest = NotifyStateStore.load(notify_state_path)
+        before = dict(latest.notifiers.get(name, {}))
+        if not before:
+            return
+        latest.record_delivered_and_prune(
+            name,
+            (),
+            active_keys=active_keys,
+            as_of_date=as_of_date,
+        )
+        if latest.notifiers.get(name, {}) != before:
+            latest.save(notify_state_path)
+
+
 def _deliver_single_notifier(
     name: str,
     ncfg: NotifierConfig,
@@ -904,6 +930,13 @@ def _deliver_single_notifier(
     seen = notify_store.seen_keys(name)
     batch = filter_new_findings(findings, min_severity=ncfg.min_severity, seen_fingerprints=seen)
     if not batch:
+        if notify_store.notifiers.get(name):
+            _refresh_notify_state_quiet(
+                name,
+                active_keys=active_keys,
+                as_of_date=as_of_date,
+                notify_state_path=notify_state_path,
+            )
         return True
     try:
         notifier = _build_notifier(

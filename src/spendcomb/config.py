@@ -9,6 +9,8 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import yaml
+
 from spendcomb._safe_io import load_bounded_yaml, reject_symlink_ancestors
 from spendcomb.csv_profiles import CsvProfile, parse_csv_profile
 from spendcomb.exceptions import ConfigurationError
@@ -18,7 +20,9 @@ CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
 NotifierKind = Literal["webhook", "home_assistant"]
 
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_MAX_NOTIFIER_TIMEOUT_S = 300.0
 _HA_SERVICE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "url": "url_env",
@@ -153,7 +157,10 @@ def load_config(path: Path | None) -> SpendCombConfig:
     """Load SpendCombConfig from a YAML file, or return defaults when path is None."""
     if path is None:
         return SpendCombConfig()
-    data = load_bounded_yaml(path)
+    try:
+        data = load_bounded_yaml(path)
+    except yaml.YAMLError:
+        raise ConfigurationError(f"Malformed YAML in config {path}") from None
     if data is None:
         return SpendCombConfig()
     if not isinstance(data, dict):
@@ -270,10 +277,19 @@ def _parse_notifier_timeout(entry: dict[str, Any], name: str) -> float:
         return 10.0
     raw_timeout = entry["timeout"]
     if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float, Decimal)):
-        raise ConfigurationError(f"notifiers.{name}.timeout must be a finite positive number")
-    timeout = float(raw_timeout)
-    if not math.isfinite(timeout) or timeout <= 0.0:
-        raise ConfigurationError(f"notifiers.{name}.timeout must be a finite positive number")
+        raise ConfigurationError(
+            f"notifiers.{name}.timeout must be a finite number in (0, {_MAX_NOTIFIER_TIMEOUT_S}]"
+        )
+    try:
+        timeout = float(raw_timeout)
+    except (OverflowError, ValueError):
+        raise ConfigurationError(
+            f"notifiers.{name}.timeout must be a finite number in (0, {_MAX_NOTIFIER_TIMEOUT_S}]"
+        ) from None
+    if not math.isfinite(timeout) or timeout <= 0.0 or timeout > _MAX_NOTIFIER_TIMEOUT_S:
+        raise ConfigurationError(
+            f"notifiers.{name}.timeout must be a finite number in (0, {_MAX_NOTIFIER_TIMEOUT_S}]"
+        )
     return timeout
 
 
@@ -300,7 +316,9 @@ def _check_notifier_keys(entry: dict[str, Any], name: str, allowed: frozenset[st
                 f"notifiers.{name}.{key} is forbidden; configure {replacement} instead"
             )
         if key not in allowed:
-            raise ConfigurationError(f"Unknown key {key!r} in notifiers.{name}")
+            if _SAFE_KEY_LABEL_RE.fullmatch(key):
+                raise ConfigurationError(f"Unknown key {key!r} in notifiers.{name}")
+            raise ConfigurationError(f"Unknown key in notifiers.{name}")
 
 
 def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
