@@ -248,7 +248,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     container.appendChild(item);
   }
 
-  const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?$/;
+  const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?([eE][+-]?\d+)?$/;
 
   function rowHasControlChars(f) {
     const vals = [

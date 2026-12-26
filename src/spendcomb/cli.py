@@ -30,6 +30,7 @@ from spendcomb.beancount_mutations import (
     persist_refund_mutation,
     persist_verdict_mutation,
     state_file_lock,
+    validate_rule_owner,
 )
 from spendcomb.config import NotifierConfig, SpendCombConfig, load_config
 from spendcomb.engine import run_scan
@@ -259,8 +260,8 @@ def build_parser() -> argparse.ArgumentParser:
     rset.add_argument("--due-by", required=True)
     rset.add_argument("--requested-at", default=None)
     rset.add_argument("--merchant-match", default=None)
-    rset.add_argument("--account", default="Liabilities:Default")
-    rset.add_argument("--currency", default="USD")
+    rset.add_argument("--account", default=None)
+    rset.add_argument("--currency", default=None)
     rset.add_argument(
         "--cadence",
         default="monthly",
@@ -1148,6 +1149,7 @@ def _ensure_canceled_rule(
     if args.expected_amount is not None:
         expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
     if slug in store.subscriptions:
+        validate_rule_owner(store.subscriptions[slug], account=args.account, currency=args.currency)
         return
     matched_tx = None
     if safe_target is not None:
@@ -1310,11 +1312,13 @@ def _handle_refund(args: argparse.Namespace) -> int:
             expected_refund=expected,
             refund_due_by=due_by,
             requested_at=_parse_optional_iso(args.requested_at),
-            account=args.account,
-            currency=args.currency,
+            account=args.account or "Liabilities:Default",
+            currency=args.currency or "USD",
             cadence=cast(CadenceType, args.cadence),
             merchant_match=args.merchant_match,
             merchant_match_explicit=args.merchant_match is not None,
+            owner_account=args.account,
+            owner_currency=args.currency,
         )
         sys.stdout.write(
             f"Set expected refund {expected} due {due_by} for {args.slug} ({res.destination}).\n"

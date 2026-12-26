@@ -2107,7 +2107,10 @@ def test_story78_triage_slug_resolution_and_html_commands(
     cancel_cmd = _format_cmd_from_finding(data, hike, "cancel")
     assert cli.main(shlex.split(cancel_cmd)[1:]) == 0
     capsys.readouterr()
-    assert StateStore.load(state_csv).subscriptions["streamplus"].status == "canceled"
+    stream_slug = str(hike["subscription_slug"])
+    assert stream_slug.startswith("streamplus-")
+    assert hike["merchant_pattern"] == "^streamplus$"
+    assert StateStore.load(state_csv).subscriptions[stream_slug].status == "canceled"
 
     # Unedited refund set placeholders exit 1 cleanly and leave state.yaml unchanged
     before_bytes = state_csv.read_bytes()
@@ -2310,10 +2313,9 @@ def test_story78_triage_slug_resolution_and_html_commands(
         currency="USD",
         merchant_label="app[plus]+",
         rules=[],
-        conflicting_bases={"app-plus"},
     )
     assert slug_re.startswith("app-plus-")
-    assert pat_re == r"app\[plus\]\+"
+    assert pat_re == r"^app\[plus\]\+$"
 
 
 def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -2394,7 +2396,6 @@ def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixt
         currency="USD",
         merchant_label="cloudnet",
         rules=[rule_coll],
-        conflicting_bases={"cloudnet"},
     )
     assert slug_a != colliding_slug
     assert slug_a.startswith(colliding_slug + "-")
@@ -2416,7 +2417,7 @@ def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixt
     )
     assert matched_acme is None
     assert slug_acme.lower() != "acme-corp"
-    assert pat_acme == "acme/corp"
+    assert pat_acme == "^acme/corp$"
 
     # P1 #2(c): distinct merchants on same (account, currency) collapsing to same base / 'sub'
     f_p1 = Finding(
@@ -2448,10 +2449,11 @@ def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixt
     )
     assert enriched_p[0].subscription_slug != enriched_p[1].subscription_slug
 
-    # P2 #3: exact rule.slug beats prefix regex shadow on non-zombie finding
+    # P2 #3 (updated for CodeRabbit PRRT_kwDOWfeIgs7JL6Py):
+    # rule-owned label matches exact slug; tx-derived label requires merchant_match regex
     r_prefix = SubscriptionRule(
         slug="app",
-        merchant_match="app",
+        merchant_match="^app$",
         account="Liabilities:CardA",
         currency="USD",
         cadence="monthly",
@@ -2459,19 +2461,78 @@ def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixt
     )
     r_exact = SubscriptionRule(
         slug="app-pro",
-        merchant_match="app-pro",
+        merchant_match="^aws$",
         account="Liabilities:CardA",
         currency="USD",
         cadence="annual",
         expected_amount=Decimal("50.00"),
     )
-    slug_ex, pat_ex, matched_ex = resolve_subscription_slug(
+    slug_owned, pat_owned, matched_owned = resolve_subscription_slug(
         account="Liabilities:CardA",
         currency="USD",
         merchant_label="app-pro",
         rules=[r_prefix, r_exact],
+        is_rule_owned=True,
     )
-    assert slug_ex == "app-pro" and pat_ex is None and matched_ex == r_exact
+    assert slug_owned == "app-pro" and pat_owned is None and matched_owned == r_exact
+
+    slug_tx, pat_tx, matched_tx = resolve_subscription_slug(
+        account="Liabilities:CardA",
+        currency="USD",
+        merchant_label="app-pro",
+        rules=[r_prefix, r_exact],
+        is_rule_owned=False,
+    )
+    assert matched_tx is None
+    assert slug_tx.startswith("app-pro-")
+    assert pat_tx == r"^app\-pro$"
+
+    # Ownership validation rejects cross-account/cross-currency cancel & refund set mutations
+    st_own = tmp_path / "own.yaml"
+    StateStore(subscriptions={"app": r_prefix}).save(st_own)
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "TX-OWN-1",
+                "cancel",
+                "--subscription-slug=app",
+                "--expected-amount=5.00",
+                "--account=Liabilities:CardB",
+                "--currency=USD",
+                "--state",
+                str(st_own),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "app",
+                "--expected-amount=5.00",
+                "--due-by=2026-12-30",
+                "--account=Liabilities:CardB",
+                "--currency=USD",
+                "--state",
+                str(st_own),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert StateStore.load(st_own).subscriptions["app"].status == "active"
+
+    # Exponent decimal regex accepts 1E+3 without Number() float conversion
+    assert "([eE][+-]?\\d+)?$" in render_html_report(
+        ScanResult(as_of_date=datetime.date(2026, 10, 6), transactions_scanned=0)
+    )
 
     # P2 #4 & #5: non-.bean --format beancount, mixed CSV+Beancount, same-root two .bean files
     bean_dir = tmp_path / "bdir"
