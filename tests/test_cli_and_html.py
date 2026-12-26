@@ -2314,3 +2314,242 @@ def test_story78_triage_slug_resolution_and_html_commands(
     )
     assert slug_re.startswith("app-plus-")
     assert pat_re == r"app\[plus\]\+"
+
+
+def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    import shlex
+
+    from spendcomb.models import SubscriptionRule
+    from spendcomb.state import StateStore
+    from spendcomb.triage import attach_triage_metadata, resolve_subscription_slug
+
+    # P1 #1: tracked rule with slug != merchant_label returns merchant_pattern=None so refund set
+    # never overwrites rule.merchant_match ("cloud|aws")
+    rule_aws = SubscriptionRule(
+        slug="my-cloud",
+        merchant_match="cloud|aws",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("20.00"),
+    )
+    slug_m, pat_m, matched_m = resolve_subscription_slug(
+        account="Liabilities:CardA",
+        currency="USD",
+        merchant_label="aws-billing",
+        rules=[rule_aws],
+    )
+    assert slug_m == "my-cloud"
+    assert pat_m is None
+    assert matched_m == rule_aws
+
+    st_aws = tmp_path / "aws.yaml"
+    StateStore(subscriptions={"my-cloud": rule_aws}).save(st_aws)
+    f_aws = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="Spike",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("60.00"),
+        event_date=datetime.date(2026, 10, 5),
+        tx_id="tx-aws-1",
+        merchant_key="aws-billing",
+        subscription_slug=slug_m,
+        merchant_pattern=pat_m,
+        cadence="monthly",
+    )
+    aws_data = _extract_embedded_json(
+        render_html_report(
+            ScanResult(
+                as_of_date=datetime.date(2026, 10, 6),
+                transactions_scanned=1,
+                findings=(f_aws,),
+            ),
+            state_path=st_aws,
+        )
+    )
+    ref_cmd = _format_cmd_from_finding(aws_data, aws_data["findings"][0], "refund")  # type: ignore[index]
+    ref_cmd = ref_cmd.replace("<AMOUNT>", "15.00").replace("<YYYY-MM-DD>", "2026-11-01")
+    assert "--merchant-match" not in ref_cmd
+    assert cli.main(shlex.split(ref_cmd)[1:]) == 0
+    capsys.readouterr()
+    assert StateStore.load(st_aws).subscriptions["my-cloud"].merchant_match == "cloud|aws"
+
+    # P1 #2(a): suffixed candidate colliding with existing rule gets counter suffix
+    from spendcomb.triage import _account_currency_suffix
+
+    colliding_slug = f"cloudnet-{_account_currency_suffix('Liabilities:CardA', 'USD')}"
+    rule_coll = SubscriptionRule(
+        slug=colliding_slug,
+        merchant_match="other-vendor",
+        account="Liabilities:CardB",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("9.99"),
+    )
+    slug_a, _, _ = resolve_subscription_slug(
+        account="Liabilities:CardA",
+        currency="USD",
+        merchant_label="cloudnet",
+        rules=[rule_coll],
+        conflicting_bases={"cloudnet"},
+    )
+    assert slug_a != colliding_slug
+    assert slug_a.startswith(colliding_slug + "-")
+
+    # P1 #2(b): same-account/currency rule slug collision & P3 #10 case-insensitive collision
+    rule_acme = SubscriptionRule(
+        slug="Acme-Corp",
+        merchant_match="acme-old",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("10.00"),
+    )
+    slug_acme, pat_acme, matched_acme = resolve_subscription_slug(
+        account="Liabilities:CardA",
+        currency="USD",
+        merchant_label="acme/corp",
+        rules=[rule_acme],
+    )
+    assert matched_acme is None
+    assert slug_acme.lower() != "acme-corp"
+    assert pat_acme == "acme/corp"
+
+    # P1 #2(c): distinct merchants on same (account, currency) collapsing to same base / 'sub'
+    f_p1 = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="t1",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("10.00"),
+        event_date=datetime.date(2026, 10, 5),
+        tx_id="p1",
+        merchant_key="+++",
+    )
+    f_p2 = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="t2",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("10.00"),
+        event_date=datetime.date(2026, 10, 5),
+        tx_id="p2",
+        merchant_key="***",
+    )
+    enriched_p = attach_triage_metadata(
+        [f_p1, f_p2], rules=[], series_list=[], tx_by_id={}, merchant_aliases={}
+    )
+    assert enriched_p[0].subscription_slug != enriched_p[1].subscription_slug
+
+    # P2 #3: exact rule.slug beats prefix regex shadow on non-zombie finding
+    r_prefix = SubscriptionRule(
+        slug="app",
+        merchant_match="app",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("5.00"),
+    )
+    r_exact = SubscriptionRule(
+        slug="app-pro",
+        merchant_match="app-pro",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="annual",
+        expected_amount=Decimal("50.00"),
+    )
+    slug_ex, pat_ex, matched_ex = resolve_subscription_slug(
+        account="Liabilities:CardA",
+        currency="USD",
+        merchant_label="app-pro",
+        rules=[r_prefix, r_exact],
+    )
+    assert slug_ex == "app-pro" and pat_ex is None and matched_ex == r_exact
+
+    # P2 #4 & #5: non-.bean --format beancount, mixed CSV+Beancount, same-root two .bean files
+    bean_dir = tmp_path / "bdir"
+    bean_dir.mkdir()
+    b_main = bean_dir / "main.bean"
+    b_alt = bean_dir / "alt.bean"
+    b_txt = bean_dir / "ledger.txt"
+    b_tpl = (
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-10-01 * "Shop" "One"\n'
+        "  Expenses:Media  15.00 USD\n"
+        "  Liabilities:CardA  -15.00 USD\n"
+    )
+    b_main.write_text(b_tpl, encoding="utf-8")
+    b_alt.write_text(b_tpl, encoding="utf-8")
+    b_txt.write_text(b_tpl, encoding="utf-8")
+    c_mix = tmp_path / "mix.csv"
+    c_mix.write_text("date,payee,amount\n2026-10-01,Cafe,5.00\n", encoding="utf-8")
+
+    for argv, out_name in (
+        (["scan", str(b_txt), "--format", "beancount"], "txt.html"),
+        (["scan", str(c_mix), "--source", str(b_main)], "mix.html"),
+        (["scan", str(b_main), "--source", str(b_alt)], "same_dir.html"),
+    ):
+        hp = tmp_path / out_name
+        assert cli.main([*argv, "--html", str(hp)]) == 0
+        capsys.readouterr()
+        payload = _extract_embedded_json(hp.read_text(encoding="utf-8"))
+        assert "target_path" not in payload
+        assert payload.get("beancount_target_ambiguous") is True
+
+    # P2 #7: --annotate-ledger --write --html validates control chars BEFORE mutating .bean
+    bad_state = tmp_path / "bad\nstate.yaml"
+    orig_b = b_main.read_bytes()
+    assert (
+        cli.main(
+            [
+                "scan",
+                str(b_main),
+                "--state",
+                str(bad_state),
+                "--annotate-ledger",
+                "--write",
+                "--html",
+                str(tmp_path / "never.html"),
+            ]
+        )
+        == 1
+    )
+    capsys.readouterr()
+    assert b_main.read_bytes() == orig_b
+    assert not (tmp_path / "never.html").exists()
+
+    # P2 #8 & P3 #9, #12: JS guards present & script-breakout escaped in new fields
+    rendered = render_html_report(
+        ScanResult(
+            as_of_date=datetime.date(2026, 10, 6),
+            transactions_scanned=1,
+            findings=(
+                Finding(
+                    rule_id="mad_outlier",
+                    severity="high",
+                    title="t",
+                    detail="d",
+                    account="Liabilities:CardA",
+                    currency="USD",
+                    amount=Decimal("0.00"),
+                    event_date=datetime.date(2026, 10, 5),
+                    tx_id="x1",
+                    subscription_slug="</script><img onerror=alert(1)>",
+                ),
+            ),
+        ),
+        target_path=Path("</script>.bean"),
+    )
+    assert "rowHasControlChars" in rendered
+    assert "renderActionCell" in rendered
+    assert 'Actions (" + actionCount + ")' in rendered
+    assert "</script><img onerror=alert(1)>" not in rendered

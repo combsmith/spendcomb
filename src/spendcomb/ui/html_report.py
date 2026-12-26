@@ -248,6 +248,63 @@ _HTML_TEMPLATE = r"""<!doctype html>
     container.appendChild(item);
   }
 
+  const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?$/;
+
+  function rowHasControlChars(f) {
+    const vals = [
+      f.tx_id, f.account, f.currency, f.amount,
+      f.subscription_slug || "", f.merchant_pattern || "",
+      f.cadence || "", f.fingerprint || ""
+    ];
+    return vals.some(function (v) { return v && controlCharRe.test(String(v)); });
+  }
+
+  function renderActionCell(tdCmd, f) {
+    if (!f.tx_id) {
+      tdCmd.appendChild(el("span", "muted", "—"));
+      return;
+    }
+    if (unsafeStatePath) {
+      tdCmd.appendChild(el("span", "muted", "— (state path contains control characters)"));
+      return;
+    }
+    if (unsafeTargetPath) {
+      tdCmd.appendChild(el("span", "muted", "— (target path contains control characters)"));
+      return;
+    }
+    if (rowHasControlChars(f)) {
+      tdCmd.appendChild(el("span", "muted", "— (row value contains control characters)"));
+      return;
+    }
+    const ambiguous = Boolean(data.beancount_target_ambiguous);
+    const hasPositiveAmount = positiveDecRe.test(String(f.amount || ""));
+    const actionCount = ambiguous ? 3 : (hasPositiveAmount ? 5 : 4);
+    const details = el("details", "cmd-details");
+    details.appendChild(el("summary", "", "Actions (" + actionCount + ")"));
+    const list = el("div", "cmd-list");
+    appendCommandItem(list, "Legit", buildVerdictCmd(f, "legit"));
+    if (ambiguous) {
+      list.appendChild(
+        el(
+          "span",
+          "muted",
+          "Cancel / Refund: ambiguous or non-.bean target — pass --target by hand."
+        )
+      );
+    } else if (hasPositiveAmount) {
+      appendCommandItem(list, "Cancel", buildVerdictCmd(f, "cancel"));
+    } else {
+      list.appendChild(el("span", "muted", "Cancel: requires positive charge amount."));
+    }
+    appendCommandItem(list, "Fraud", buildVerdictCmd(f, "fraud"));
+    appendCommandItem(list, "Ignore", buildVerdictCmd(f, "ignore"));
+    if (!ambiguous) {
+      appendCommandItem(list, "Refund Set", buildRefundCmd(f));
+    }
+    details.appendChild(list);
+    tdCmd.appendChild(details);
+  }
+
   function renderFindings() {
     const tbody = document.getElementById("findings-body");
     tbody.replaceChildren();
@@ -280,40 +337,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       tr.appendChild(el("td", "", f.amount + " " + f.currency));
       tr.appendChild(el("td", "", f.detail));
       const tdCmd = el("td");
-      if (f.tx_id && unsafeStatePath) {
-        tdCmd.appendChild(
-          el("span", "muted", "— (state path contains control characters)")
-        );
-      } else if (f.tx_id && unsafeTargetPath) {
-        tdCmd.appendChild(
-          el("span", "muted", "— (target path contains control characters)")
-        );
-      } else if (f.tx_id) {
-        const details = el("details", "cmd-details");
-        details.appendChild(el("summary", "", "Actions (5)"));
-        const list = el("div", "cmd-list");
-        appendCommandItem(list, "Legit", buildVerdictCmd(f, "legit"));
-        if (data.beancount_target_ambiguous) {
-          list.appendChild(
-            el(
-              "span",
-              "muted",
-              "Cancel / Refund: multiple Beancount ledgers scanned — pass --target by hand."
-            )
-          );
-        } else {
-          appendCommandItem(list, "Cancel", buildVerdictCmd(f, "cancel"));
-        }
-        appendCommandItem(list, "Fraud", buildVerdictCmd(f, "fraud"));
-        appendCommandItem(list, "Ignore", buildVerdictCmd(f, "ignore"));
-        if (!data.beancount_target_ambiguous) {
-          appendCommandItem(list, "Refund Set", buildRefundCmd(f));
-        }
-        details.appendChild(list);
-        tdCmd.appendChild(details);
-      } else {
-        tdCmd.appendChild(el("span", "muted", "—"));
-      }
+      renderActionCell(tdCmd, f);
       tr.appendChild(tdCmd);
       tbody.appendChild(tr);
     });
@@ -414,14 +438,10 @@ def scan_result_to_dict(
     }
 
 
-def render_html_report(
-    result: ScanResult,
-    *,
-    state_path: Path | None = None,
-    target_path: Path | None = None,
-    beancount_target_ambiguous: bool = False,
-) -> str:
-    """Render a standalone read-only HTML report string for result."""
+def validate_html_command_paths(
+    *, state_path: Path | None = None, target_path: Path | None = None
+) -> None:
+    """Reject control characters in paths interpolated into HTML shell commands."""
     if state_path is not None and _CONTROL_CHAR_RE.search(str(state_path)):
         raise ConfigurationError(
             "state_path contains control characters and cannot be safely rendered in shell commands"
@@ -430,6 +450,17 @@ def render_html_report(
         raise ConfigurationError(
             "target_path contains control characters; cannot render safely in shell commands"
         )
+
+
+def render_html_report(
+    result: ScanResult,
+    *,
+    state_path: Path | None = None,
+    target_path: Path | None = None,
+    beancount_target_ambiguous: bool = False,
+) -> str:
+    """Render a standalone read-only HTML report string for result."""
+    validate_html_command_paths(state_path=state_path, target_path=target_path)
     payload = scan_result_to_dict(result, state_path=state_path)
     if target_path is not None and not beancount_target_ambiguous:
         payload["target_path"] = str(target_path)

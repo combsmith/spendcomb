@@ -55,7 +55,12 @@ from spendcomb.state import (
     relative_state_label,
     tx_fingerprint,
 )
-from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict, write_html_report
+from spendcomb.ui.html_report import (
+    DISCLAIMER,
+    scan_result_to_dict,
+    validate_html_command_paths,
+    write_html_report,
+)
 
 if TYPE_CHECKING:
     from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
@@ -486,7 +491,7 @@ def _format_annotate_summary(batch_res: BatchAnnotateResult, *, write: bool, rem
     return ", ".join(parts) + suffix + "\n"
 
 
-def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
+def _run_scan_and_annotate(args: argparse.Namespace) -> tuple[ScanResult, Path]:
     from spendcomb.adapters.beancount_adapter import (
         BeancountAdapter,
         _entry_to_transactions,
@@ -498,6 +503,9 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
 
     cfg, state_path = _resolve_scan_config(args)
     resolved_target = _validate_annotate_target(args, cfg)
+    if args.html is not None:
+        html_target = resolved_target if is_beancount_target(resolved_target, "auto") else None
+        validate_html_command_paths(state_path=state_path, target_path=html_target)
     ledger_root = resolved_target.parent
     adapter = BeancountAdapter(
         resolved_target,
@@ -562,7 +570,7 @@ def _run_scan_and_annotate(args: argparse.Namespace) -> ScanResult:
             post_commit=_after_bean_commit if args.write else None,
         )
     sys.stderr.write(_format_annotate_summary(batch_res, write=args.write, remapped=remapped))
-    return result
+    return result, resolved_target
 
 
 def _collect_cli_sources(args: argparse.Namespace) -> list[tuple[Path | str, str]]:
@@ -623,10 +631,31 @@ def _load_sandbox_result(
     return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
 
 
-def _load_scan_result_with_targets(args: argparse.Namespace) -> tuple[ScanResult, list[Path]]:
+def _resolve_html_beancount_target(
+    source_specs: Sequence[tuple[Path | str, str]],
+) -> tuple[Path | None, bool]:
+    bean_files = [
+        item
+        for item, raw_fmt in source_specs
+        if isinstance(item, Path) and is_beancount_target(item, raw_fmt)
+    ]
+    if not bean_files:
+        return None, False
+    unique_resolved = {p.resolve() for p in bean_files}
+    if len(unique_resolved) > 1 or len(bean_files) != len(source_specs):
+        return None, True
+    target = bean_files[0]
+    if not is_beancount_target(target, "auto"):
+        return None, True
+    return target, False
+
+
+def _load_scan_result_with_targets(
+    args: argparse.Namespace,
+) -> tuple[ScanResult, Path | None, bool]:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
-        return _load_sandbox_result(args, cfg, state_path), []
+        return _load_sandbox_result(args, cfg, state_path), None, False
     source_specs = _collect_cli_sources(args)
     if not source_specs:
         raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")
@@ -642,9 +671,9 @@ def _load_scan_result_with_targets(args: argparse.Namespace) -> tuple[ScanResult
             f"across {len(source_specs)} sources.\n"
         )
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    bean_targets = _unique_beancount_targets(source_specs)
-    for bean_target in bean_targets:
+    for bean_target in _unique_beancount_targets(source_specs):
         store = _merge_beancount_store(store, bean_target, state_path)
+    html_target, target_ambiguous = _resolve_html_beancount_target(source_specs)
     return (
         run_scan(
             txs,
@@ -653,12 +682,13 @@ def _load_scan_result_with_targets(args: argparse.Namespace) -> tuple[ScanResult
             as_of_date=_parse_optional_iso(args.as_of),
             removed_ids=removed_ids,
         ),
-        bean_targets,
+        html_target,
+        target_ambiguous,
     )
 
 
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
-    result, _ = _load_scan_result_with_targets(args)
+    result, _, _ = _load_scan_result_with_targets(args)
     return result
 
 
@@ -1059,7 +1089,8 @@ def _emit_scan_command(
     args: argparse.Namespace,
     result: ScanResult,
     *,
-    beancount_targets: Sequence[Path] = (),
+    html_target_path: Path | None = None,
+    beancount_target_ambiguous: bool = False,
     notify_prepared: tuple[
         list[tuple[str, NotifierConfig]],
         Path | None,
@@ -1073,14 +1104,12 @@ def _emit_scan_command(
     findings = _filter_findings(args, result)
     filtered_result = replace(result, findings=tuple(findings))
     if args.html is not None:
-        html_target = beancount_targets[0] if len(beancount_targets) == 1 else None
-        ambiguous = len(beancount_targets) > 1
         write_html_report(
             filtered_result,
             _sanitize_cli_path(args.html),
             state_path=state_path,
-            target_path=html_target,
-            beancount_target_ambiguous=ambiguous,
+            target_path=html_target_path,
+            beancount_target_ambiguous=beancount_target_ambiguous,
         )
     if args.as_json:
         payload = scan_result_to_dict(filtered_result, state_path=state_path)
@@ -1323,22 +1352,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_verdict(args)
         if args.command == "refund":
             return _handle_refund(args)
-        bean_targets: list[Path] = []
+        html_target: Path | None = None
+        target_ambiguous = False
         if args.command == "scan" and getattr(args, "annotate_ledger", False):
             notify_prepared = _prepare_notifications(args)
-            result = _run_scan_and_annotate(args)
-            pos = list(getattr(args, "targets", ()))
-            if len(pos) == 1:
-                bean_targets = [_sanitize_cli_path(pos[0])]
+            result, ann_target = _run_scan_and_annotate(args)
+            if is_beancount_target(ann_target, "auto"):
+                html_target = ann_target
+            else:
+                target_ambiguous = True
         elif args.command == "scan" and getattr(args, "write", False):
             raise ConfigurationError("--write on scan requires --annotate-ledger")
         else:
             notify_prepared = _prepare_notifications(args)
-            result, bean_targets = _load_scan_result_with_targets(args)
+            result, html_target, target_ambiguous = _load_scan_result_with_targets(args)
         return _emit_scan_command(
             args,
             result,
-            beancount_targets=bean_targets,
+            html_target_path=html_target,
+            beancount_target_ambiguous=target_ambiguous,
             notify_prepared=notify_prepared,
         )
     except (
