@@ -2614,3 +2614,17 @@ def test_pr98_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixt
     assert "renderActionCell" in rendered
     assert 'Actions (" + actionCount + ")' in rendered
     assert "</script><img onerror=alert(1)>" not in rendered
+
+
+def test_verdict_import_source_without_source_format_autodetects(tmp_path: Path) -> None:
+    import argparse
+
+    src = tmp_path / "extra.csv"
+    src.write_text("date,amount\n", encoding="utf-8")
+    tgt = tmp_path / "t.csv"
+    tgt.write_text("date,amount\n", encoding="utf-8")
+    ns = argparse.Namespace(
+        target=str(tgt), sources=[str(src)], source_formats=[], fmt="csv"
+    )
+    specs, _ = cli._resolve_import_sources(ns)
+    assert [fmt for _, fmt in specs] == ["csv", "auto"]

@@ -1341,7 +1341,7 @@ def _resolve_import_sources(
     for idx, raw in enumerate(extra_sources):
         stripped = raw.strip()
         item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw)
-        fmt_val = extra_formats[idx] if extra_formats else args.fmt
+        fmt_val = extra_formats[idx] if extra_formats else "auto"
         if fmt_val == "beancount" or (
             isinstance(item, Path) and is_beancount_target(item, fmt_val)
         ):
