@@ -61,7 +61,13 @@ spendcomb verify-refunds path/to/main.bean --state state.yaml
 spendcomb verdict set --write --config spendcomb.yaml --state state.yaml --target path/to/main.bean -- "<tx_id>" fraud
 spendcomb refund set --write --state state.yaml --target path/to/main.bean streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD
 spendcomb refund clear --write --state state.yaml --target path/to/main.bean streamco --cleared-at 2026-11-20
+
+# Batch-annotate Beancount findings in 2 uncached loads (recommend --lookback-days 90 --active-only)
+spendcomb scan path/to/main.bean --lookback-days 90 --active-only --annotate-ledger
+spendcomb scan path/to/main.bean --lookback-days 90 --active-only --annotate-ledger --write
 ```
+
+`scan --annotate-ledger` is a read-only dry-run (1 uncached load) without `--write` and commits atomically across all touched `.bean` files (2 uncached loads) with `--write`, printing the summary to `stderr` so `--json` stdout stays valid JSON. For each finding's transaction, SpendComb writes `spendcomb_status: "flagged"`, `anomaly_rule`, `anomaly_detail`, and optional finite `anomaly_score` while keeping `*` and tags untouched by default (`flag_transactions: false`). With `flag_transactions: true` in `spendcomb.yaml`, `#anomaly` and `!` are also added alongside `spendcomb_tagged: "anomaly"` and `spendcomb_flagged: "true"` provenance keys. Saved `bc-<hash>` verdict IDs in `--state` are remapped automatically when inserted metadata lines shift line numbers. Recommend `--lookback-days 90 --active-only` on multi-year ledgers to keep the batch concise.
 
 Built-in `--csv-preset` values: `chase`, `amex`, `capital-one`, `ing-de`, `sparkasse-camt`, or `auto` (plus custom entries under `csv_profiles:` in `spendcomb.yaml`). Alternatively, `--csv-rules <path>` reads a safe 6-directive subset of an hledger `.csv.rules` file (`skip`, `fields`, `date-format`, `decimal-mark`, `separator`, `currency` as a 3-letter ISO code); any unsupported line (`include`, `source`, `if`, field assignments, indented blocks, numbered posting fields like `amount2`/`currency1`) fails closed listing every offending line, and no external files or commands are ever touched. If `>= 5` CSV rows and `> 80%` parse as credits, SpendComb prints a single sign-inversion warning to stderr without changing amounts or exit codes. Notes: `card_suffix` maps to `"Card Ending <suffix>"` (use `account_aliases` to distinguish matching suffixes across issuers), `amount_sign` applies only to single-column `amount` exports (not `debit`/`credit` presets), and `thousands_separator: " "`/`"\u00a0"` tolerates both ASCII space and NBSP grouping.
 

@@ -211,6 +211,16 @@ def _fuzzy_match_pending(
     return out_pending, out_posted, ambiguities, fuzzy_count
 
 
+def tx_sort_key(tx: Transaction) -> tuple[datetime.date, str, str, int, str, int, str]:
+    """Stable annotation-independent ordering favoring monotonic file:line over tx_id."""
+    refs = dict(tx.external_refs)
+    src_file = refs.get("source_file")
+    src_line = refs.get("source_line")
+    if src_file and src_line and src_line.isdigit():
+        return (tx.posted_date, tx.account, tx.currency, 0, src_file, int(src_line), "")
+    return (tx.posted_date, tx.account, tx.currency, 1, "", 0, tx.tx_id)
+
+
 def reconcile_transactions(
     transactions: Sequence[Transaction],
     *,
@@ -240,7 +250,7 @@ def reconcile_transactions(
     )
     combined = sorted(
         (*posted, *pending),
-        key=lambda t: (t.posted_date, t.account, t.currency, t.tx_id),
+        key=tx_sort_key,
     )
     return ReconciliationResult(
         transactions=tuple(combined),

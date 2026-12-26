@@ -8,7 +8,7 @@ from decimal import ROUND_HALF_UP, Decimal
 from statistics import median
 
 from spendcomb.models import CadenceType, SubscriptionSeries, Transaction
-from spendcomb.normalize import normalize_merchant
+from spendcomb.normalize import normalize_merchant, tx_sort_key
 
 _CADENCE_WINDOWS: tuple[tuple[CadenceType, int, int, Decimal, int], ...] = (
     ("weekly", 5, 9, Decimal("52"), 4),
@@ -58,7 +58,7 @@ def _group_debits(
         mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
         groups.setdefault((tx.account, tx.currency, mkey), []).append(tx)
     for tx_list in groups.values():
-        tx_list.sort(key=lambda t: (t.posted_date, t.tx_id))
+        tx_list.sort(key=tx_sort_key)
     return groups
 
 

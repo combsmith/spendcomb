@@ -48,6 +48,9 @@ spendcomb verdict set --write --config spendcomb.yaml --state state.yaml --targe
 # Track or clear an expected refund (pass --target path/to/main.bean to update subscriptions.bean directly)
 spendcomb refund set --write --state state.yaml --target path/to/main.bean streamco --expected-amount 18.99 --due-by 2026-12-01 --account Liabilities:Card --currency USD --cadence monthly
 spendcomb refund clear --write --state state.yaml --target path/to/main.bean streamco --cleared-at 2026-11-20
+
+# Batch-annotate Beancount findings (dry-run without --write; recommend --lookback-days 90 --active-only)
+spendcomb scan path/to/main.bean --lookback-days 90 --active-only --annotate-ledger --write --state state.yaml
 ```
 
 ## Optional Fava & MCP Surfaces

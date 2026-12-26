@@ -1109,3 +1109,18 @@ def test_run_scan_as_of_cutoff_and_active_only_weekly_duplicates() -> None:
         f.rule_id == "duplicate_charge" and f.merchant_key == "mealbox" for f in res.findings
     )
     assert res.transactions_scanned == 6
+
+
+def test_duplicate_charge_tie_break_ignores_tx_id_order() -> None:
+    from spendcomb.detectors import detect_duplicate_charges
+
+    day = datetime.date(2026, 12, 1)
+
+    def _mk(tx_id: str) -> Transaction:
+        return Transaction(tx_id, day, "Liabilities:A", "Shop8", "x", Decimal("35.00"), "USD")
+
+    first = detect_duplicate_charges([_mk("bc:main:4"), _mk("bc:main:7")], [])
+    shifted = detect_duplicate_charges([_mk("bc:main:10"), _mk("bc:main:7")], [])
+    assert [f.tx_id for f in first] == ["bc:main:7"]
+    # Ledger order (not ID order) decides: the second directive stays flagged.
+    assert [f.tx_id for f in shifted] == ["bc:main:7"]
