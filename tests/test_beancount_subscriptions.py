@@ -161,6 +161,26 @@ def test_generated_file_never_parsed_even_when_both_included(tmp_path: Path) -> 
     with pytest.raises(UnsafeEndpointError, match="symlink"):
         load_user_subscription_directives(sym_dir)
 
+    # Hard link from subscriptions.bean -> spendcomb-detected.bean is blocked
+    hl_dir = tmp_path / "hl"
+    hl_dir.mkdir()
+    hl_det = hl_dir / "spendcomb-detected.bean"
+    hl_det.write_text("; gen\n", encoding="utf-8")
+    import os
+
+    os.link(hl_det, hl_dir / "subscriptions.bean")
+    with pytest.raises(ConfigurationError, match="hard link"):
+        load_user_subscription_directives(hl_dir)
+
+    # Case variant and dot/empty filenames refused; missing ledger_root returns []
+    for gen_name in ("SPENDCOMB-DETECTED.BEAN",):
+        with pytest.raises(ConfigurationError, match="spendcomb-detected.bean"):
+            parse_subscriptions_bean(tmp_path, filename=gen_name)
+    for bad_name in ("", ".", "./spendcomb-detected.bean"):
+        with pytest.raises(UnsafeEndpointError):
+            parse_subscriptions_bean(tmp_path, filename=bad_name)
+    assert parse_subscriptions_bean(tmp_path / "does_not_exist") == []
+
 
 @pytest.mark.parametrize(
     ("body", "err_match"),
@@ -271,6 +291,91 @@ def test_generated_file_never_parsed_even_when_both_included(tmp_path: Path) -> 
             '  status: "paused"\n',
             r"subscriptions\.bean:1.*status",
         ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "nanref" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  expected_refund: "NaN USD"\n'
+            "  refund_due_by: 2026-12-15\n",
+            r"subscriptions\.bean:1.*finite",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "infref" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  expected_refund: "Infinity USD"\n'
+            "  refund_due_by: 2026-12-15\n",
+            r"subscriptions\.bean:1.*finite",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "hugeref" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  expected_refund: "1E+1000000 USD"\n'
+            "  refund_due_by: 2026-12-15\n",
+            r"subscriptions\.bean:1.*exponent",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "negref" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            "  expected_refund: -2.00 USD\n"
+            "  refund_due_by: 2026-12-15\n",
+            r"subscriptions\.bean:1.*> 0",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "qcur" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  expected_refund: "2.00 EUR"\n'
+            "  refund_due_by: 2026-12-15\n",
+            r"subscriptions\.bean:1.*currency EUR does not match.*USD",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "baddue" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            "  expected_refund: 2.00 USD\n"
+            '  refund_due_by: "2026-13-01"\n',
+            r"subscriptions\.bean:1.*refund_due_by",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "badclr" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  refund_cleared_at: "not-a-date"\n',
+            r"subscriptions\.bean:1.*refund_cleared_at",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "badreq" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  refund_requested_at: "2026-02-29"\n',
+            r"subscriptions\.bean:1.*refund_requested_at",
+        ),
+        (
+            "\n\n; comment\n\n"
+            '2026-12-01 custom "spendcomb-subscription" "crossdup" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '2026-12-02 custom "subscription" "crossdup" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n',
+            r"subscriptions\.bean:8.*duplicate subscription slug 'crossdup'",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "nlre" 5.00 USD\n'
+            '  account: "Liabilities:CardA"\n'
+            '  cadence: "monthly"\n'
+            '  merchant_match: "foo\nbar"\n',
+            r"subscriptions\.bean:1.*merchant_match",
+        ),
+        (
+            '2026-12-01 custom "spendcomb-subscription" "nlacct" 5.00 USD\n'
+            '  account: "Liabilities:CardA\n"\n'
+            '  cadence: "monthly"\n',
+            r"subscriptions\.bean:1.*account",
+        ),
     ],
 )
 def test_validation_errors_raise_configuration_error_with_file_and_line(
@@ -332,57 +437,86 @@ def test_write_detected_formats_scientific_decimal(tmp_path: Path) -> None:
     assert "100 USD" in text
     assert "1E+2" not in text
 
+    out_tz = adapter.write_subscriptions_bean(
+        [
+            SubscriptionSeries(
+                merchant_key="tz-plan",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                median_amount=Decimal("14.990"),
+                latest_amount=Decimal("14.990"),
+                trailing_12m_total=Decimal("179.880"),
+                annualized_run_rate=Decimal("179.880"),
+                last_date=datetime.date(2026, 12, 5),
+                charge_count=12,
+            )
+        ]
+    )
+    tz_text = out_tz.read_text(encoding="utf-8")
+    assert "14.990 USD" in tz_text
+    assert 'annualized_run_rate: "179.880 USD"' in tz_text
+
 
 def test_extra_validation_and_encoding_edge_cases(tmp_path: Path) -> None:
-    # Non-UTF-8 bytes fail closed
+    # Non-UTF-8 bytes and raw NUL bytes fail closed
     (tmp_path / "subscriptions.bean").write_bytes(b"\xff\xfe; invalid\n")
     with pytest.raises(ConfigurationError, match="Non-UTF-8"):
+        parse_subscriptions_bean(tmp_path)
+    (tmp_path / "subscriptions.bean").write_bytes(b"; bad\x00byte\n")
+    with pytest.raises(ConfigurationError, match="NUL byte"):
         parse_subscriptions_bean(tmp_path)
 
     # Extra edge cases: wrong arity, bad quoted refund, non-date canceled_at, empty slug
     for body, pattern in (
-        ('2026-12-01 custom "spendcomb-subscription" "only-one"\n', r"exactly 2 values"),
+        ('2026-12-01 custom "spendcomb-subscription" "only-one"\n', r"subscriptions\.bean:1.*2"),
         (
             '2026-12-01 custom "spendcomb-subscription" "   " 5.00 USD\n'
             '  account: "Liabilities:CardA"\n  cadence: "monthly"\n',
-            r"slug",
+            r"subscriptions\.bean:1.*slug",
         ),
         (
             '2026-12-01 custom "spendcomb-subscription" "badref2" 5.00 USD\n'
             '  account: "Liabilities:CardA"\n  cadence: "monthly"\n'
             '  expected_refund: "1 2 3"\n  refund_due_by: 2026-12-15\n',
-            r"expected_refund",
+            r"subscriptions\.bean:1.*expected_refund",
         ),
         (
             '2026-12-01 custom "spendcomb-subscription" "badref3" 5.00 USD\n'
             '  account: "Liabilities:CardA"\n  cadence: "monthly"\n'
             "  expected_refund: TRUE\n  refund_due_by: 2026-12-15\n",
-            r"expected_refund",
+            r"subscriptions\.bean:1.*expected_refund",
         ),
         (
             '2026-12-01 custom "spendcomb-subscription" "baddt" 5.00 USD\n'
             '  account: "Liabilities:CardA"\n  cadence: "monthly"\n'
             "  canceled_at: 123\n",
-            r"canceled_at",
+            r"subscriptions\.bean:1.*canceled_at",
         ),
         (
             '2026-12-01 custom "spendcomb-subscription" "badstr" 5.00 USD\n'
             '  account: "Liabilities:CardA"\n  cadence: 42\n',
-            r"cadence",
+            r"subscriptions\.bean:1.*cadence",
         ),
         (
             '2026-12-01 custom "spendcomb-subscription" "badre2" 5.00 USD\n'
             '  account: "Liabilities:CardA"\n  cadence: "monthly"\n'
             '  merchant_match: "   "\n',
-            r"merchant_match",
+            r"subscriptions\.bean:1.*merchant_match",
         ),
     ):
         _write_subs(tmp_path, body)
         with pytest.raises(ConfigurationError, match=pattern):
             parse_subscriptions_bean(tmp_path)
 
-    # Unrelated custom directive type is ignored
-    _write_subs(tmp_path, '2026-12-01 custom "budget" "food" 500.00 USD\n')
+    # Unrelated custom directive type and foreign numeric cadence are ignored
+    _write_subs(
+        tmp_path,
+        '2026-12-01 custom "budget" "food" 500.00 USD\n'
+        '2026-12-01 custom "subscription" "other-days" 10.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        "  cadence: 30\n",
+    )
     assert parse_subscriptions_bean(tmp_path) == []
 
     # Invalid format_subscription_directive inputs raise ConfigurationError
@@ -403,6 +537,9 @@ def test_extra_validation_and_encoding_edge_cases(tmp_path: Path) -> None:
         (replace(base, status="paused"), "status"),  # type: ignore[arg-type]
         (replace(base, merchant_match="  "), "merchant_match"),
         (replace(base, merchant_match="[bad"), "merchant_match"),
+        (replace(base, merchant_match="foo\nbar"), "merchant_match"),
+        (replace(base, merchant_match="foo\rbar"), "merchant_match"),
+        (replace(base, merchant_match="foo\x00bar"), "merchant_match"),
         (replace(base, account="  "), "account"),
         (replace(base, currency="123"), "currency"),
     ):
@@ -422,11 +559,14 @@ _SAFE_SLUG = st.text(
     min_size=1,
     max_size=24,
 ).filter(lambda s: bool(s.strip()) and "\r" not in s and "\n" not in s and "\x00" not in s)
-_POSITIVE_DECIMALS = st.builds(
-    lambda whole, frac: Decimal(f"{whole}.{frac}"),
-    whole=st.integers(min_value=0, max_value=9999),
-    frac=st.text(alphabet="0123456789", min_size=1, max_size=4),
-).filter(lambda d: d > Decimal("0"))
+_POSITIVE_DECIMALS = st.one_of(
+    st.integers(min_value=1, max_value=999999).map(Decimal),
+    st.builds(
+        lambda whole, frac: Decimal(f"{whole}.{frac}"),
+        whole=st.integers(min_value=0, max_value=999999),
+        frac=st.text(alphabet="0123456789", min_size=1, max_size=6),
+    ).filter(lambda d: d > Decimal("0")),
+)
 
 
 @st.composite

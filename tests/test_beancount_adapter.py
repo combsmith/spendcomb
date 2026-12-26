@@ -174,8 +174,9 @@ def test_confine_path_blocks_escape_and_write_subscriptions_bean(tmp_path: Path)
     for forbidden in ("subscriptions.bean", "SUBSCRIPTIONS.BEAN"):
         with pytest.raises(ConfigurationError, match="user-owned"):
             adapter.write_subscriptions_bean([], output_name=forbidden)
-    with pytest.raises(UnsafeEndpointError):
-        adapter.write_subscriptions_bean([], output_name="./subscriptions.bean")
+    for bad_name in ("./subscriptions.bean", "", "."):
+        with pytest.raises(UnsafeEndpointError):
+            adapter.write_subscriptions_bean([], output_name=bad_name)
     assert user_subs.read_text(encoding="utf-8") == user_orig
 
 

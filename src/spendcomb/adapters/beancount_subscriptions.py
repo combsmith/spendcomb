@@ -77,12 +77,31 @@ def _import_beancount_parser() -> tuple[Any, Any, Any]:
 def _validate_filename(filename: str) -> None:
     if (
         not filename
+        or filename in (".", "..")
         or "/" in filename
         or "\\" in filename
         or ".." in filename
         or "\x00" in filename
     ):
         raise UnsafeEndpointError(f"Invalid subscriptions filename: {filename!r}")
+
+
+def _stat_no_follow(pdir: PinnedDir, name: str) -> os.stat_result:
+    if pdir.fd is not None:
+        return os.stat(name, dir_fd=pdir.fd, follow_symlinks=False)
+    return os.lstat(pdir._target(name))
+
+
+def _ensure_not_generated_hardlink(pdir: PinnedDir, target_name: str, st: os.stat_result) -> None:
+    try:
+        gen_st = _stat_no_follow(pdir, GENERATED_SUBSCRIPTIONS_FILENAME)
+    except FileNotFoundError:
+        return
+    if (gen_st.st_dev, gen_st.st_ino) == (st.st_dev, st.st_ino):
+        raise ConfigurationError(
+            f"Refusing hard link to generated file {GENERATED_SUBSCRIPTIONS_FILENAME}: "
+            f"{target_name}"
+        )
 
 
 def _read_subscriptions_bytes(ledger_root: Path, filename: str) -> tuple[Path, str, bytes] | None:
@@ -93,25 +112,31 @@ def _read_subscriptions_bytes(ledger_root: Path, filename: str) -> tuple[Path, s
             f"Refusing to read generated file {GENERATED_SUBSCRIPTIONS_FILENAME} "
             "as user-owned subscription rules."
         )
-    with PinnedDir(target.parent) as pdir:
+    try:
+        pdir_ctx = PinnedDir(target.parent)
+        pdir = pdir_ctx.__enter__()
+    except FileNotFoundError:
+        return None
+    try:
         try:
-            st = (
-                os.stat(target.name, dir_fd=pdir.fd, follow_symlinks=False)
-                if pdir.fd is not None
-                else os.lstat(pdir._target(target.name))
-            )
+            st = _stat_no_follow(pdir, target.name)
         except FileNotFoundError:
             return None
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise ConfigurationError(
                 f"Refusing symlink or non-regular subscriptions file: {target.name}"
             )
+        _ensure_not_generated_hardlink(pdir, target.name, st)
         try:
             raw = pdir.open_bytes(target.name)
         except (OSError, InputLimitError) as exc:
             raise ConfigurationError(
                 f"Unable to read subscriptions file {target.name}: {exc}"
             ) from exc
+    finally:
+        pdir_ctx.__exit__(None, None, None)
+    if b"\x00" in raw:
+        raise ConfigurationError(f"NUL byte in subscriptions file {target.name}")
     try:
         raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -128,6 +153,8 @@ def _validate_positive_decimal(raw: Any, *, field_name: str, loc: str) -> Decima
         raise ConfigurationError(f"{loc}: {field_name} must be finite, got {raw!r}")
     if raw <= Decimal("0"):
         raise ConfigurationError(f"{loc}: {field_name} must be > 0, got {raw}")
+    if abs(raw.adjusted()) > 28:
+        raise ConfigurationError(f"{loc}: {field_name} exponent out of range, got {raw}")
     return raw
 
 
@@ -228,6 +255,8 @@ def _parse_required_string(meta: Mapping[str, Any], key: str, *, loc: str) -> st
     raw = meta[key]
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigurationError(f"{loc}: metadata field {key!r} must be a non-empty string")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ConfigurationError(f"{loc}: invalid {key} value {raw!r}")
     return raw.strip()
 
 
@@ -252,6 +281,10 @@ def _parse_merchant_match(meta: Mapping[str, Any], slug: str, *, loc: str) -> st
     raw = meta["merchant_match"]
     if not isinstance(raw, str) or not raw.strip():
         raise ConfigurationError(f"{loc}: merchant_match must be a non-empty regex string")
+    if any(ch in raw for ch in ("\r", "\n", "\x00")):
+        raise ConfigurationError(
+            f"{loc}: merchant_match must not contain control characters or line breaks: {raw!r}"
+        )
     try:
         re.compile(raw, re.IGNORECASE)
     except re.error as exc:
@@ -277,7 +310,7 @@ def _matches_foreign_shape(entry: Any, bc_amount: Any) -> bool:
     if not isinstance(price_val, bc_amount.Amount):
         return False
     meta = entry.meta or {}
-    return "account" in meta and "cadence" in meta
+    return isinstance(meta.get("account"), str) and isinstance(meta.get("cadence"), str)
 
 
 def _parse_single_directive(
@@ -305,10 +338,8 @@ def _parse_single_directive(
     expected_amount = _validate_positive_decimal(
         raw_price.number, field_name="expected_amount", loc=loc
     )
-    currency = _parse_currency_token(raw_price.currency, field_name="currency", loc=loc)
+    currency = _parse_currency_token(raw_price.currency, field_name="expected_amount", loc=loc)
     account = _parse_required_string(meta, "account", loc=loc)
-    if any(ch in account for ch in ("\r", "\n", "\x00")):
-        raise ConfigurationError(f"{loc}: invalid account value {account!r}")
     cadence_raw = _parse_required_string(meta, "cadence", loc=loc)
     cadence = cast(
         CadenceType,
@@ -418,60 +449,87 @@ def load_user_subscription_directives(ledger_root: Path) -> list[ParsedSubscript
     return parse_subscriptions_bean(ledger_root, filename=USER_SUBSCRIPTIONS_FILENAME)
 
 
-def format_subscription_directive(
+def _reject_control_chars(value: str, field_name: str) -> str:
+    if not value.strip() or any(ch in value for ch in ("\r", "\n", "\x00")):
+        raise ConfigurationError(f"Invalid {field_name}: {value!r}")
+    return value
+
+
+def _validate_rule_for_format(
     rule: SubscriptionRule,
-    *,
     directive_date: datetime.date,
-) -> str:
-    """Format a SubscriptionRule as a deterministic custom spendcomb-subscription directive."""
+) -> tuple[str, str, str]:
     if isinstance(directive_date, (datetime.datetime, bool)) or not isinstance(
         directive_date, datetime.date
     ):
         raise ConfigurationError(
             f"directive_date must be a datetime.date, got {type(directive_date).__name__}"
         )
-    if not rule.slug.strip() or any(ch in rule.slug for ch in ("\r", "\n", "\x00")):
-        raise ConfigurationError(f"Invalid subscription slug: {rule.slug!r}")
+    _reject_control_chars(rule.slug, "subscription slug")
     if rule.cadence not in _VALID_CADENCES:
         raise ConfigurationError(f"Unknown cadence: {rule.cadence!r}")
     if rule.status not in _VALID_STATUSES:
         raise ConfigurationError(f"Unknown status: {rule.status!r}")
-    if not rule.merchant_match.strip():
-        raise ConfigurationError("merchant_match must be a non-empty regex string")
+    _reject_control_chars(rule.merchant_match, "merchant_match regex")
     try:
         re.compile(rule.merchant_match, re.IGNORECASE)
     except re.error as exc:
         raise ConfigurationError(
             f"Invalid merchant_match regex {rule.merchant_match!r}: {exc}"
         ) from exc
-    if not rule.account.strip() or any(ch in rule.account for ch in ("\r", "\n", "\x00")):
-        raise ConfigurationError(f"Invalid account value: {rule.account!r}")
-    acct = rule.account.strip()
+    acct = _reject_control_chars(rule.account, "account value").strip()
     try:
         dt = validate_iso_date(directive_date.isoformat())
         cur = validate_currency(rule.currency)
     except ValueError as exc:
         raise ConfigurationError(str(exc)) from exc
-    amt_str = format(rule.expected_amount, "f")
+    return dt, cur, acct
+
+
+def format_subscription_directive(
+    rule: SubscriptionRule,
+    *,
+    directive_date: datetime.date,
+) -> str:
+    """Format a SubscriptionRule as a deterministic custom spendcomb-subscription directive."""
+    dt, cur, acct = _validate_rule_for_format(rule, directive_date)
     lines = [
-        f'{dt} custom "{_CUSTOM_OWNED}" {quote_beancount_string(rule.slug)} {amt_str} {cur}\n',
+        f'{dt} custom "{_CUSTOM_OWNED}" {quote_beancount_string(rule.slug)} '
+        f"{format(rule.expected_amount, 'f')} {cur}\n",
         f"  account: {quote_beancount_string(acct)}\n",
         f"  cadence: {quote_beancount_string(rule.cadence)}\n",
         f"  merchant_match: {quote_beancount_string(rule.merchant_match)}\n",
         f"  status: {quote_beancount_string(rule.status)}\n",
     ]
-    if rule.canceled_at is not None:
-        lines.append(f"  canceled_at: {validate_iso_date(rule.canceled_at.isoformat())}\n")
-    if rule.expected_refund is not None:
-        lines.append(f"  expected_refund: {format(rule.expected_refund, 'f')} {cur}\n")
-    if rule.refund_due_by is not None:
-        lines.append(f"  refund_due_by: {validate_iso_date(rule.refund_due_by.isoformat())}\n")
-    if rule.refund_cleared_at is not None:
-        lines.append(
-            f"  refund_cleared_at: {validate_iso_date(rule.refund_cleared_at.isoformat())}\n"
-        )
-    if rule.refund_requested_at is not None:
-        lines.append(
-            f"  refund_requested_at: {validate_iso_date(rule.refund_requested_at.isoformat())}\n"
-        )
+    optional_pairs: tuple[tuple[str, str | None], ...] = (
+        (
+            "canceled_at",
+            validate_iso_date(rule.canceled_at.isoformat()) if rule.canceled_at else None,
+        ),
+        (
+            "expected_refund",
+            f"{format(rule.expected_refund, 'f')} {cur}"
+            if rule.expected_refund is not None
+            else None,
+        ),
+        (
+            "refund_due_by",
+            validate_iso_date(rule.refund_due_by.isoformat()) if rule.refund_due_by else None,
+        ),
+        (
+            "refund_cleared_at",
+            validate_iso_date(rule.refund_cleared_at.isoformat())
+            if rule.refund_cleared_at
+            else None,
+        ),
+        (
+            "refund_requested_at",
+            validate_iso_date(rule.refund_requested_at.isoformat())
+            if rule.refund_requested_at
+            else None,
+        ),
+    )
+    for key, val in optional_pairs:
+        if val is not None:
+            lines.append(f"  {key}: {val}\n")
     return "".join(lines)

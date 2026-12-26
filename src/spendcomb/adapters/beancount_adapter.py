@@ -1029,7 +1029,9 @@ class BeancountAdapter:
     ) -> Path:
         """Atomically write generated spendcomb-detected.bean directives inside ledger_root."""
         if (
-            "/" in output_name
+            not output_name
+            or output_name in (".", "..")
+            or "/" in output_name
             or "\\" in output_name
             or ".." in output_name
             or "\x00" in output_name
