@@ -1072,6 +1072,61 @@ class BeancountAdapter:
             )
         return target
 
+    def prepare_subscriptions_edit(
+        self,
+        slug: str,
+        *,
+        set_fields: Mapping[str, Any] | None = None,
+        clear_fields: Sequence[str] = (),
+        filename: str = "subscriptions.bean",
+    ) -> tuple[Path, str, str]:
+        """Prepare an in-place subscriptions.bean edit under an already-held _ledger_lock."""
+        from spendcomb.adapters.beancount_subscriptions import (
+            _read_subscriptions_bytes,
+            apply_subscription_directive_edit,
+        )
+
+        loaded = _read_subscriptions_bytes(self.ledger_root, filename)
+        if loaded is None:
+            raise ConfigurationError(f"{filename}: unknown subscription slug {slug!r}")
+        target, rel_file, raw = loaded
+        original_text = raw.decode("utf-8")
+        updated = apply_subscription_directive_edit(
+            original_text,
+            rel_file=rel_file,
+            slug=slug,
+            set_fields=set_fields,
+            clear_fields=clear_fields,
+        )
+        return target, original_text, updated
+
+    def prepare_subscriptions_append(
+        self,
+        rule: SubscriptionRule,
+        *,
+        directive_date: datetime.date,
+        filename: str = "subscriptions.bean",
+    ) -> tuple[Path, str | None, str]:
+        """Prepare a subscriptions.bean append edit under an already-held _ledger_lock."""
+        from spendcomb.adapters.beancount_subscriptions import (
+            _read_subscriptions_bytes,
+            _validate_filename,
+            append_subscription_directive_text,
+        )
+
+        _validate_filename(filename)
+        target = _confine_path(self.ledger_root / filename, self.ledger_root)
+        loaded = _read_subscriptions_bytes(self.ledger_root, filename)
+        original_text = loaded[2].decode("utf-8") if loaded is not None else None
+        rel_file = loaded[1] if loaded is not None else target.name
+        updated = append_subscription_directive_text(
+            original_text,
+            rel_file=rel_file,
+            rule=rule,
+            directive_date=directive_date,
+        )
+        return target, original_text, updated
+
     def edit_subscriptions_bean(
         self,
         slug: str,
@@ -1084,23 +1139,12 @@ class BeancountAdapter:
         """Atomically edit metadata fields on one directive in user-owned subscriptions.bean."""
         if not write:
             return None
-        from spendcomb.adapters.beancount_subscriptions import (
-            _read_subscriptions_bytes,
-            apply_subscription_directive_edit,
-        )
-
         with _ledger_lock(self.ledger_root):
-            loaded = _read_subscriptions_bytes(self.ledger_root, filename)
-            if loaded is None:
-                raise ConfigurationError(f"{filename}: unknown subscription slug {slug!r}")
-            target, rel_file, raw = loaded
-            original_text = raw.decode("utf-8")
-            updated = apply_subscription_directive_edit(
-                original_text,
-                rel_file=rel_file,
-                slug=slug,
+            target, original_text, updated = self.prepare_subscriptions_edit(
+                slug,
                 set_fields=set_fields,
                 clear_fields=clear_fields,
+                filename=filename,
             )
             if updated == original_text:
                 return target
@@ -1125,33 +1169,29 @@ class BeancountAdapter:
         """Atomically append a new directive to user-owned subscriptions.bean."""
         if not write:
             return None
-        from spendcomb.adapters.beancount_subscriptions import (
-            _read_subscriptions_bytes,
-            _validate_filename,
-            append_subscription_directive_text,
-        )
-
-        _validate_filename(filename)
-        target = _confine_path(self.ledger_root / filename, self.ledger_root)
         with _ledger_lock(self.ledger_root):
-            loaded = _read_subscriptions_bytes(self.ledger_root, filename)
-            original_text = loaded[2].decode("utf-8") if loaded is not None else None
-            rel_file = loaded[1] if loaded is not None else target.name
-            updated = append_subscription_directive_text(
-                original_text,
-                rel_file=rel_file,
-                rule=rule,
+            target, original_text, updated = self.prepare_subscriptions_append(
+                rule,
                 directive_date=directive_date,
+                filename=filename,
             )
             pre_entries, pre_errors, pre_options = _load_beancount_uncached(
                 self.main_bean,
                 allow_missing_includes=(target,),
+            )
+            expected_count = (
+                len(pre_entries) + 1
+                if (
+                    original_text is not None
+                    and target.resolve() in _included_paths(self.main_bean, pre_options)
+                )
+                else (len(pre_entries) if original_text is not None else None)
             )
             self._commit_bean_edits(
                 [(target, updated)],
                 pre_entries=pre_entries,
                 pre_errors=pre_errors,
                 pre_options=pre_options,
-                expected_entry_count=None,
+                expected_entry_count=expected_count,
             )
         return target

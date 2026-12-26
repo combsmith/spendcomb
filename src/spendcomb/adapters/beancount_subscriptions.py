@@ -555,7 +555,15 @@ def format_subscription_directive(
 
 
 def _detect_eol(text: str) -> str:
-    return "\r\n" if "\r\n" in text else "\n"
+    crlf_count = text.count("\r\n")
+    lf_only_count = text.count("\n") - crlf_count
+    if crlf_count > lf_only_count:
+        return "\r\n"
+    if lf_only_count > crlf_count:
+        return "\n"
+    if crlf_count == 0:
+        return "\n"
+    return "\r\n" if text.rfind("\r\n") == text.rfind("\n") - 1 else "\n"
 
 
 def _is_single_line_directive_header(raw_header_line: str) -> bool:
@@ -568,7 +576,7 @@ def _is_single_line_directive_header(raw_header_line: str) -> bool:
     if errors or len(entries) != 1:
         return False
     entry = entries[0]
-    if not isinstance(entry, bc_data.Custom):
+    if not isinstance(entry, bc_data.Custom) or entry.type != _CUSTOM_OWNED:
         return False
     values = list(entry.values or ())
     return bool(
@@ -718,6 +726,22 @@ def _plan_directive_line_edits(
     return replacements, to_insert
 
 
+def _format_inserted_lines(
+    to_insert: Sequence[tuple[str, str]],
+    *,
+    indent: str,
+    use_eol: str,
+    omit_final_eol: bool,
+) -> list[str]:
+    if not omit_final_eol:
+        return [f"{indent}{key}: {val}{use_eol}" for key, val in to_insert]
+    last_idx = len(to_insert) - 1
+    return [
+        f"{indent}{key}: {val}{'' if idx == last_idx else use_eol}"
+        for idx, (key, val) in enumerate(to_insert)
+    ]
+
+
 def _apply_directive_line_edits(
     lines: list[str],
     *,
@@ -727,6 +751,7 @@ def _apply_directive_line_edits(
     replacements: Sequence[tuple[int, int, list[str]]],
     to_insert: Sequence[tuple[str, str]],
     file_eol: str,
+    had_trailing_nl: bool,
 ) -> str:
     # Determine insertion position BEFORE applying replacements (only replaces/deletes above).
     insert_at = max((end for _, end in meta_spans.values()), default=header_idx + 1)
@@ -739,16 +764,16 @@ def _apply_directive_line_edits(
         adj_insert = insert_at + shift
         prev_body, prev_eol = _split_line_ending(lines[adj_insert - 1])
         use_eol = prev_eol or file_eol
-        new_block: list[str] = []
+        at_eof = adj_insert == len(lines)
+        omit_final_eol = (not prev_eol) or (at_eof and not had_trailing_nl)
         if not prev_eol:
             lines[adj_insert - 1] = f"{prev_body}{use_eol}"
-            last_idx = len(to_insert) - 1
-            for idx, (key, val) in enumerate(to_insert):
-                suffix = "" if idx == last_idx else use_eol
-                new_block.append(f"{indent}{key}: {val}{suffix}")
-        else:
-            new_block = [f"{indent}{key}: {val}{use_eol}" for key, val in to_insert]
-        lines[adj_insert:adj_insert] = new_block
+        lines[adj_insert:adj_insert] = _format_inserted_lines(
+            to_insert,
+            indent=indent,
+            use_eol=use_eol,
+            omit_final_eol=omit_final_eol,
+        )
     return "".join(lines)
 
 
@@ -805,6 +830,7 @@ def apply_subscription_directive_edit(
         replacements=replacements,
         to_insert=to_insert,
         file_eol=_detect_eol(original_text),
+        had_trailing_nl=original_text.endswith("\n"),
     )
     _parse_subscription_bytes(updated.encode("utf-8"), rel_file=rel_file, report_filename=rel_file)
     return updated
@@ -820,6 +846,9 @@ def append_subscription_directive_text(
     """Append a formatted directive while preserving every existing byte and line ending."""
     block = format_subscription_directive(rule, directive_date=directive_date)
     if original_text is None:
+        _parse_subscription_bytes(
+            block.encode("utf-8"), rel_file=rel_file, report_filename=rel_file
+        )
         return block
     parsed = _parse_subscription_bytes(
         original_text.encode("utf-8"), rel_file=rel_file, report_filename=rel_file
