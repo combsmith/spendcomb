@@ -91,6 +91,8 @@ def _normalize_space_padded_date(token: str, space_fmt: str) -> str:
         tok3 = space_fmt[idx : idx + 3]
         tok2 = space_fmt[idx : idx + 2]
         tok = tok3 if tok3 in _SPACE_PAD_REGEX_PARTS else tok2
+        if tok not in _SPACE_PAD_REGEX_PARTS:
+            return token
         piece = _SPACE_PAD_REGEX_PARTS[tok]
         if tok in _SPACE_PAD_TARGETS:
             gname = f"p{g_idx}"
