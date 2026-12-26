@@ -65,7 +65,7 @@ class HomeAssistantNotifier:
             return f"{self.base_url}/api/services/persistent_notification/create"
         return f"{self.base_url}/api/services/notify/{self.service}"
 
-    def notify(self, findings: Sequence[Finding]) -> int:
+    def deliver(self, findings: Sequence[Finding]) -> tuple[list[str], bool]:
         """Send one consolidated alert for unsent findings >= min_severity."""
         batch = filter_new_findings(
             findings,
@@ -73,7 +73,7 @@ class HomeAssistantNotifier:
             seen_fingerprints=self._seen,
         )
         if not batch:
-            return 0
+            return [], True
         lines = [
             f"- [{f.severity.upper()}] {terminal_safe_text(f.rule_id)} "
             f"({f.amount} {f.currency} on {f.event_date.isoformat()}): "
@@ -108,7 +108,12 @@ class HomeAssistantNotifier:
         )
         status = send_pinned_request(opener, req, timeout=self.timeout)
         if status is not None and 200 <= status < 300:
-            for dedup_key, _ in batch:
-                self._seen.add(dedup_key)
-            return len(batch)
-        return 0
+            delivered_keys = [dedup_key for dedup_key, _ in batch]
+            self._seen.update(delivered_keys)
+            return delivered_keys, True
+        return [], False
+
+    def notify(self, findings: Sequence[Finding]) -> int:
+        """Send one consolidated alert for unsent findings >= min_severity."""
+        delivered_keys, ok = self.deliver(findings)
+        return len(delivered_keys) if ok else 0

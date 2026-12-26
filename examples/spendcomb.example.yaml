@@ -39,3 +39,20 @@ csv_profiles:
       date: "Booking"
       payee: "Merchant"
       amount: "Amount"
+
+# Optional cron alert notifiers (env var names only — literal URLs, tokens, or secrets are rejected)
+# Export SPENDCOMB_WEBHOOK_URL, SPENDCOMB_WEBHOOK_SECRET, SPENDCOMB_HA_URL, SPENDCOMB_HA_TOKEN
+notifiers:
+  webhook:
+    kind: "webhook"
+    url_env: "SPENDCOMB_WEBHOOK_URL"
+    secret_env: "SPENDCOMB_WEBHOOK_SECRET"
+    min_severity: "medium"
+    timeout: 10
+  home_assistant:
+    kind: "home_assistant"
+    url_env: "SPENDCOMB_HA_URL"
+    token_env: "SPENDCOMB_HA_TOKEN"
+    service: "persistent_notification"
+    min_severity: "high"
+    timeout: 10

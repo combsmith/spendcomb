@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import datetime
+import json
 from collections.abc import Sequence
 from decimal import ROUND_HALF_UP, Decimal
 
-from spendcomb.models import Finding, SubscriptionRule, SubscriptionSeries
+from spendcomb.models import (
+    Finding,
+    SubscriptionRule,
+    SubscriptionSeries,
+    build_alert_key,
+    canonical_decimal_str,
+)
 from spendcomb.normalize import merchant_pattern_matches
 
 _TWO_PLACES = Decimal("0.01")
@@ -96,6 +103,18 @@ def detect_price_creep(
                     merchant_key=series.merchant_key,
                     delta_amount=delta,
                     delta_pct=pct,
+                    alert_key=build_alert_key(
+                        "price_hike",
+                        json.dumps(
+                            [
+                                series.account,
+                                series.currency,
+                                series.merchant_key,
+                                canonical_decimal_str(series.latest_amount),
+                            ],
+                            separators=(",", ":"),
+                        ),
+                    ),
                 )
             )
         else:
@@ -128,6 +147,18 @@ def detect_price_creep(
                         merchant_key=series.merchant_key,
                         delta_amount=total_delta,
                         delta_pct=total_pct,
+                        alert_key=build_alert_key(
+                            "price_creep",
+                            json.dumps(
+                                [
+                                    series.account,
+                                    series.currency,
+                                    series.merchant_key,
+                                    canonical_decimal_str(last_amt),
+                                ],
+                                separators=(",", ":"),
+                            ),
+                        ),
                     )
                 )
     return findings

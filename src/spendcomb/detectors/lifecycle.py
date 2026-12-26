@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 from collections.abc import Sequence
 from decimal import Decimal
 
@@ -12,6 +13,7 @@ from spendcomb.models import (
     SubscriptionRule,
     SubscriptionSeries,
     Transaction,
+    build_alert_key,
 )
 from spendcomb.normalize import merchant_pattern_matches, normalize_merchant, tx_sort_key
 
@@ -129,6 +131,13 @@ def detect_refund_overdue(
                 amount=rule.expected_refund,
                 event_date=as_of_date,
                 merchant_key=rule.slug,
+                alert_key=build_alert_key(
+                    "refund_overdue",
+                    json.dumps(
+                        [rule.slug, rule.refund_due_by.isoformat()],
+                        separators=(",", ":"),
+                    ),
+                ),
             )
         )
     return findings
@@ -258,6 +267,10 @@ def detect_duplicate_subscriptions(
                     amount=total,
                     event_date=latest.last_date,
                     merchant_key=mkey,
+                    alert_key=build_alert_key(
+                        "duplicate_subscription",
+                        json.dumps([currency, mkey, *accounts], separators=(",", ":")),
+                    ),
                 )
             )
     return findings

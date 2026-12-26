@@ -1,0 +1,914 @@
+"""Tests for story #34: stable alert_key, env-only notifiers, --notify, and notify-state.yaml."""
+
+from __future__ import annotations
+
+import datetime
+import hashlib
+import hmac
+import json
+import stat
+from decimal import Decimal
+from io import BytesIO
+from pathlib import Path
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from spendcomb.cli import main
+from spendcomb.config import load_config
+from spendcomb.detectors.creep import detect_price_creep
+from spendcomb.detectors.lifecycle import detect_refund_overdue
+from spendcomb.engine import run_scan
+from spendcomb.exceptions import ConfigurationError, UnsafeEndpointError
+from spendcomb.models import (
+    Finding,
+    SubscriptionRule,
+    SubscriptionSeries,
+    Transaction,
+    VerdictRecord,
+    canonical_decimal_str,
+)
+from spendcomb.notifiers import HomeAssistantNotifier
+from spendcomb.notifiers.webhook import filter_new_findings
+from spendcomb.notify_state import NotifyStateStore
+from spendcomb.state import StateStore, tx_fingerprint
+
+
+class _FakeResp:
+    def __init__(self, status: int = 200, body: bytes = b"{}") -> None:
+        self.status = status
+        self._buf = BytesIO(body)
+
+    def read(self, size: int = -1) -> bytes:
+        return self._buf.read(size)
+
+    def getcode(self) -> int:
+        return self.status
+
+    def __enter__(self) -> _FakeResp:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+
+class _RecordingOpener:
+    def __init__(self, status: int = 200) -> None:
+        self.status = status
+        self.requests: list[Any] = []
+
+    def open(self, req: Any, timeout: float = 10.0) -> _FakeResp:
+        self.requests.append(req)
+        return _FakeResp(status=self.status)
+
+
+def _write_sim_bean(path: Path, *, extra_top_entry: bool = False) -> None:
+    extra = (
+        '2026-09-25 * "CoffeeShop" "Shifted line numbers"\n'
+        "  Expenses:Food  4.50 USD\n"
+        "  Liabilities:CardA  -4.50 USD\n\n"
+        if extra_top_entry
+        else ""
+    )
+    path.write_text(
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        "2026-01-01 open Expenses:Food USD\n\n" + extra + '2026-10-05 * "DupStore" "Charge 1"\n'
+        "  Expenses:Food  40.00 USD\n"
+        "  Liabilities:CardA  -40.00 USD\n\n"
+        '2026-10-05 * "DupStore" "Charge 2"\n'
+        "  Expenses:Food  40.00 USD\n"
+        "  Liabilities:CardA  -40.00 USD\n",
+        encoding="utf-8",
+    )
+
+
+def _write_sim_state(path: Path) -> None:
+    StateStore(
+        subscriptions={
+            "streamco": SubscriptionRule(
+                slug="streamco",
+                merchant_match="streamco",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("18.99"),
+                status="canceled",
+                canceled_at=datetime.date(2026, 9, 15),
+                expected_refund=Decimal("18.99"),
+                refund_due_by=datetime.date(2026, 10, 1),
+            )
+        }
+    ).save(path)
+
+
+def _write_notifier_config(path: Path, *, include_ha: bool = True) -> None:
+    ha_block = (
+        "  ha_home:\n"
+        '    kind: "home_assistant"\n'
+        '    url_env: "TEST_SC_HA_URL"\n'
+        '    token_env: "TEST_SC_HA_TOKEN"\n'
+        '    service: "persistent_notification"\n'
+        '    min_severity: "high"\n'
+        if include_ha
+        else ""
+    )
+    path.write_text(
+        "allow_local_targets: true\n"
+        "notifiers:\n"
+        "  hook_main:\n"
+        '    kind: "webhook"\n'
+        '    url_env: "TEST_SC_WEBHOOK_URL"\n'
+        '    secret_env: "TEST_SC_WEBHOOK_SECRET"\n'
+        '    min_severity: "medium"\n' + ha_block,
+        encoding="utf-8",
+    )
+
+
+def test_thirty_day_simulation_sends_each_problem_once_across_line_shift(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    notify_state = tmp_path / "notify-state.yaml"
+    _write_sim_bean(bean, extra_top_entry=False)
+    _write_sim_state(state)
+    _write_notifier_config(cfg, include_ha=False)
+
+    bean_bytes_before = bean.read_bytes()
+    state_bytes_before = state.read_bytes()
+
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/spendcomb")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "synthetic-hmac-secret-value")
+
+    opener = _RecordingOpener(status=200)
+    sent_keys: list[str] = []
+    start = datetime.date(2026, 10, 6)
+
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
+    ):
+        for offset in range(30):
+            if offset == 15:
+                _write_sim_bean(bean, extra_top_entry=True)
+                bean_bytes_before = bean.read_bytes()
+            day = start + datetime.timedelta(days=offset)
+            rc = main(
+                [
+                    "scan",
+                    str(bean),
+                    "--state",
+                    str(state),
+                    "--config",
+                    str(cfg),
+                    "--as-of",
+                    day.isoformat(),
+                    "--notify",
+                    "hook_main",
+                    "--json",
+                ]
+            )
+            assert rc == 0
+            out = capsys.readouterr().out
+            parsed = json.loads(out)
+            assert parsed["as_of_date"] == day.isoformat()
+
+    assert len(opener.requests) == 1
+    payload = json.loads(opener.requests[0].data.decode("utf-8"))
+    for item in payload["findings"]:
+        sent_keys.append(item["alert_key"])
+        assert item["fingerprint"]
+    assert {k.split(":", 1)[0] for k in sent_keys} == {"refund_overdue", "duplicate_charge"}
+    assert len(sent_keys) == 2
+
+    sig = opener.requests[0].get_header("X-spendcomb-signature")
+    expected_sig = (
+        "sha256="
+        + hmac.new(
+            b"synthetic-hmac-secret-value",
+            opener.requests[0].data,
+            hashlib.sha256,
+        ).hexdigest()
+    )
+    assert sig == expected_sig
+
+    assert bean.read_bytes() == bean_bytes_before
+    assert state.read_bytes() == state_bytes_before
+    assert notify_state.exists()
+    mode = stat.S_IMODE(notify_state.stat().st_mode)
+    assert mode == 0o600
+
+
+def test_canonical_decimal_and_alert_key_invariants() -> None:
+    assert canonical_decimal_str(Decimal("9.9")) == "9.9"
+    assert canonical_decimal_str(Decimal("9.90")) == "9.9"
+    assert canonical_decimal_str(Decimal("100.000")) == "100"
+    assert canonical_decimal_str(Decimal("-0.00")) == "0"
+    assert canonical_decimal_str(Decimal("0.0")) == "0"
+
+    rule_a = SubscriptionRule(
+        slug="streamco",
+        merchant_match="streamco",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("10.00"),
+        status="canceled",
+        expected_refund=Decimal("9.9"),
+        refund_due_by=datetime.date(2026, 10, 1),
+    )
+    rule_b = SubscriptionRule(
+        slug="streamco",
+        merchant_match="streamco",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("10.00"),
+        status="canceled",
+        expected_refund=Decimal("9.90"),
+        refund_due_by=datetime.date(2026, 10, 1),
+    )
+    f_a = detect_refund_overdue([], [rule_a], as_of_date=datetime.date(2026, 10, 5))[0]
+    f_b = detect_refund_overdue([], [rule_b], as_of_date=datetime.date(2026, 11, 20))[0]
+    assert f_a.alert_key == f_b.alert_key
+
+    # price_hike stays stable at the same heightened amount and changes on a further hike
+    def _series(latest: Decimal, last_date: datetime.date) -> SubscriptionSeries:
+        return SubscriptionSeries(
+            merchant_key="streamco",
+            account="Liabilities:CardA",
+            currency="USD",
+            cadence="monthly",
+            median_amount=Decimal("10.00"),
+            latest_amount=latest,
+            trailing_12m_total=Decimal("60.00"),
+            annualized_run_rate=Decimal("120.00"),
+            last_date=last_date,
+            charge_count=3,
+            amounts=(Decimal("10.00"), Decimal("10.00"), latest),
+            dates=(
+                datetime.date(2026, 8, 1),
+                datetime.date(2026, 9, 1),
+                last_date,
+            ),
+            tx_ids=("t1", "t2", "t3"),
+        )
+
+    h1 = detect_price_creep(
+        [_series(Decimal("15.0"), datetime.date(2026, 10, 1))],
+        [],
+        as_of_date=datetime.date(2026, 10, 1),
+    )[0]
+    h2 = detect_price_creep(
+        [_series(Decimal("15.00"), datetime.date(2026, 11, 1))],
+        [],
+        as_of_date=datetime.date(2026, 11, 1),
+    )[0]
+    h3 = detect_price_creep(
+        [_series(Decimal("20.00"), datetime.date(2026, 12, 1))],
+        [],
+        as_of_date=datetime.date(2026, 12, 1),
+    )[0]
+    assert h1.alert_key == h2.alert_key
+    assert h3.alert_key != h1.alert_key
+
+    # Pre-suppression counter: suppressing first duplicate charge keeps second charge's alert_key
+    txs = [
+        Transaction(
+            tx_id="d1",
+            posted_date=datetime.date(2026, 10, 5),
+            account="Liabilities:CardA",
+            payee="DupShop",
+            narration="a",
+            amount=Decimal("40.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="d2",
+            posted_date=datetime.date(2026, 10, 5),
+            account="Liabilities:CardA",
+            payee="DupShop",
+            narration="b",
+            amount=Decimal("40.00"),
+            currency="USD",
+        ),
+        Transaction(
+            tx_id="d3",
+            posted_date=datetime.date(2026, 10, 5),
+            account="Liabilities:CardA",
+            payee="DupShop",
+            narration="c",
+            amount=Decimal("40.00"),
+            currency="USD",
+        ),
+    ]
+    res_all = run_scan(txs, as_of_date=datetime.date(2026, 10, 6))
+    dup_all = [f for f in res_all.findings if f.rule_id == "duplicate_charge"]
+    assert len(dup_all) == 2
+    assert dup_all[0].alert_key != dup_all[1].alert_key
+
+    store_sup = StateStore(
+        verdicts={
+            "d2": VerdictRecord(
+                tx_id="d2",
+                fingerprint=tx_fingerprint(
+                    "unknown", "USD", datetime.date(2026, 10, 6), Decimal("0"), "d2"
+                ),
+                verdict="legit",
+                reviewed_at=datetime.date(2026, 10, 6),
+            )
+        }
+    )
+    res_sup = run_scan(txs, state=store_sup, as_of_date=datetime.date(2026, 10, 6))
+    dup_sup = [f for f in res_sup.findings if f.rule_id == "duplicate_charge"]
+    assert len(dup_sup) == 1
+    assert dup_sup[0].alert_key == dup_all[1].alert_key
+
+
+@pytest.mark.parametrize(
+    ("bad_key", "secret_val"),
+    [
+        ("url", "https://super-secret-hook.example.com/tok"),
+        ("base_url", "https://super-secret-ha.example.com"),
+        ("token", "tok_super_secret_12345"),
+        ("secret", "hmac_super_secret_67890"),
+    ],
+)
+def test_config_rejects_literal_secrets_without_echoing_values(
+    tmp_path: Path,
+    bad_key: str,
+    secret_val: str,
+) -> None:
+    cfg = tmp_path / "bad.yaml"
+    cfg.write_text(
+        "notifiers:\n"
+        "  test_n:\n"
+        '    kind: "webhook"\n'
+        '    url_env: "SC_URL"\n'
+        f'    {bad_key}: "{secret_val}"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_config(cfg)
+    msg = str(exc_info.value)
+    assert bad_key in msg
+    assert secret_val not in msg
+
+
+def test_config_rejects_bad_names_and_does_not_read_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "good.yaml"
+    _write_notifier_config(cfg)
+    monkeypatch.delenv("TEST_SC_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("TEST_SC_HA_TOKEN", raising=False)
+    loaded = load_config(cfg)
+    assert set(loaded.notifiers) == {"hook_main", "ha_home"}
+
+    bad_all = tmp_path / "bad_all.yaml"
+    bad_all.write_text(
+        "notifiers:\n  all:\n    kind: webhook\n    url_env: SC_URL\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError):
+        load_config(bad_all)
+
+    bad_env = tmp_path / "bad_env.yaml"
+    bad_env.write_text(
+        "notifiers:\n  n1:\n    kind: webhook\n    url_env: 'https://hooks.example.com/secret'\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError) as exc_info:
+        load_config(bad_env)
+    assert "hooks.example.com" not in str(exc_info.value)
+
+
+def test_partial_delivery_failure_retries_only_failed_notifier_and_redacts_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    notify_state = tmp_path / "notify-state.yaml"
+    _write_sim_bean(bean)
+    _write_sim_state(state)
+    _write_notifier_config(cfg, include_ha=True)
+
+    wh_url = "https://hooks.example.com/secret-path-xyz"
+    wh_val = "wh-hmac-" + "val-999"
+    ha_url = "http://127.0.0.1:8123"
+    ha_val = "ha-bearer-" + "val-888"
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", wh_url)
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", wh_val)
+    monkeypatch.setenv("TEST_SC_HA_URL", ha_url)
+    monkeypatch.setenv("TEST_SC_HA_TOKEN", ha_val)
+
+    wh_opener = _RecordingOpener(status=200)
+    ha_fail_opener = _RecordingOpener(status=503)
+
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=wh_opener),
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=ha_fail_opener,
+        ),
+    ):
+        rc = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--notify",
+                "all",
+            ]
+        )
+    assert rc == 1
+    stderr = capsys.readouterr().err
+    assert "ha_home" in stderr
+    assert wh_url not in stderr
+    assert wh_val not in stderr
+    assert ha_url not in stderr
+    assert ha_val not in stderr
+
+    store = NotifyStateStore.load(notify_state)
+    assert len(store.seen_keys("hook_main")) == 2
+    assert store.seen_keys("ha_home") == set()
+    assert stat.S_IMODE(notify_state.stat().st_mode) == 0o600
+
+    # Retry: hook_main must make 0 DNS/HTTP calls; only ha_home retries
+    ha_ok_opener = _RecordingOpener(status=200)
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address") as wh_dns,
+        patch("spendcomb.notifiers.webhook.build_safe_opener") as wh_build,
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=ha_ok_opener,
+        ),
+    ):
+        rc2 = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-07",
+                "--notify",
+                "all",
+                "--fail-on-high",
+            ]
+        )
+    assert rc2 == 2
+    wh_dns.assert_not_called()
+    wh_build.assert_not_called()
+    assert len(ha_ok_opener.requests) == 1
+
+    # Third run: 0 DNS/HTTP calls anywhere, --fail-on-high still exits 2
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address") as wh_dns2,
+        patch("spendcomb.notifiers.home_assistant.resolve_pinned_address") as ha_dns2,
+    ):
+        rc3 = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-08",
+                "--notify",
+                "all",
+                "--fail-on-high",
+            ]
+        )
+    assert rc3 == 2
+    wh_dns2.assert_not_called()
+    ha_dns2.assert_not_called()
+
+
+def test_dry_run_and_validation_and_malformed_notify_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    notify_state = tmp_path / "notify-state.yaml"
+    _write_sim_bean(bean)
+    _write_sim_state(state)
+    _write_notifier_config(cfg)
+
+    monkeypatch.delenv("TEST_SC_WEBHOOK_URL", raising=False)
+    monkeypatch.delenv("TEST_SC_WEBHOOK_SECRET", raising=False)
+    monkeypatch.delenv("TEST_SC_HA_URL", raising=False)
+    monkeypatch.delenv("TEST_SC_HA_TOKEN", raising=False)
+
+    # Dry-run without --notify fails
+    assert main(["scan", "--sandbox", "--dry-run-notify"]) == 1
+    # Unknown notifier or unconfigured notifiers fails before sending
+    assert main(["scan", "--sandbox", "--notify", "missing"]) == 1
+    assert main(["scan", "--sandbox", "--config", str(cfg), "--notify", "nope"]) == 1
+    # Unset env var exits 1 when not dry-run
+    assert main(["scan", "--sandbox", "--config", str(cfg), "--notify", "hook_main"]) == 1
+
+    # Dry-run succeeds with unset env vars, zero DNS/HTTP, zero writes, valid JSON stdout
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address") as wh_dns,
+        patch("spendcomb.notifiers.home_assistant.resolve_pinned_address") as ha_dns,
+    ):
+        rc = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--notify",
+                "all",
+                "--dry-run-notify",
+                "--json",
+            ]
+        )
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out)["findings"]
+    assert "Dry run [hook_main]" in captured.err
+    assert "Dry run [ha_home]" in captured.err
+    assert not notify_state.exists()
+    wh_dns.assert_not_called()
+    ha_dns.assert_not_called()
+
+    # Without --notify, malformed notify-state.yaml is NOT read or written
+    notify_state.write_text(":::invalid-yaml{{{", encoding="utf-8")
+    assert main(["scan", str(bean), "--state", str(state), "--as-of", "2026-10-06"]) == 0
+
+    # With --notify, malformed notify-state.yaml exits 1 before anything is sent
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "s3cr3t")
+    with patch("spendcomb.notifiers.webhook.build_safe_opener") as build_mock:
+        rc_bad = main(
+            [
+                "scan",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2026-10-06",
+                "--notify",
+                "hook_main",
+            ]
+        )
+    assert rc_bad == 1
+    build_mock.assert_not_called()
+
+    # Broken symlink notify-state.yaml also fails closed
+    dangling = tmp_path / "dangling-notify.yaml"
+    dangling.symlink_to(tmp_path / "nonexistent-target.yaml")
+    with pytest.raises(ConfigurationError):
+        NotifyStateStore.load(dangling)
+
+
+def test_ttl_pruning_keeps_full_scan_active_keys_on_verify_refunds(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    notify_state = tmp_path / "notify-state.yaml"
+    _write_sim_bean(bean)
+    _write_sim_state(state)
+    _write_notifier_config(cfg, include_ha=False)
+
+    # Pre-seed notify-state with (1) the duplicate_charge key last seen 120 days ago,
+    # and (2) an old resolved key last seen 120 days ago.
+    res = run_scan(
+        [
+            Transaction(
+                tx_id="t1",
+                posted_date=datetime.date(2026, 10, 5),
+                account="Liabilities:CardA",
+                payee="DupStore",
+                narration="1",
+                amount=Decimal("40.00"),
+                currency="USD",
+            ),
+            Transaction(
+                tx_id="t2",
+                posted_date=datetime.date(2026, 10, 5),
+                account="Liabilities:CardA",
+                payee="DupStore",
+                narration="2",
+                amount=Decimal("40.00"),
+                currency="USD",
+            ),
+        ],
+        state=StateStore.load(state),
+        as_of_date=datetime.date(2027, 2, 1),
+    )
+    dup_key = next(f.alert_key for f in res.findings if f.rule_id == "duplicate_charge")
+    assert dup_key is not None
+    stale_key = "zombie_renewal:000000000000000000000000"
+    NotifyStateStore(
+        version=1,
+        notifiers={
+            "hook_main": {
+                dup_key: datetime.date(2026, 10, 1),
+                stale_key: datetime.date(2026, 10, 1),
+            }
+        },
+    ).save(notify_state)
+
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
+    monkeypatch.setenv("TEST_SC_WEBHOOK_SECRET", "s3cr3t")
+    opener = _RecordingOpener(status=200)
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
+    ):
+        rc = main(
+            [
+                "verify-refunds",
+                str(bean),
+                "--state",
+                str(state),
+                "--config",
+                str(cfg),
+                "--as-of",
+                "2027-02-01",
+                "--notify",
+                "hook_main",
+            ]
+        )
+    assert rc == 0
+    assert len(opener.requests) == 1
+    sent_payload = json.loads(opener.requests[0].data.decode("utf-8"))
+    assert [f["rule_id"] for f in sent_payload["findings"]] == ["refund_overdue"]
+
+    updated = NotifyStateStore.load(notify_state)
+    keys = updated.seen_keys("hook_main")
+    assert dup_key in keys
+    assert stale_key not in keys
+    assert updated.notifiers["hook_main"][dup_key] == datetime.date(2027, 2, 1)
+
+
+def test_home_assistant_notifier_requires_pinned_connection_and_ssrf_blocks() -> None:
+    with pytest.raises(UnsafeEndpointError):
+        HomeAssistantNotifier("http://127.0.0.1:8123", "tok", allow_local_targets=False)
+
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        return_value="93.184.216.34",
+    ):
+        notifier = HomeAssistantNotifier(
+            "https://ha.example.com",
+            "ha-tok",
+            allow_local_targets=False,
+            min_severity="medium",
+        )
+    finding = Finding(
+        rule_id="refund_overdue",
+        severity="high",
+        title="Refund overdue",
+        detail="Overdue",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("18.99"),
+        event_date=datetime.date(2026, 10, 6),
+        alert_key="refund_overdue:abcdef0123456789abcdef01",
+    )
+    opener = _RecordingOpener(status=200)
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="93.184.216.34",
+        ) as mock_pin,
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=opener,
+        ) as mock_build,
+    ):
+        keys, ok = notifier.deliver([finding])
+    assert ok is True
+    assert keys == ["refund_overdue:abcdef0123456789abcdef01"]
+    mock_pin.assert_called_once()
+    assert mock_build.call_args.kwargs.get("pinned_address") == "93.184.216.34"
+
+    # Legacy findings without alert_key retain rule|fp|tx_id dedup compatibility
+    legacy = Finding(
+        rule_id="price_hike",
+        severity="medium",
+        title="Hike",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("12.00"),
+        event_date=datetime.date(2026, 10, 6),
+        tx_id="tx-legacy",
+        merchant_key="m1",
+    )
+    dedup_key, _ = filter_new_findings([legacy], min_severity="medium", seen_fingerprints=set())[0]
+    assert dedup_key.startswith("price_hike|") and dedup_key.endswith("|tx-legacy")
+
+
+def test_notify_state_validation_and_other_commands(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from spendcomb.detectors.lifecycle import detect_duplicate_subscriptions
+
+    # Malformed notify-state variants fail closed
+    for name, content in (
+        ("empty.yaml", ""),
+        ("list.yaml", "- a\n- b\n"),
+        ("bad_ver.yaml", "version: 2\nnotifiers: {}\n"),
+        ("bool_ver.yaml", "version: true\nnotifiers: {}\n"),
+        ("bad_notifiers.yaml", "version: 1\nnotifiers: []\n"),
+        ("bad_bucket.yaml", "version: 1\nnotifiers:\n  hook: []\n"),
+        ("bad_name.yaml", "version: 1\nnotifiers:\n  '': {}\n"),
+        ("bad_key.yaml", "version: 1\nnotifiers:\n  hook:\n    '': '2026-10-01'\n"),
+        ("bad_date.yaml", "version: 1\nnotifiers:\n  hook:\n    k1: 'not-a-date'\n"),
+        ("bool_date.yaml", "version: 1\nnotifiers:\n  hook:\n    k1: true\n"),
+        ("int_date.yaml", "version: 1\nnotifiers:\n  hook:\n    k1: 12345\n"),
+        ("dt_date.yaml", "version: 1\nnotifiers:\n  hook:\n    k1: 2026-10-01T12:00:00Z\n"),
+    ):
+        bad_path = tmp_path / name
+        bad_path.write_text(content, encoding="utf-8")
+        with pytest.raises(ConfigurationError):
+            NotifyStateStore.load(bad_path)
+
+    # price_creep and duplicate_subscription assign stable alert_keys independent of event_date
+    creep_s = SubscriptionSeries(
+        merchant_key="cloudbox",
+        account="Liabilities:CardA",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.80"),
+        trailing_12m_total=Decimal("60.00"),
+        annualized_run_rate=Decimal("129.60"),
+        last_date=datetime.date(2026, 10, 1),
+        charge_count=3,
+        amounts=(Decimal("10.00"), Decimal("10.40"), Decimal("10.80")),
+        dates=(
+            datetime.date(2026, 8, 1),
+            datetime.date(2026, 9, 1),
+            datetime.date(2026, 10, 1),
+        ),
+        tx_ids=("c1", "c2", "c3"),
+    )
+    cf = detect_price_creep([creep_s], [], as_of_date=datetime.date(2026, 10, 5))
+    assert len(cf) == 1 and cf[0].rule_id == "price_creep"
+    assert cf[0].alert_key is not None and cf[0].alert_key.startswith("price_creep:")
+
+    dup_b = SubscriptionSeries(
+        merchant_key="cloudbox",
+        account="Liabilities:CardB",
+        currency="USD",
+        cadence="monthly",
+        median_amount=Decimal("10.00"),
+        latest_amount=Decimal("10.00"),
+        trailing_12m_total=Decimal("30.00"),
+        annualized_run_rate=Decimal("120.00"),
+        last_date=datetime.date(2026, 10, 2),
+        charge_count=3,
+        amounts=(Decimal("10.00"), Decimal("10.00"), Decimal("10.00")),
+        dates=(
+            datetime.date(2026, 8, 2),
+            datetime.date(2026, 9, 2),
+            datetime.date(2026, 10, 2),
+        ),
+        tx_ids=("b1", "b2", "b3"),
+    )
+    ds = detect_duplicate_subscriptions([creep_s, dup_b], [])
+    assert len(ds) == 1 and ds[0].alert_key is not None
+    assert ds[0].alert_key.startswith("duplicate_subscription:")
+
+    # --notify-state override + anomalies --severity high + subscriptions --notify
+    bean = tmp_path / "ledger.bean"
+    state = tmp_path / "state.yaml"
+    cfg = tmp_path / "spendcomb.yaml"
+    custom_ns = tmp_path / "custom-notify.yaml"
+    _write_sim_bean(bean)
+    _write_sim_state(state)
+    cfg.write_text(
+        "allow_local_targets: true\n"
+        "notifiers:\n"
+        "  hook:\n"
+        '    kind: "webhook"\n'
+        '    url_env: "TEST_SC_WEBHOOK_URL"\n'
+        '    min_severity: "low"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_SC_WEBHOOK_URL", "https://hooks.example.com/hook")
+    opener = _RecordingOpener(status=200)
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
+    ):
+        assert (
+            main(
+                [
+                    "anomalies",
+                    str(bean),
+                    "--state",
+                    str(state),
+                    "--config",
+                    str(cfg),
+                    "--as-of",
+                    "2026-10-06",
+                    "--severity",
+                    "high",
+                    "--notify",
+                    "hook",
+                    "--notify-state",
+                    str(custom_ns),
+                ]
+            )
+            == 0
+        )
+        assert (
+            main(
+                [
+                    "subscriptions",
+                    str(bean),
+                    "--state",
+                    str(state),
+                    "--config",
+                    str(cfg),
+                    "--as-of",
+                    "2026-10-06",
+                    "--notify",
+                    "hook",
+                    "--notify-state",
+                    str(custom_ns),
+                ]
+            )
+            == 0
+        )
+    assert custom_ns.exists()
+    # Second call reuses custom_ns and sends 0 duplicate alerts
+    assert len(opener.requests) == 1
+    first_sent = json.loads(opener.requests[0].data.decode("utf-8"))
+    assert all(item["severity"] == "high" for item in first_sent["findings"])
+
+    # Separate notify-state confirms subscriptions --notify sends its selected findings
+    subs_ns = tmp_path / "subs-notify.yaml"
+    with (
+        patch("spendcomb.notifiers.webhook.resolve_pinned_address", return_value="93.184.216.34"),
+        patch("spendcomb.notifiers.webhook.build_safe_opener", return_value=opener),
+    ):
+        assert (
+            main(
+                [
+                    "subscriptions",
+                    str(bean),
+                    "--state",
+                    str(state),
+                    "--config",
+                    str(cfg),
+                    "--as-of",
+                    "2026-10-06",
+                    "--notify",
+                    "hook",
+                    "--notify-state",
+                    str(subs_ns),
+                ]
+            )
+            == 0
+        )
+    assert len(opener.requests) == 2
+    assert subs_ns.exists()

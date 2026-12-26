@@ -112,8 +112,38 @@ Example entry in `subscriptions.bean`:
 
 ### Notifiers (Webhook & Home Assistant)
 
-- `spendcomb.notifiers.WebhookNotifier`: JSON webhook (signed with HMAC-SHA256 `X-SpendComb-Signature` when `secret` is configured) with SSRF blocking, severity floor, and fingerprint deduplication recorded only after HTTP 2xx.
-- `spendcomb.notifiers.HomeAssistantNotifier`: REST API push / `persistent_notification` notifier with Bearer authentication, strict `^[a-z0-9_]{1,64}$` service-name validation, and local target support.
+- `spendcomb.notifiers.WebhookNotifier`: JSON webhook (signed with HMAC-SHA256 `X-SpendComb-Signature` when `secret` is configured) with DNS-pinned SSRF blocking (TLS 1.2+), severity floor, `alert_key` + `fingerprint` fields in each serialized finding, and deduplication recorded only after HTTP 2xx.
+- `spendcomb.notifiers.HomeAssistantNotifier`: REST API push / `persistent_notification` notifier with Bearer authentication, strict `^[a-z0-9_]{1,64}$` service-name validation, DNS-pinned SSRF blocking (TLS 1.2+), and local target support (`allow_local_targets: true`).
+
+Configure `notifiers:` in `spendcomb.yaml` using **environment variable names only** (`url_env`, `token_env`, `secret_env`; literal `url`, `base_url`, `token`, or `secret` keys fail closed without echoing values). Environment variables are read only when `--notify` sends (never during `load_config()` or `--dry-run-notify`):
+
+```yaml
+notifiers:
+  webhook:
+    kind: "webhook"
+    url_env: "SPENDCOMB_WEBHOOK_URL"
+    secret_env: "SPENDCOMB_WEBHOOK_SECRET"
+    min_severity: "medium"
+  home_assistant:
+    kind: "home_assistant"
+    url_env: "SPENDCOMB_HA_URL"
+    token_env: "SPENDCOMB_HA_TOKEN"
+    service: "persistent_notification"
+    min_severity: "high"
+```
+
+Preview alerts without reading env vars, doing DNS/HTTP, or writing files, then run from cron (`--notify` writes only the separate mode-`0600` `notify-state.yaml`, never `state.yaml` or ledger files; add `notify-state.yaml` to `.gitignore` — already ignored in this repo):
+
+```bash
+# Dry-run preview (prints to stderr; leaves --json stdout valid)
+spendcomb scan path/to/main.bean --config spendcomb.yaml --notify all --dry-run-notify
+
+# Daily cron job (state.yaml and ledger files remain byte-for-byte unchanged)
+0 7 * * * SPENDCOMB_WEBHOOK_URL=... SPENDCOMB_WEBHOOK_SECRET=... SPENDCOMB_HA_URL=... SPENDCOMB_HA_TOKEN=... \
+  spendcomb scan /path/to/main.bean --config /path/to/spendcomb.yaml --state /path/to/state.yaml --notify all
+```
+
+`--notify <name|all>` works on `scan`, `subscriptions`, `anomalies`, and `verify-refunds` (default state path: `notify-state.yaml` beside `--state`, or `./notify-state.yaml`; override with `--notify-state`). Delivery is **at-least-once**: a crash between HTTP 2xx and saving `notify-state.yaml` (or a pending charge later posting with a new date or amount) may re-send an alert, so webhook receivers can deduplicate on `alert_key`. Delivered keys expire after 90 days only once no longer present in the full scan. Config/env errors, malformed `notify-state.yaml`, and failed deliveries exit `1` without printing URLs, tokens, or secrets; `--fail-on-high` exit `2` is preserved when delivery succeeds or sends zero new alerts. See [ADR 0007](docs/adr/0007-notify-state.md).
 
 ### MCP Server
 

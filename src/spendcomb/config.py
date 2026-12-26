@@ -2,16 +2,46 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from spendcomb._safe_io import load_bounded_yaml, reject_symlink_ancestors
 from spendcomb.csv_profiles import CsvProfile, parse_csv_profile
 from spendcomb.exceptions import ConfigurationError
+from spendcomb.models import SeverityType
 
 CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
+NotifierKind = Literal["webhook", "home_assistant"]
+
+_NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_HA_SERVICE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
+    "url": "url_env",
+    "base_url": "url_env",
+    "token": "token_env",
+    "secret": "secret_env",
+}
+_VALID_SEVERITIES = ("low", "medium", "high")
+_WEBHOOK_ALLOWED_KEYS = frozenset({"kind", "url_env", "secret_env", "min_severity", "timeout"})
+_HA_ALLOWED_KEYS = frozenset({"kind", "url_env", "token_env", "service", "min_severity", "timeout"})
+
+
+@dataclass(frozen=True)
+class NotifierConfig:
+    """Env-var-only notifier configuration (A1: no literal URLs, tokens, or secrets)."""
+
+    kind: NotifierKind
+    url_env: str
+    token_env: str | None = None
+    secret_env: str | None = None
+    service: str = "persistent_notification"
+    min_severity: SeverityType = "medium"
+    timeout: float = 10.0
 
 
 @dataclass(frozen=True)
@@ -44,6 +74,7 @@ class SpendCombConfig:
     csv_profiles: dict[str, CsvProfile] = field(default_factory=dict)
     csv_preset: str | None = None
     csv_rules: Path | None = None
+    notifiers: dict[str, NotifierConfig] = field(default_factory=dict)
 
 
 def _dec(
@@ -167,6 +198,7 @@ def load_config(path: Path | None) -> SpendCombConfig:
         csv_profiles=_csv_profiles(data),
         csv_preset=csv_preset,
         csv_rules=csv_rules,
+        notifiers=_notifiers(data),
     )
 
 
@@ -209,3 +241,117 @@ def _csv_amount_sign(raw: dict[str, Any]) -> CsvAmountSign:
     raise ConfigurationError(
         f"csv_amount_sign must be 'outflow_positive' or 'outflow_negative', got {val!r}"
     )
+
+
+def _require_env_name(entry: dict[str, Any], name: str, key: str) -> str:
+    val = entry.get(key)
+    if val is None:
+        raise ConfigurationError(f"notifiers.{name}.{key} is required")
+    if not isinstance(val, str) or not _ENV_NAME_RE.fullmatch(val):
+        raise ConfigurationError(
+            f"notifiers.{name}.{key} must be a valid environment variable name"
+        )
+    return val
+
+
+def _optional_env_name(entry: dict[str, Any], name: str, key: str) -> str | None:
+    if key not in entry or entry[key] is None:
+        return None
+    val = entry[key]
+    if not isinstance(val, str) or not _ENV_NAME_RE.fullmatch(val):
+        raise ConfigurationError(
+            f"notifiers.{name}.{key} must be a valid environment variable name"
+        )
+    return val
+
+
+def _parse_notifier_timeout(entry: dict[str, Any], name: str) -> float:
+    if "timeout" not in entry or entry["timeout"] is None:
+        return 10.0
+    raw_timeout = entry["timeout"]
+    if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float, Decimal)):
+        raise ConfigurationError(f"notifiers.{name}.timeout must be a finite positive number")
+    timeout = float(raw_timeout)
+    if not math.isfinite(timeout) or timeout <= 0.0:
+        raise ConfigurationError(f"notifiers.{name}.timeout must be a finite positive number")
+    return timeout
+
+
+def _parse_notifier_severity(
+    entry: dict[str, Any], name: str, default: SeverityType
+) -> SeverityType:
+    raw_sev = entry.get("min_severity")
+    if raw_sev is None:
+        return default
+    if isinstance(raw_sev, str) and raw_sev in _VALID_SEVERITIES:
+        return cast(SeverityType, raw_sev)
+    raise ConfigurationError(
+        f"notifiers.{name}.min_severity must be one of 'low', 'medium', or 'high'"
+    )
+
+
+def _check_notifier_keys(entry: dict[str, Any], name: str, allowed: frozenset[str]) -> None:
+    for key in entry:
+        if not isinstance(key, str):
+            raise ConfigurationError(f"notifiers.{name} keys must be strings")
+        if key in _FORBIDDEN_LITERAL_KEYS:
+            replacement = _FORBIDDEN_LITERAL_KEYS[key]
+            raise ConfigurationError(
+                f"notifiers.{name}.{key} is forbidden; configure {replacement} instead"
+            )
+        if key not in allowed:
+            raise ConfigurationError(f"Unknown key {key!r} in notifiers.{name}")
+
+
+def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
+    if not isinstance(raw_entry, dict):
+        raise ConfigurationError(f"notifiers.{name} must be a mapping")
+    for key in raw_entry:
+        if isinstance(key, str) and key in _FORBIDDEN_LITERAL_KEYS:
+            replacement = _FORBIDDEN_LITERAL_KEYS[key]
+            raise ConfigurationError(
+                f"notifiers.{name}.{key} is forbidden; configure {replacement} instead"
+            )
+    kind = raw_entry.get("kind")
+    if kind == "webhook":
+        _check_notifier_keys(raw_entry, name, _WEBHOOK_ALLOWED_KEYS)
+        return NotifierConfig(
+            kind="webhook",
+            url_env=_require_env_name(raw_entry, name, "url_env"),
+            secret_env=_optional_env_name(raw_entry, name, "secret_env"),
+            min_severity=_parse_notifier_severity(raw_entry, name, "medium"),
+            timeout=_parse_notifier_timeout(raw_entry, name),
+        )
+    if kind == "home_assistant":
+        _check_notifier_keys(raw_entry, name, _HA_ALLOWED_KEYS)
+        url_env = _require_env_name(raw_entry, name, "url_env")
+        token_env = _require_env_name(raw_entry, name, "token_env")
+        raw_service = raw_entry.get("service")
+        service = "persistent_notification" if raw_service is None else raw_service
+        if not isinstance(service, str) or not _HA_SERVICE_RE.fullmatch(service):
+            raise ConfigurationError(f"notifiers.{name}.service must match ^[a-z0-9_]{{1,64}}$")
+        return NotifierConfig(
+            kind="home_assistant",
+            url_env=url_env,
+            token_env=token_env,
+            service=service,
+            min_severity=_parse_notifier_severity(raw_entry, name, "high"),
+            timeout=_parse_notifier_timeout(raw_entry, name),
+        )
+    raise ConfigurationError(f"notifiers.{name}.kind must be 'webhook' or 'home_assistant'")
+
+
+def _notifiers(raw: dict[str, Any]) -> dict[str, NotifierConfig]:
+    val = raw.get("notifiers")
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ConfigurationError(f"notifiers must be a mapping, got {type(val).__name__}")
+    out: dict[str, NotifierConfig] = {}
+    for key, entry in val.items():
+        if not isinstance(key, str) or not _NOTIFIER_NAME_RE.fullmatch(key) or key == "all":
+            raise ConfigurationError(
+                "notifiers names must match ^[A-Za-z0-9_-]{1,64}$ and cannot be 'all'"
+            )
+        out[key] = _parse_single_notifier(key, entry)
+    return out

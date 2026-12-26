@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import hashlib
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Literal
@@ -29,6 +30,24 @@ def _require_decimal(value: Decimal, field_name: str) -> Decimal:
     if value.is_nan() or value.is_infinite():
         raise ValueError(f"{field_name} must be finite, got {value!r}")
     return value
+
+
+def canonical_decimal_str(value: Decimal) -> str:
+    """Format a finite Decimal canonically without scientific notation or trailing zeros."""
+    _require_decimal(value, "value")
+    if value == Decimal("0"):
+        return "0"
+    text = format(value.normalize(), "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
+
+
+def build_alert_key(rule_id: str, subject: str) -> str:
+    """Build a stable hashed alert key (`rule_id:<sha256[:24]>`) from rule and subject."""
+    payload = f"{rule_id}\x1f{subject}".encode()
+    digest = hashlib.sha256(payload).hexdigest()[:24]
+    return f"{rule_id}:{digest}"
 
 
 @dataclass(frozen=True)
@@ -130,6 +149,7 @@ class Finding:
     delta_amount: Decimal | None = None
     delta_pct: Decimal | None = None
     fingerprint: str | None = None
+    alert_key: str | None = None
 
 
 @dataclass(frozen=True)

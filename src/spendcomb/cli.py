@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import re
 import sys
 from collections.abc import Mapping, Sequence
@@ -29,7 +30,7 @@ from spendcomb.beancount_mutations import (
     persist_verdict_mutation,
     state_file_lock,
 )
-from spendcomb.config import SpendCombConfig, load_config
+from spendcomb.config import NotifierConfig, SpendCombConfig, load_config
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, LedgerRollbackError, SpendCombError
 from spendcomb.models import (
@@ -42,6 +43,9 @@ from spendcomb.models import (
     VerdictType,
 )
 from spendcomb.normalize import normalize_account, normalize_merchant
+from spendcomb.notifiers import HomeAssistantNotifier, WebhookNotifier
+from spendcomb.notifiers.webhook import filter_new_findings
+from spendcomb.notify_state import NotifyStateStore
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import markdown_safe_text, terminal_safe_text, validate_iso_date
 from spendcomb.state import (
@@ -140,6 +144,22 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
         "--fail-on-high",
         action="store_true",
         help="Exit 2 when any unreviewed high-severity finding is present.",
+    )
+    parser.add_argument(
+        "--notify",
+        default=None,
+        help="Send new alerts via configured notifier name or 'all' (updates notify-state.yaml).",
+    )
+    parser.add_argument(
+        "--notify-state",
+        type=Path,
+        default=None,
+        help="Path to notify-state.yaml (defaults beside --state or ./notify-state.yaml).",
+    )
+    parser.add_argument(
+        "--dry-run-notify",
+        action="store_true",
+        help="Preview alerts on stderr without env lookups, DNS, HTTP, or writes.",
     )
 
 
@@ -751,7 +771,223 @@ def _write_text_output(
     sys.stdout.write(f"\n{DISCLAIMER}\n")
 
 
-def _emit_scan_command(args: argparse.Namespace, result: ScanResult) -> int:
+def _resolve_notify_state_path(args: argparse.Namespace, state_path: Path | None) -> Path:
+    if args.notify_state is not None:
+        return _sanitize_cli_path(args.notify_state)
+    if state_path is not None:
+        return _sanitize_cli_path(state_path.parent / "notify-state.yaml")
+    return _sanitize_cli_path(Path("notify-state.yaml"))
+
+
+def _select_notifiers(
+    args: argparse.Namespace, cfg: SpendCombConfig
+) -> list[tuple[str, NotifierConfig]]:
+    raw_name = args.notify
+    if raw_name is None:
+        return []
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        raise ConfigurationError("--notify must be a notifier name or 'all'")
+    name = raw_name.strip()
+    if not cfg.notifiers:
+        raise ConfigurationError("No notifiers configured in spendcomb.yaml")
+    if name == "all":
+        return sorted(cfg.notifiers.items())
+    if name not in cfg.notifiers:
+        raise ConfigurationError(f"Unknown notifier {name!r}")
+    return [(name, cfg.notifiers[name])]
+
+
+def _resolve_notifier_env(
+    selected: Sequence[tuple[str, NotifierConfig]],
+) -> dict[str, dict[str, str | None]]:
+    resolved: dict[str, dict[str, str | None]] = {}
+    for name, ncfg in selected:
+        url = os.environ.get(ncfg.url_env)
+        if not url or not url.strip():
+            raise ConfigurationError(
+                f"Notifier {name!r} requires environment variable {ncfg.url_env} to be set"
+            )
+        token: str | None = None
+        secret: str | None = None
+        if ncfg.token_env is not None:
+            token = os.environ.get(ncfg.token_env)
+            if not token or not token.strip():
+                raise ConfigurationError(
+                    f"Notifier {name!r} requires environment variable {ncfg.token_env} to be set"
+                )
+        if ncfg.secret_env is not None:
+            secret = os.environ.get(ncfg.secret_env)
+            if not secret or not secret.strip():
+                raise ConfigurationError(
+                    f"Notifier {name!r} requires environment variable {ncfg.secret_env} to be set"
+                )
+        resolved[name] = {"url": url.strip(), "token": token, "secret": secret}
+    return resolved
+
+
+def _prepare_notifications(
+    args: argparse.Namespace,
+) -> tuple[
+    list[tuple[str, NotifierConfig]],
+    Path | None,
+    NotifyStateStore | None,
+    dict[str, dict[str, str | None]],
+    bool,
+]:
+    dry_run = bool(getattr(args, "dry_run_notify", False))
+    notify_arg = getattr(args, "notify", None)
+    if dry_run and notify_arg is None:
+        raise ConfigurationError("--dry-run-notify requires --notify")
+    if notify_arg is None:
+        return [], None, None, {}, False
+    cfg, state_path = _resolve_scan_config(args)
+    selected = _select_notifiers(args, cfg)
+    notify_state_path = _resolve_notify_state_path(args, state_path)
+    notify_store = NotifyStateStore.load(notify_state_path)
+    env_map = {} if dry_run else _resolve_notifier_env(selected)
+    return selected, notify_state_path, notify_store, env_map, cfg.allow_local_targets
+
+
+def _build_notifier(
+    ncfg: NotifierConfig,
+    creds: Mapping[str, str | None],
+    *,
+    seen_keys: set[str],
+    allow_local_targets: bool,
+) -> WebhookNotifier | HomeAssistantNotifier:
+    url = creds["url"] or ""
+    if ncfg.kind == "webhook":
+        return WebhookNotifier(
+            url,
+            secret=creds["secret"],
+            allow_local_targets=allow_local_targets,
+            min_severity=ncfg.min_severity,
+            seen_fingerprints=seen_keys,
+            timeout=ncfg.timeout,
+        )
+    return HomeAssistantNotifier(
+        url,
+        creds["token"] or "",
+        service=ncfg.service,
+        allow_local_targets=allow_local_targets,
+        min_severity=ncfg.min_severity,
+        seen_fingerprints=seen_keys,
+        timeout=ncfg.timeout,
+    )
+
+
+def _write_dry_run_preview(name: str, batch: Sequence[tuple[str, Finding]]) -> None:
+    if not batch:
+        sys.stderr.write(f"Dry run [{name}]: would send 0 new alert(s).\n")
+        return
+    sys.stderr.write(f"Dry run [{name}]: would send {len(batch)} new alert(s):\n")
+    for key, finding in batch:
+        sys.stderr.write(
+            f"  - [{finding.severity.upper()}] {terminal_safe_text(finding.rule_id)} "
+            f"{finding.amount} {finding.currency} {finding.event_date.isoformat()} "
+            f"key={terminal_safe_text(key)}\n"
+        )
+
+
+def _deliver_single_notifier(
+    name: str,
+    ncfg: NotifierConfig,
+    creds: Mapping[str, str | None],
+    *,
+    findings: Sequence[Finding],
+    active_keys: set[str],
+    as_of_date: datetime.date,
+    notify_state_path: Path,
+    notify_store: NotifyStateStore,
+    allow_local_targets: bool,
+) -> bool:
+    seen = notify_store.seen_keys(name)
+    batch = filter_new_findings(findings, min_severity=ncfg.min_severity, seen_fingerprints=seen)
+    if not batch:
+        return True
+    try:
+        notifier = _build_notifier(
+            ncfg,
+            creds,
+            seen_keys=seen,
+            allow_local_targets=allow_local_targets,
+        )
+        delivered_keys, ok = notifier.deliver(findings)
+    except (SpendCombError, OSError, ValueError):
+        sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
+        return False
+    if not ok:
+        sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
+        return False
+    with state_file_lock(notify_state_path):
+        latest = NotifyStateStore.load(notify_state_path)
+        latest.record_delivered_and_prune(
+            name,
+            delivered_keys,
+            active_keys=active_keys,
+            as_of_date=as_of_date,
+        )
+        latest.save(notify_state_path)
+    sys.stderr.write(f"Sent {len(delivered_keys)} alert(s) via notifier {name!r}.\n")
+    return True
+
+
+def _dispatch_notifications(
+    args: argparse.Namespace,
+    result: ScanResult,
+    filtered_findings: Sequence[Finding],
+    prepared: tuple[
+        list[tuple[str, NotifierConfig]],
+        Path | None,
+        NotifyStateStore | None,
+        dict[str, dict[str, str | None]],
+        bool,
+    ],
+) -> bool:
+    selected, notify_state_path, notify_store, env_map, allow_local_targets = prepared
+    if not selected or notify_state_path is None or notify_store is None:
+        return True
+    if getattr(args, "dry_run_notify", False):
+        for name, ncfg in selected:
+            batch = filter_new_findings(
+                filtered_findings,
+                min_severity=ncfg.min_severity,
+                seen_fingerprints=notify_store.seen_keys(name),
+            )
+            _write_dry_run_preview(name, batch)
+        return True
+    active_keys = {f.alert_key for f in result.findings if f.alert_key}
+    all_ok = True
+    for name, ncfg in selected:
+        ok = _deliver_single_notifier(
+            name,
+            ncfg,
+            env_map[name],
+            findings=filtered_findings,
+            active_keys=active_keys,
+            as_of_date=result.as_of_date,
+            notify_state_path=notify_state_path,
+            notify_store=notify_store,
+            allow_local_targets=allow_local_targets,
+        )
+        if not ok:
+            all_ok = False
+    return all_ok
+
+
+def _emit_scan_command(
+    args: argparse.Namespace,
+    result: ScanResult,
+    *,
+    notify_prepared: tuple[
+        list[tuple[str, NotifierConfig]],
+        Path | None,
+        NotifyStateStore | None,
+        dict[str, dict[str, str | None]],
+        bool,
+    ]
+    | None = None,
+) -> int:
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     findings = _filter_findings(args, result)
     filtered_result = replace(result, findings=tuple(findings))
@@ -762,6 +998,10 @@ def _emit_scan_command(args: argparse.Namespace, result: ScanResult) -> int:
         sys.stdout.write(json.dumps(payload, indent=2) + "\n")
     else:
         _write_text_output(args, filtered_result, findings)
+    if notify_prepared is not None and not _dispatch_notifications(
+        args, result, findings, notify_prepared
+    ):
+        return 1
     if args.fail_on_high and any(f.severity == "high" for f in findings):
         return 2
     return 0
@@ -995,12 +1235,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "refund":
             return _handle_refund(args)
         if args.command == "scan" and getattr(args, "annotate_ledger", False):
+            notify_prepared = _prepare_notifications(args)
             result = _run_scan_and_annotate(args)
         elif args.command == "scan" and getattr(args, "write", False):
             raise ConfigurationError("--write on scan requires --annotate-ledger")
         else:
+            notify_prepared = _prepare_notifications(args)
             result = _load_scan_result(args)
-        return _emit_scan_command(args, result)
+        return _emit_scan_command(args, result, notify_prepared=notify_prepared)
     except (
         SpendCombError,
         OSError,

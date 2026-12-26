@@ -70,21 +70,28 @@ def finding_fingerprint(finding: Finding) -> str:
     )
 
 
+def finding_dedup_key(finding: Finding) -> str:
+    """Return stable alert_key when present, else legacy rule|fp|tx_id fallback."""
+    if finding.alert_key:
+        return finding.alert_key
+    fp = finding_fingerprint(finding)
+    return f"{finding.rule_id}|{fp}|{finding.tx_id or ''}"
+
+
 def filter_new_findings(
     findings: Sequence[Finding],
     *,
     min_severity: SeverityType,
     seen_fingerprints: set[str],
 ) -> list[tuple[str, Finding]]:
-    """Filter findings by minimum severity and deduplicate against seen fingerprints."""
+    """Filter findings by minimum severity and deduplicate against seen alert keys."""
     floor = _SEVERITY_RANK[min_severity]
     batch: list[tuple[str, Finding]] = []
     batch_keys: set[str] = set()
     for finding in findings:
         if _SEVERITY_RANK.get(finding.severity, 0) < floor:
             continue
-        fp = finding_fingerprint(finding)
-        dedup_key = f"{finding.rule_id}|{fp}|{finding.tx_id or ''}"
+        dedup_key = finding_dedup_key(finding)
         if dedup_key in seen_fingerprints or dedup_key in batch_keys:
             continue
         batch_keys.add(dedup_key)
@@ -95,6 +102,7 @@ def filter_new_findings(
 def _serialize_finding(finding: Finding, fp: str) -> dict[str, str | None]:
     return {
         "fingerprint": fp,
+        "alert_key": finding.alert_key,
         "rule_id": finding.rule_id,
         "severity": finding.severity,
         "title": finding.title,
@@ -137,15 +145,15 @@ class WebhookNotifier:
         self._seen: set[str] = set() if seen_fingerprints is None else seen_fingerprints
         self.timeout = validate_notifier_timeout(timeout)
 
-    def notify(self, findings: Sequence[Finding]) -> int:
-        """POST unsent findings >= min_severity; record dedup keys only after 2xx."""
+    def deliver(self, findings: Sequence[Finding]) -> tuple[list[str], bool]:
+        """POST unsent findings >= min_severity; return (delivered_keys, succeeded)."""
         batch = filter_new_findings(
             findings,
             min_severity=self.min_severity,
             seen_fingerprints=self._seen,
         )
         if not batch:
-            return 0
+            return [], True
         payload = {
             "disclaimer": DISCLAIMER,
             "count": len(batch),
@@ -164,7 +172,12 @@ class WebhookNotifier:
         )
         status = send_pinned_request(opener, req, timeout=self.timeout)
         if status is not None and 200 <= status < 300:
-            for dedup_key, _ in batch:
-                self._seen.add(dedup_key)
-            return len(batch)
-        return 0
+            delivered_keys = [dedup_key for dedup_key, _ in batch]
+            self._seen.update(delivered_keys)
+            return delivered_keys, True
+        return [], False
+
+    def notify(self, findings: Sequence[Finding]) -> int:
+        """POST unsent findings >= min_severity; record dedup keys only after 2xx."""
+        delivered_keys, ok = self.deliver(findings)
+        return len(delivered_keys) if ok else 0
