@@ -420,15 +420,18 @@ class SpendCombExtension(FavaExtensionBase):
                 for sub in store.subscriptions.values()
                 if sub.expected_refund is not None and sub.refund_cleared_at is None
             ]
+            state_refund_slugs = frozenset(StateStore.load(self.state_path).subscriptions)
         except SubscriptionConflictError as exc:
             conflict_error = exc.public_message()
             result = ScanResult(as_of_date=as_of or datetime.date.today(), transactions_scanned=0)
             pending_refunds = []
+            state_refund_slugs = frozenset()
         high_count = sum(1 for f in result.findings if f.severity == "high")
         read_only = self.is_read_only()
         return {
             "result": result,
             "pending_refunds": pending_refunds,
+            "state_refund_slugs": state_refund_slugs,
             "high_count": high_count,
             "conflict_error": conflict_error,
             "disclaimer": DISCLAIMER,

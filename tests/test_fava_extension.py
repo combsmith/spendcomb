@@ -828,3 +828,42 @@ def test_fava_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) ->
     assert "<img src=x onerror=alert(1)>" not in xss_html
     assert "&lt;img src=x onerror=alert(1)&gt;" in xss_html
     assert "spendcomb-alert" in xss_html
+
+    # Codex PRRT_kwDOWfeIgs7JA8di: writable Fava withholds Clear button on bean-only refunds.
+    wr_dir = tmp_path / "wr_bean_ref"
+    wr_dir.mkdir()
+    wr_bean = wr_dir / "main.bean"
+    wr_subs = wr_dir / "subscriptions.bean"
+    wr_bean.write_text(
+        'option "title" "wr-ref"\n'
+        'option "operating_currency" "USD"\n'
+        '2026-01-01 custom "fava-extension" "spendcomb.fava" '
+        "\"{'state_path': 'state.yaml', 'read_only': False}\"\n"
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n",
+        encoding="utf-8",
+    )
+    wr_subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "bean-only-ref" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n'
+        "  canceled_at: 2026-11-01\n"
+        "  expected_refund: 14.99 USD\n"
+        "  refund_due_by: 2026-12-01\n",
+        encoding="utf-8",
+    )
+    wr_app = create_app([wr_bean], load=True)
+    wr_app.config["TESTING"] = True
+    wr_client = wr_app.test_client()
+    wr_root = wr_client.get("/", follow_redirects=False)
+    wr_slug = (
+        wr_root.headers["Location"].strip("/").split("/")[0]
+        if wr_root.status_code == 302
+        else "wr-ref"
+    )
+    wr_html = wr_client.get(f"/{wr_slug}/extension/SpendCombExtension/?as_of=2026-12-15").get_data(
+        as_text=True
+    )
+    assert "bean-only-ref" in wr_html
+    assert 'data-refund-clear="bean-only-ref"' not in wr_html
