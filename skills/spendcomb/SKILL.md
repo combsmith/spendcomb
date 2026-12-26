@@ -38,6 +38,10 @@ spendcomb scan path/to/main.bean statements/*.csv --source path/to/plaid-sync.js
 
 # Optional multivariate ML outlier pass (requires spendcomb[ml])
 spendcomb scan path/to/ledger.bean --enable-ml --json
+
+# Alert delivery via env-only notifiers (writes only notify-state.yaml, never state.yaml or ledgers)
+spendcomb scan path/to/ledger.bean --config spendcomb.yaml --notify all --dry-run-notify
+spendcomb scan path/to/ledger.bean --config spendcomb.yaml --state state.yaml --notify all
 ```
 
 Supported `--format` values: `auto`, `csv`, `ofx`, `plaid`, `simplefin`, `hledger`, `firefly`, `actual`, `beancount`.

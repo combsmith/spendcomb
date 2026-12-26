@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 from collections.abc import Sequence
 from dataclasses import replace
 from decimal import ROUND_HALF_UP, Decimal
@@ -27,6 +28,8 @@ from spendcomb.models import (
     ScanResult,
     SubscriptionSeries,
     Transaction,
+    build_alert_key,
+    canonical_decimal_str,
 )
 from spendcomb.normalize import normalize_merchant, reconcile_transactions
 from spendcomb.state import StateStore, tx_fingerprint
@@ -83,6 +86,55 @@ def _summarize_burn(
         for cur, val in sorted(trailing.items())
     )
     return annual_items, trailing_items
+
+
+def _finding_subject_label(
+    finding: Finding,
+    tx_by_id: dict[str, Transaction],
+    merchant_aliases: dict[str, str],
+) -> str:
+    if finding.merchant_key:
+        return finding.merchant_key
+    tx = tx_by_id.get(finding.tx_id) if finding.tx_id else None
+    if tx is not None:
+        return normalize_merchant(tx.payee, tx.narration, merchant_aliases)
+    return finding.rule_id
+
+
+def _assign_alert_keys(
+    findings: Sequence[Finding],
+    tx_by_id: dict[str, Transaction],
+    merchant_aliases: dict[str, str],
+) -> list[Finding]:
+    """Assign stable hashed alert_key values before verdict suppression."""
+    counts: dict[tuple[str, str, str, str, str, str], int] = {}
+    out: list[Finding] = []
+    for finding in findings:
+        if finding.alert_key is not None:
+            out.append(finding)
+            continue
+        amt_str = canonical_decimal_str(finding.amount)
+        subject_label = _finding_subject_label(finding, tx_by_id, merchant_aliases)
+        date_str = finding.event_date.isoformat()
+        counter_key = (
+            finding.rule_id,
+            finding.account,
+            finding.currency,
+            date_str,
+            amt_str,
+            subject_label,
+        )
+        occ = counts.get(counter_key, 0)
+        counts[counter_key] = occ + 1
+        key = build_alert_key(
+            finding.rule_id,
+            json.dumps(
+                [finding.account, finding.currency, date_str, amt_str, subject_label, occ],
+                separators=(",", ":"),
+            ),
+        )
+        out.append(replace(finding, alert_key=key))
+    return out
 
 
 def _filter_suppressed(
@@ -208,7 +260,8 @@ def run_scan(
         )
 
     tx_by_id = {tx.tx_id: tx for tx in hydrated}
-    findings = _filter_suppressed(raw_findings, tx_by_id, store)
+    keyed_findings = _assign_alert_keys(raw_findings, tx_by_id, cfg.merchant_aliases)
+    findings = _filter_suppressed(keyed_findings, tx_by_id, store)
     if cfg.lookback_days is not None:
         findings = [
             f for f in findings if (effective_date - f.event_date).days <= cfg.lookback_days

@@ -65,26 +65,16 @@ class HomeAssistantNotifier:
             return f"{self.base_url}/api/services/persistent_notification/create"
         return f"{self.base_url}/api/services/notify/{self.service}"
 
-    def notify(self, findings: Sequence[Finding]) -> int:
-        """Send one consolidated alert for unsent findings >= min_severity."""
-        batch = filter_new_findings(
-            findings,
-            min_severity=self.min_severity,
-            seen_fingerprints=self._seen,
-        )
-        if not batch:
-            return 0
+    def _send_chunk(self, chunk: Sequence[tuple[str, Finding]], *, total_count: int) -> bool:
         lines = [
             f"- [{f.severity.upper()}] {terminal_safe_text(f.rule_id)} "
             f"({f.amount} {f.currency} on {f.event_date.isoformat()}): "
             f"{terminal_safe_text(f.title)}"
-            for _, f in batch[:5]
+            for _, f in chunk
         ]
-        if len(batch) > 5:
-            lines.append(f"... and {len(batch) - 5} more findings.")
         lines.append(DISCLAIMER)
         payload = {
-            "title": f"SpendComb: {len(batch)} new {self.min_severity}+ alert(s)",
+            "title": f"SpendComb: {total_count} new {self.min_severity}+ alert(s)",
             "message": "\n".join(lines),
         }
         if self.service == "persistent_notification":
@@ -107,8 +97,31 @@ class HomeAssistantNotifier:
             pinned_address=pinned,
         )
         status = send_pinned_request(opener, req, timeout=self.timeout)
-        if status is not None and 200 <= status < 300:
-            for dedup_key, _ in batch:
-                self._seen.add(dedup_key)
-            return len(batch)
-        return 0
+        return status is not None and 200 <= status < 300
+
+    def deliver(self, findings: Sequence[Finding]) -> tuple[list[str], bool]:
+        """Send unsent findings >= min_severity in chunks of 5; record only 2xx chunks."""
+        batch = filter_new_findings(
+            findings,
+            min_severity=self.min_severity,
+            seen_fingerprints=self._seen,
+        )
+        if not batch:
+            return [], True
+        chunk_size = 5
+        delivered_keys: list[str] = []
+        all_ok = True
+        for start in range(0, len(batch), chunk_size):
+            chunk = batch[start : start + chunk_size]
+            if not self._send_chunk(chunk, total_count=len(batch)):
+                all_ok = False
+                continue
+            chunk_keys = [dedup_key for dedup_key, _ in chunk]
+            self._seen.update(chunk_keys)
+            delivered_keys.extend(chunk_keys)
+        return delivered_keys, all_ok
+
+    def notify(self, findings: Sequence[Finding]) -> int:
+        """Send one consolidated alert for unsent findings >= min_severity."""
+        delivered_keys, ok = self.deliver(findings)
+        return len(delivered_keys) if ok else 0
