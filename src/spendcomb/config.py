@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from spendcomb._safe_io import load_bounded_yaml
+from spendcomb.csv_profiles import CsvProfile, parse_csv_profile
 from spendcomb.exceptions import ConfigurationError
 
 CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
@@ -39,6 +40,9 @@ class SpendCombConfig:
     enable_ml: bool = False
     ml_min_samples: int = 12
     csv_amount_sign: CsvAmountSign = "outflow_positive"
+    csv_amount_sign_overridden: bool = False
+    csv_profiles: dict[str, CsvProfile] = field(default_factory=dict)
+    csv_preset: str | None = None
 
 
 def _dec(
@@ -153,7 +157,28 @@ def load_config(path: Path | None) -> SpendCombConfig:
         enable_ml=_bool(data, "enable_ml", False),
         ml_min_samples=_int(data, "ml_min_samples", 12, minimum=1),
         csv_amount_sign=_csv_amount_sign(data),
+        csv_amount_sign_overridden=data.get("csv_amount_sign") is not None,
+        csv_profiles=_csv_profiles(data),
     )
+
+
+def _csv_profiles(raw: dict[str, Any]) -> dict[str, CsvProfile]:
+    val = raw.get("csv_profiles")
+    if val is None:
+        return {}
+    if not isinstance(val, dict):
+        raise ConfigurationError(f"csv_profiles must be a mapping, got {type(val).__name__}")
+    out: dict[str, CsvProfile] = {}
+    for key, profile_raw in val.items():
+        if not isinstance(key, str):
+            raise ConfigurationError("csv_profiles keys must be strings")
+        clean_key = key.strip()
+        if clean_key in out:
+            raise ConfigurationError(
+                f"Duplicate csv_profiles key after trimming whitespace: {clean_key!r}"
+            )
+        out[clean_key] = parse_csv_profile(key, profile_raw)
+    return out
 
 
 def _csv_amount_sign(raw: dict[str, Any]) -> CsvAmountSign:

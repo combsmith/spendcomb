@@ -223,6 +223,37 @@ jobs:
           spendcomb scan examples/firefly_transactions.json --format firefly --markdown > /tmp/firefly.md
           spendcomb scan --sandbox > /dev/null
           test -s /tmp/report.html && test -s /tmp/scan.json && test -s /tmp/firefly.md
+          python -c '
+          from pathlib import Path
+          import os, subprocess, tempfile, time
+          fixtures = Path("tests/fixtures/csv")
+          cases = [
+              ("chase", fixtures / "chase.csv", None),
+              ("amex", fixtures / "amex.csv", None),
+              ("capital-one", fixtures / "capital-one.csv", None),
+              ("ing-de", fixtures / "ing-de.csv", "iso-8859-1"),
+              ("sparkasse-camt", fixtures / "sparkasse-camt.csv", "cp1252"),
+              ("auto", fixtures / "chase.csv", None),
+          ]
+          with tempfile.TemporaryDirectory(dir=os.environ.get("RUNNER_TEMP")) as td:
+              tmp = Path(td)
+              for name, src, enc in cases:
+                  target = src
+                  if enc is not None:
+                      target = tmp / f"{name}.csv"
+                      target.write_bytes(src.read_text(encoding="utf-8").encode(enc))
+                  out_html = tmp / f"{name}.html"
+                  t0 = time.monotonic()
+                  subprocess.run(
+                      ["spendcomb", "scan", str(target), "--csv-preset", name, "--html", str(out_html)],
+                      check=True,
+                      timeout=60,
+                  )
+                  elapsed = time.monotonic() - t0
+                  assert out_html.stat().st_size > 0
+                  assert elapsed <= 60.0, f"{name} exceeded 60s: {elapsed:.2f}s"
+                  print(f"OK preset {name}: {elapsed:.2f}s")
+          '
 
   secret-scan:
     name: Secret scan (gitleaks)

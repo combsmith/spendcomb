@@ -7,17 +7,25 @@ import datetime
 import hashlib
 import io
 import re
+from collections import Counter
+from collections.abc import Sequence
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Literal
 
-from spendcomb._safe_io import read_bounded_text
-from spendcomb.exceptions import ConfigurationError
+from spendcomb._safe_io import max_line_bytes, read_bounded_bytes
+from spendcomb.csv_profiles import (
+    MAX_PREAMBLE_ROWS,
+    AmountSign,
+    CsvProfile,
+    DecimalSeparator,
+    detect_csv_preset,
+    find_header_row_index,
+    match_preset_headers,
+)
+from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.models import Transaction, TxStatus, VerdictRecord
 from spendcomb.sanitizers import clean_text
-
-AmountSign = Literal["outflow_positive", "outflow_negative"]
-DecimalSeparator = Literal[".", ","]
 
 _DATE_KEYS = ("date", "posted_date", "transaction_date", "posted")
 _PAYEE_KEYS = ("payee", "merchant", "name", "description")
@@ -37,6 +45,9 @@ _YEAR_FIRST_DATE_RE = re.compile(
 )
 _CURRENCY_SYMBOLS = "$€£¥"
 _ALLOWED_AMOUNT_CHARS_RE = re.compile(r"^[0-9.,]+$")
+_ALLOWED_AMOUNT_CHARS_SPACE_RE = re.compile(r"^[0-9., \u00a0]+$")
+_SPACE_THOU_CHARS = (" ", "\u00a0")
+_SPACE_THOU_INFER_RE = re.compile(r"^[1-9]\d{0,2}(?:[ \u00a0]\d{3})+(?:[.,]\d+)?$")
 
 
 def _validate_format_options(
@@ -55,6 +66,26 @@ def _validate_format_options(
             f"Invalid decimal_separator={decimal_separator!r}; expected '.' or ','."
         )
     return normalized_fmt
+
+
+def _enforce_line_cap(raw: bytes) -> None:
+    cap = max_line_bytes()
+    for line_no, raw_line in enumerate(raw.splitlines(keepends=True), start=1):
+        if len(raw_line) > cap:
+            raise InputLimitError(
+                f"CSV line {line_no} exceeds {cap} bytes (SPENDCOMB_MAX_LINE_BYTES)"
+            )
+
+
+def _decode_csv_bytes(raw: bytes, *, encoding: str, strict: bool) -> str:
+    if strict:
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError) as exc:
+            raise ConfigurationError(
+                f"Failed to decode CSV with encoding={encoding!r}: {exc}"
+            ) from exc
+    return raw.decode(encoding, errors="replace")
 
 
 def _pick(row: dict[str, str], keys: tuple[str, ...]) -> str:
@@ -119,7 +150,7 @@ def _infer_date_order(rows: list[tuple[int, dict[str, str]]]) -> str | None:
         if first > 12 and second > 12:
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} has invalid date {token!r}; "
-                "convert dates to YYYY-MM-DD or pass date_format."
+                "convert dates to YYYY-MM-DD, pass date_format, or use --csv-preset / csv_profiles."
             )
         if first > 12:
             row_order = "%d/%m/%Y"
@@ -132,14 +163,15 @@ def _infer_date_order(rows: list[tuple[int, dict[str, str]]]) -> str | None:
         if evidence is not None and evidence != row_order:
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} conflicts with earlier date order "
-                f"({token!r}); convert dates to YYYY-MM-DD or pass date_format."
+                f"({token!r}); convert dates to YYYY-MM-DD, pass date_format, "
+                "or use --csv-preset / csv_profiles."
             )
         evidence = row_order
     if first_ambig is not None and evidence is None:
         ln, col, token = first_ambig
         raise ConfigurationError(
             f"CSV line {ln} column {col!r} has ambiguous slash date {token!r}; "
-            "convert dates to YYYY-MM-DD or pass date_format."
+            "convert dates to YYYY-MM-DD, pass date_format, or use --csv-preset / csv_profiles."
         )
     return evidence
 
@@ -177,7 +209,13 @@ def _parse_date(
     )
 
 
-def _strip_amount_decorations(raw: str, *, line_no: int, col: str) -> tuple[str, bool]:
+def _strip_amount_decorations(
+    raw: str,
+    *,
+    line_no: int,
+    col: str,
+    thousands_separator: str | None = None,
+) -> tuple[str, bool]:
     text = raw.strip()
     stripped_cur = False
     if text and text[0] in _CURRENCY_SYMBOLS:
@@ -203,7 +241,12 @@ def _strip_amount_decorations(raw: str, *, line_no: int, col: str) -> tuple[str,
         stripped_cur = True
     if not stripped_cur and text and text[-1] in _CURRENCY_SYMBOLS:
         text = text[:-1].strip()
-    if not text or not _ALLOWED_AMOUNT_CHARS_RE.fullmatch(text):
+    allowed_re = (
+        _ALLOWED_AMOUNT_CHARS_SPACE_RE
+        if thousands_separator in _SPACE_THOU_CHARS
+        else _ALLOWED_AMOUNT_CHARS_RE
+    )
+    if not text or not allowed_re.fullmatch(text):
         raise ConfigurationError(
             f"CSV line {line_no} column {col!r} has invalid numeric amount {raw!r}; "
             "provide a plain decimal value."
@@ -217,6 +260,7 @@ def _classify_decimal_evidence(
     raw: str,
     line_no: int,
     col: str,
+    thousands_separator: str | None = None,
 ) -> Literal[".", ",", "ambig", "none"]:
     has_dot = "." in digits
     has_comma = "," in digits
@@ -228,6 +272,11 @@ def _classify_decimal_evidence(
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r}; "
                 "pass decimal_separator='.' or ','."
+            )
+        if thousands_separator is not None and thou_sep != thousands_separator:
+            raise ConfigurationError(
+                f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r} "
+                f"for thousands_separator={thousands_separator!r}; pass decimal_separator."
             )
         return dec_sep
     if not has_dot and not has_comma:
@@ -248,16 +297,37 @@ def _classify_decimal_evidence(
         )
     if digits.count(sep) > 1:
         multi_re = rf"^[1-9]\d{{0,2}}(?:{re.escape(sep)}\d{{3}})+$"
-        if not re.fullmatch(multi_re, digits):
+        if (
+            thousands_separator == ""
+            or (thousands_separator in (".", ",") and sep != thousands_separator)
+            or not re.fullmatch(multi_re, digits)
+        ):
             raise ConfigurationError(
                 f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r}; "
                 "pass decimal_separator='.' or ','."
             )
         return other
-    return "ambig" if len(digits.split(sep)[1]) == 3 else sep
+    if len(digits.split(sep)[1]) == 3:
+        if thousands_separator == "":
+            return sep
+        if thousands_separator == sep:
+            if not re.fullmatch(rf"^[1-9]\d{{0,2}}{re.escape(sep)}\d{{3}}$", digits):
+                raise ConfigurationError(
+                    f"CSV line {line_no} column {col!r} has malformed decimal grouping {raw!r}; "
+                    "pass decimal_separator='.' or ','."
+                )
+            return "none"
+        if thousands_separator is not None:
+            return sep
+        return "ambig"
+    return sep
 
 
-def _infer_decimal_separator(rows: list[tuple[int, dict[str, str]]]) -> DecimalSeparator | None:
+def _infer_decimal_separator(
+    rows: list[tuple[int, dict[str, str]]],
+    *,
+    thousands_separator: str | None = None,
+) -> DecimalSeparator | None:
     """Infer whole-file decimal separator matching _resolve_amount column precedence."""
     evidence: DecimalSeparator | None = None
     first_ambig: tuple[int, str, str] | None = None
@@ -274,8 +344,28 @@ def _infer_decimal_separator(rows: list[tuple[int, dict[str, str]]]) -> DecimalS
         for col, raw in candidates:
             if not raw:
                 continue
-            digits, _ = _strip_amount_decorations(raw, line_no=line_no, col=col)
-            kind = _classify_decimal_evidence(digits, raw=raw, line_no=line_no, col=col)
+            digits, _ = _strip_amount_decorations(
+                raw,
+                line_no=line_no,
+                col=col,
+                thousands_separator=thousands_separator,
+            )
+            if thousands_separator in _SPACE_THOU_CHARS and any(
+                ch in digits for ch in _SPACE_THOU_CHARS
+            ):
+                if not _SPACE_THOU_INFER_RE.fullmatch(digits):
+                    raise ConfigurationError(
+                        f"CSV line {line_no} column {col!r} has malformed decimal "
+                        f"grouping {raw!r}; pass decimal_separator='.' or ','."
+                    )
+                digits = digits.replace(" ", "").replace("\u00a0", "")
+            kind = _classify_decimal_evidence(
+                digits,
+                raw=raw,
+                line_no=line_no,
+                col=col,
+                thousands_separator=thousands_separator,
+            )
             if kind == "none":
                 continue
             if kind == "ambig":
@@ -292,7 +382,7 @@ def _infer_decimal_separator(rows: list[tuple[int, dict[str, str]]]) -> DecimalS
         ln, col, raw = first_ambig
         raise ConfigurationError(
             f"CSV line {ln} column {col!r} has ambiguous amount {raw!r}; "
-            "pass decimal_separator='.' or ','."
+            "pass decimal_separator='.' or ',', or use --csv-preset / csv_profiles."
         )
     return evidence
 
@@ -301,22 +391,47 @@ def _parse_decimal(
     raw: str,
     *,
     decimal_separator: DecimalSeparator = ".",
+    thousands_separator: str | None = None,
     line_no: int = 0,
     col: str = "amount",
 ) -> Decimal:
-    digits, neg = _strip_amount_decorations(raw, line_no=line_no, col=col)
-    thou_sep = "," if decimal_separator == "." else "."
-    dec_re = re.escape(decimal_separator)
-    thou_re = re.escape(thou_sep)
-    pattern = re.compile(
-        rf"^(?:[1-9]\d{{0,2}}(?:{thou_re}\d{{3}})+(?:{dec_re}\d+)?|\d+(?:{dec_re}\d+)?|{dec_re}\d+)$"
+    digits, neg = _strip_amount_decorations(
+        raw,
+        line_no=line_no,
+        col=col,
+        thousands_separator=thousands_separator,
     )
+    dec_re = re.escape(decimal_separator)
+    if thousands_separator == "":
+        pattern = re.compile(rf"^(?:\d+(?:{dec_re}\d+)?|{dec_re}\d+)$")
+        stripped = digits
+    else:
+        if thousands_separator is None:
+            thou_sep = "," if decimal_separator == "." else "."
+            thou_re = re.escape(thou_sep)
+            stripped = digits.replace(thou_sep, "")
+        elif thousands_separator in _SPACE_THOU_CHARS:
+            thou_re = r"[ \u00a0]"
+            stripped = digits.replace(" ", "").replace("\u00a0", "")
+        else:
+            if thousands_separator == decimal_separator:
+                raise ConfigurationError(
+                    f"CSV line {line_no} column {col!r} has conflicting "
+                    f"decimal_separator={decimal_separator!r} and "
+                    f"thousands_separator={thousands_separator!r}."
+                )
+            thou_re = re.escape(thousands_separator)
+            stripped = digits.replace(thousands_separator, "")
+        pattern = re.compile(
+            rf"^(?:[1-9]\d{{0,2}}(?:{thou_re}\d{{3}})+(?:{dec_re}\d+)?|"
+            rf"\d+(?:{dec_re}\d+)?|{dec_re}\d+)$"
+        )
     if not pattern.fullmatch(digits):
         raise ConfigurationError(
             f"CSV line {line_no} column {col!r} has invalid decimal {raw!r} for "
             f"decimal_separator={decimal_separator!r}; pass decimal_separator='.' or ','."
         )
-    normalized = digits.replace(thou_sep, "").replace(decimal_separator, ".")
+    normalized = stripped.replace(decimal_separator, ".")
     if neg:
         normalized = f"-{normalized}"
     try:
@@ -334,6 +449,7 @@ def _resolve_amount(
     amount_sign: AmountSign,
     *,
     decimal_separator: DecimalSeparator,
+    thousands_separator: str | None = None,
     line_no: int,
 ) -> Decimal:
     amt_col, raw_amt = _pick_with_col(row, _AMOUNT_KEYS)
@@ -341,6 +457,7 @@ def _resolve_amount(
         value = _parse_decimal(
             raw_amt,
             decimal_separator=decimal_separator,
+            thousands_separator=thousands_separator,
             line_no=line_no,
             col=amt_col,
         )
@@ -357,6 +474,7 @@ def _resolve_amount(
             _parse_decimal(
                 raw_debit,
                 decimal_separator=decimal_separator,
+                thousands_separator=thousands_separator,
                 line_no=line_no,
                 col=debit_col,
             )
@@ -369,6 +487,7 @@ def _resolve_amount(
             _parse_decimal(
                 raw_credit,
                 decimal_separator=decimal_separator,
+                thousands_separator=thousands_separator,
                 line_no=line_no,
                 col=credit_col,
             )
@@ -377,10 +496,14 @@ def _resolve_amount(
         else Decimal("0")
     )
     if debit_dec > 0 and credit_dec > 0:
-        return debit_dec - credit_dec
+        raise ConfigurationError(
+            f"CSV line {line_no} has non-zero values in both debit and credit columns"
+        )
     if credit_dec > 0:
         return -credit_dec
-    return debit_dec
+    if debit_dec > 0:
+        return debit_dec
+    return Decimal("0")
 
 
 def _resolve_status(raw: str) -> TxStatus:
@@ -397,6 +520,7 @@ def _row_to_transaction(
     date_format: str | None,
     inferred_order: str | None,
     decimal_separator: DecimalSeparator,
+    thousands_separator: str | None = None,
     line_no: int,
 ) -> Transaction:
     date_col, date_raw = _pick_with_col(row, _DATE_KEYS)
@@ -413,6 +537,7 @@ def _row_to_transaction(
         row,
         amount_sign,
         decimal_separator=decimal_separator,
+        thousands_separator=thousands_separator,
         line_no=line_no,
     )
     account = clean_text(_pick(row, _ACCOUNT_KEYS)) or default_account
@@ -446,31 +571,255 @@ def _row_to_transaction(
     )
 
 
+def _resolve_profile_indices(
+    header: Sequence[str] | None,
+    col_map: dict[str, str | int],
+    *,
+    profile_label: str,
+    allow_missing_optional: bool = False,
+) -> dict[str, int]:
+    cleaned_header = [cell.lstrip("\ufeff").strip() for cell in header] if header else []
+    required_fields = {"date", "amount", "debit", "credit"}
+    indices: dict[str, int] = {}
+    for logical, spec in col_map.items():
+        if isinstance(spec, int):
+            indices[logical] = spec
+            continue
+        matches = [i for i, h in enumerate(cleaned_header) if h == spec]
+        if not matches:
+            if allow_missing_optional and logical not in required_fields:
+                continue
+            raise ConfigurationError(
+                f"CSV profile {profile_label!r} column {spec!r} (for {logical!r}) not found "
+                f"in header {cleaned_header}"
+            )
+        if len(matches) > 1:
+            raise ConfigurationError(
+                f"CSV profile {profile_label!r} column {spec!r} (for {logical!r}) is duplicated "
+                f"in header {cleaned_header}; reference it by 0-based index instead."
+            )
+        indices[logical] = matches[0]
+    return indices
+
+
+def _profile_row_to_dict(
+    row: Sequence[str],
+    indices: dict[str, int],
+    *,
+    line_no: int,
+) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for logical, idx in indices.items():
+        val = row[idx].strip() if idx < len(row) else ""
+        if logical == "card_suffix" and val:
+            out["account"] = f"Card Ending {val}"
+        elif logical != "card_suffix":
+            out[logical] = val
+    if not out.get("date"):
+        raise ConfigurationError(
+            f"CSV line {line_no} column 'date' is missing; "
+            "check skip_rows or column mapping in csv_profiles."
+        )
+    return out
+
+
+def _load_with_profile(
+    raw_bytes: bytes,
+    *,
+    profile: CsvProfile | None,
+    preset_name: str | None,
+    amount_sign_override: AmountSign | None,
+    default_account_override: str | None,
+    default_currency_override: str | None,
+    date_format_override: str | None,
+    decimal_separator_override: DecimalSeparator | None,
+) -> list[Transaction]:
+    detected_idx: int | None = None
+    active_label = preset_name or "custom"
+    if profile is None:
+        active_label, active_profile, detected_idx = detect_csv_preset(raw_bytes)
+    else:
+        active_profile = profile
+    text = _decode_csv_bytes(raw_bytes, encoding=active_profile.encoding, strict=True).lstrip(
+        "\ufeff"
+    )
+    physical_rows: list[tuple[int, list[str]]] = []
+    try:
+        reader = csv.reader(io.StringIO(text, newline=""), delimiter=active_profile.delimiter)
+        for raw_row in reader:
+            physical_rows.append((reader.line_num, raw_row))
+    except csv.Error as exc:
+        raise ConfigurationError(
+            f"Malformed CSV input for profile {active_label!r}: {exc}"
+        ) from exc
+    non_empty_all = [
+        (line_no, raw_row)
+        for line_no, raw_row in physical_rows
+        if any(cell.strip() for cell in raw_row)
+    ]
+    if not non_empty_all:
+        return []
+
+    if detected_idx is not None:
+        header_row: list[str] | None = non_empty_all[detected_idx][1]
+        data_rows = non_empty_all[detected_idx + 1 :]
+    elif active_profile.search_preamble and active_profile.expected_headers:
+        found = find_header_row_index(
+            [r for _, r in non_empty_all],
+            active_profile,
+            max_scan=MAX_PREAMBLE_ROWS,
+        )
+        if found is None:
+            raise ConfigurationError(
+                f"CSV header matching preset {active_label!r} not found within the first "
+                f"{MAX_PREAMBLE_ROWS} non-empty rows."
+            )
+        header_row = non_empty_all[found][1]
+        data_rows = non_empty_all[found + 1 :]
+    elif active_profile.has_header:
+        after_skip = physical_rows[active_profile.skip_rows :]
+        non_empty_after = [
+            (line_no, raw_row)
+            for line_no, raw_row in after_skip
+            if any(cell.strip() for cell in raw_row)
+        ]
+        if not non_empty_after:
+            raise ConfigurationError(
+                f"CSV skip_rows={active_profile.skip_rows} skips all {len(physical_rows)} rows"
+            )
+        header_row = non_empty_after[0][1]
+        if active_profile.expected_headers:
+            match_preset_headers(header_row, active_profile, active_label)
+        data_rows = non_empty_after[1:]
+    else:
+        if active_profile.skip_rows >= len(physical_rows):
+            raise ConfigurationError(
+                f"CSV skip_rows={active_profile.skip_rows} skips all {len(physical_rows)} rows"
+            )
+        header_row = None
+        data_rows = [
+            (line_no, raw_row)
+            for line_no, raw_row in physical_rows[active_profile.skip_rows :]
+            if any(cell.strip() for cell in raw_row)
+        ]
+
+    indices = _resolve_profile_indices(
+        header_row,
+        active_profile.column_map(),
+        profile_label=active_label,
+        allow_missing_optional=bool(active_profile.expected_headers),
+    )
+    rows: list[tuple[int, dict[str, str]]] = [
+        (line_no, _profile_row_to_dict(raw_row, indices, line_no=line_no))
+        for line_no, raw_row in data_rows
+    ]
+    if not rows:
+        return []
+
+    eff_fmt = (
+        date_format_override if date_format_override is not None else active_profile.date_format
+    )
+    eff_dec = (
+        decimal_separator_override
+        if decimal_separator_override is not None
+        else active_profile.decimal_separator
+    )
+    if eff_dec is not None and active_profile.thousands_separator == eff_dec:
+        raise ConfigurationError(
+            f"CSV profile {active_label!r} has conflicting decimal_separator={eff_dec!r} "
+            f"and thousands_separator={active_profile.thousands_separator!r}."
+        )
+    eff_sign = amount_sign_override or active_profile.amount_sign
+    eff_acct = default_account_override or active_profile.default_account
+    eff_cur = default_currency_override or active_profile.default_currency
+
+    inferred_order = None if eff_fmt is not None else _infer_date_order(rows)
+    default_dec: DecimalSeparator = "," if active_profile.thousands_separator == "." else "."
+    resolved_sep: DecimalSeparator = (
+        eff_dec
+        if eff_dec is not None
+        else (
+            _infer_decimal_separator(
+                rows,
+                thousands_separator=active_profile.thousands_separator,
+            )
+            or default_dec
+        )
+    )
+    seen_ids: dict[str, int] = {}
+    return [
+        _row_to_transaction(
+            row,
+            amount_sign=eff_sign,
+            default_account=eff_acct,
+            default_currency=eff_cur,
+            seen_ids=seen_ids,
+            date_format=eff_fmt,
+            inferred_order=inferred_order,
+            decimal_separator=resolved_sep,
+            thousands_separator=active_profile.thousands_separator,
+            line_no=line_no,
+        )
+        for line_no, row in rows
+    ]
+
+
 def load_csv_transactions(
     path: Path,
     *,
-    amount_sign: AmountSign = "outflow_positive",
-    default_account: str = "CSV:Default",
-    default_currency: str = "USD",
+    amount_sign: AmountSign | None = None,
+    default_account: str | None = None,
+    default_currency: str | None = None,
     date_format: str | None = None,
     decimal_separator: DecimalSeparator | None = None,
+    profile: CsvProfile | None = None,
+    preset_name: str | None = None,
 ) -> list[Transaction]:
     """Parse transactions from a bounded CSV export file without silent misreads."""
     normalized_fmt = _validate_format_options(date_format, decimal_separator)
-    text = read_bounded_text(path).lstrip("\ufeff")
-    reader = csv.DictReader(io.StringIO(text))
-    if not reader.fieldnames:
-        return []
+    raw_bytes = read_bounded_bytes(path)
+    _enforce_line_cap(raw_bytes)
+    if profile is None and preset_name is not None and preset_name != "auto":
+        raise ConfigurationError(
+            f"preset_name={preset_name!r} requires profile=CsvProfile (or preset_name='auto')."
+        )
+    if profile is not None or preset_name == "auto":
+        return _load_with_profile(
+            raw_bytes,
+            profile=profile,
+            preset_name=preset_name,
+            amount_sign_override=amount_sign,
+            default_account_override=default_account,
+            default_currency_override=default_currency,
+            date_format_override=normalized_fmt,
+            decimal_separator_override=decimal_separator,
+        )
+    text = _decode_csv_bytes(raw_bytes, encoding="utf-8", strict=True).lstrip("\ufeff")
     rows: list[tuple[int, dict[str, str]]] = []
-    for raw_row in reader:
-        normalized = {
-            k.lstrip("\ufeff").strip().lower().replace(" ", "_"): (v if v is not None else "")
-            for k, v in raw_row.items()
-            if k is not None
-        }
-        if not any(v.strip() for v in normalized.values()):
-            continue
-        rows.append((reader.line_num, normalized))
+    try:
+        reader = csv.DictReader(io.StringIO(text, newline=""))
+        if not reader.fieldnames:
+            return []
+        norm_names = [
+            f.lstrip("\ufeff").strip().lower().replace(" ", "_") for f in reader.fieldnames
+        ]
+        name_counts = Counter(norm_names)
+        dups = sorted(n for n, c in name_counts.items() if n and c > 1)
+        if dups:
+            raise ConfigurationError(
+                f"CSV header contains duplicate column(s) {dups}; use --csv-preset or csv_profiles."
+            )
+        for raw_row in reader:
+            normalized = {
+                k.lstrip("\ufeff").strip().lower().replace(" ", "_"): (v if v is not None else "")
+                for k, v in raw_row.items()
+                if k is not None
+            }
+            if not any(v.strip() for v in normalized.values()):
+                continue
+            rows.append((reader.line_num, normalized))
+    except csv.Error as exc:
+        raise ConfigurationError(f"Malformed CSV input: {exc}") from exc
     if not rows:
         return []
     inferred_order = None if normalized_fmt is not None else _infer_date_order(rows)
@@ -483,9 +832,9 @@ def load_csv_transactions(
     return [
         _row_to_transaction(
             row,
-            amount_sign=amount_sign,
-            default_account=default_account,
-            default_currency=default_currency,
+            amount_sign=amount_sign or "outflow_positive",
+            default_account=default_account or "CSV:Default",
+            default_currency=default_currency or "USD",
             seen_ids=seen_ids,
             date_format=normalized_fmt,
             inferred_order=inferred_order,
@@ -505,19 +854,32 @@ class CsvAdapter:
         self,
         path: Path,
         *,
-        amount_sign: AmountSign = "outflow_positive",
-        default_account: str = "CSV:Default",
-        default_currency: str = "USD",
+        amount_sign: AmountSign | None = None,
+        default_account: str | None = None,
+        default_currency: str | None = None,
         date_format: str | None = None,
         decimal_separator: DecimalSeparator | None = None,
+        profile: CsvProfile | None = None,
+        preset_name: str | None = None,
     ) -> None:
         normalized_fmt = _validate_format_options(date_format, decimal_separator)
+        if (
+            profile is not None
+            and decimal_separator is not None
+            and profile.thousands_separator == decimal_separator
+        ):
+            raise ConfigurationError(
+                f"CSV profile decimal_separator={decimal_separator!r} conflicts with "
+                f"thousands_separator={profile.thousands_separator!r}."
+            )
         self.path = path
         self.amount_sign = amount_sign
         self.default_account = default_account
         self.default_currency = default_currency
         self.date_format = normalized_fmt
         self.decimal_separator = decimal_separator
+        self.profile = profile
+        self.preset_name = preset_name
 
     def load_transactions(self) -> list[Transaction]:
         """Load normalized transactions from the configured CSV file."""
@@ -528,6 +890,8 @@ class CsvAdapter:
             default_currency=self.default_currency,
             date_format=self.date_format,
             decimal_separator=self.decimal_separator,
+            profile=self.profile,
+            preset_name=self.preset_name,
         )
 
     def apply_verdict(self, verdict: VerdictRecord, *, write: bool = False) -> bool:

@@ -22,3 +22,20 @@ merchant_aliases:
 
 dormant_accounts:
   - "Liabilities:DormantCard"
+
+# Optional custom CSV profiles referenced with: spendcomb scan file.csv --csv-preset my-bank
+csv_profiles:
+  euro-checking:
+    delimiter: ";"
+    encoding: "utf-8"
+    skip_rows: 1
+    date_format: "%d/%m/%Y"
+    decimal_separator: ","
+    thousands_separator: "."
+    amount_sign: "outflow_negative"
+    default_account: "Assets:EuroChecking"
+    default_currency: "EUR"
+    columns:
+      date: "Booking"
+      payee: "Merchant"
+      amount: "Amount"

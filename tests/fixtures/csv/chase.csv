@@ -1,0 +1,4 @@
+Transaction Date,Post Date,Description,Category,Type,Amount,Memo
+11/01/2026,11/02/2026,STREAMFLIX DEMO,Bills,Sale,-15.99,Monthly plan
+11/05/2026,11/06/2026,EXAMPLE GROCER,Groceries,Sale,-42.50,
+11/10/2026,11/11/2026,STREAMFLIX DEMO,Bills,Return,15.99,Refund credit
