@@ -207,14 +207,24 @@ def test_beancount_batch_annotate_property_idempotent_and_valid(
         _, errors, _ = _load_beancount_uncached(main)
         assert errors == []
         main_txt = main_bytes.decode("utf-8")
+        sub_txt = sub_bytes.decode("utf-8")
+        main_hdr = main_txt.splitlines()[4]
+        sub_hdr = sub_txt.splitlines()[0]
         if not flag_tx:
-            assert '2026-12-01 * "' in main_txt
-            assert "#anomaly" not in main_txt
+            assert main_hdr.startswith('2026-12-01 * "')
+            assert sub_hdr.startswith('2026-12-02 * "')
+            assert "#anomaly" not in main_hdr.split(";", 1)[0]
+            assert "#anomaly" not in sub_hdr.split(";", 1)[0]
         else:
-            assert '2026-12-01 ! "' in main_txt
-            assert "#anomaly" in main_txt
+            assert main_hdr.startswith('2026-12-01 ! "')
+            assert sub_hdr.startswith('2026-12-02 ! "')
+            assert "#anomaly" in main_hdr.split(";", 1)[0]
+            assert "#anomaly" in sub_hdr.split(";", 1)[0]
         if use_crlf:
-            assert "\r\n" in main_txt
+            assert "\r\n" in main_txt and "\n" not in main_txt.replace("\r\n", "")
+            assert "\r\n" in sub_txt and "\n" not in sub_txt.replace("\r\n", "")
+        else:
+            assert "\r" not in main_txt and "\r" not in sub_txt
         second = adapter.annotate_findings_batch(findings, write=True)
         assert second.annotated == 0
         assert second.already_up_to_date == 2

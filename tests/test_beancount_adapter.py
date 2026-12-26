@@ -1059,7 +1059,7 @@ def test_annotate_findings_batch_default_and_flagged_multi_file(tmp_path: Path) 
     import os
     import shutil
 
-    from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
+    from spendcomb.adapters.beancount_adapter import BatchAnnotateResult, _ledger_lock
     from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
     from spendcomb.engine import run_scan
     from spendcomb.models import Finding
@@ -1180,6 +1180,10 @@ def test_annotate_findings_batch_default_and_flagged_multi_file(tmp_path: Path) 
     assert 'anomaly_score: "0.99"' not in main_after
     assert "spendcomb_tagged" not in main_after
     assert "spendcomb_flagged" not in main_after
+    ns_block = main_after.split('2026-12-07 * "NoScore"', 1)[1]
+    assert 'spendcomb_status: "flagged"' in ns_block
+    assert 'anomaly_rule: "price_hike"' in ns_block
+    assert 'anomaly_detail: "No score rule"' in ns_block
     assert outside.read_text(encoding="utf-8").count("spendcomb_status") == 0
     assert main_after.count('spendcomb_status: "reviewed"') == 1
     assert main_after.count('spendcomb_verdict: "custom_keep"') == 1
@@ -1203,13 +1207,15 @@ def test_annotate_findings_batch_default_and_flagged_multi_file(tmp_path: Path) 
     flagging = BeancountAdapter(main, flag_transactions=True)
     pre_loaded = real_load(main)
     load_count = 0
-    with patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _spy_load):
-        flagged_res, post_entries = flagging._annotate_findings_batch_locked(
-            findings, write=True, pre_loaded=pre_loaded
+    with (
+        patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _spy_load),
+        _ledger_lock(flagging.ledger_root),
+    ):
+        flagged_res = flagging.annotate_findings_batch(
+            findings, write=True, lock_held=True, pre_loaded=pre_loaded
         )
-    # With pre_loaded supplied, only the post-commit validation load runs (1 load total).
+    # With lock_held=True + pre_loaded, only the post-commit validation load runs (1 load total).
     assert load_count == 1
-    assert post_entries is not None
     assert flagged_res.annotated == 3
     flagged_main = main.read_text(encoding="utf-8")
     assert '2026-12-01 ! "WinCo" "First wins" #anomaly ; keep note\n' in flagged_main
@@ -1277,3 +1283,101 @@ def test_annotate_findings_batch_rolls_back_all_files_on_error(tmp_path: Path) -
         adapter.annotate_findings_batch(findings, write=True)  # type: ignore[arg-type]
     assert main.read_text(encoding="utf-8") == main_src
     assert inc.read_text(encoding="utf-8") == inc_src
+
+    # Mid-write OSError rolls back all touched files and wraps as LedgerRollbackError (AC #6).
+    real_restore = BeancountAdapter._restore_target
+    write_calls = 0
+
+    def _fail_second_write(target: Path, original: str, orig_mode: int) -> None:
+        nonlocal write_calls
+        write_calls += 1
+        if write_calls == 2:
+            raise OSError("disk full")
+        real_restore(target, original, orig_mode)
+
+    with (
+        patch.object(BeancountAdapter, "_restore_target", staticmethod(_fail_second_write)),
+        pytest.raises(LedgerRollbackError, match="disk full"),
+    ):
+        adapter.annotate_findings_batch(findings, write=True)  # type: ignore[arg-type]
+    assert main.read_text(encoding="utf-8") == main_src
+    assert inc.read_text(encoding="utf-8") == inc_src
+
+
+def test_annotate_findings_batch_sanitizes_rejects_nonfinite_and_verdict_lifecycle(
+    tmp_path: Path,
+) -> None:
+    main = tmp_path / "edge.bean"
+    src = (
+        'option "operating_currency" "USD"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "FalsyBool" "Keep"\n'
+        '  spendcomb_id: "FB-1"\n'
+        "  spendcomb_verdict: FALSE\n"
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+        '2026-12-02 * "FalsyZero" "Keep"\n'
+        '  spendcomb_id: "FZ-1"\n'
+        "  spendcomb_verdict: 0\n"
+        "  Liabilities:CardA -11.00 USD\n"
+        "  Expenses:Misc 11.00 USD\n"
+        '2026-12-03 * "CleanMe" "Control"\n'
+        '  spendcomb_id: "CM-1"\n'
+        "  Liabilities:CardA -12.00 USD\n"
+        "  Expenses:Misc 12.00 USD\n"
+        '2026-12-04 ! "UserBang" "Manual" #anomaly\n'
+        '  spendcomb_id: "UB-1"\n'
+        "  Liabilities:CardA -13.00 USD\n"
+        "  Expenses:Misc 13.00 USD\n"
+    )
+    main.write_text(src, encoding="utf-8")
+    adapter = BeancountAdapter(main, flag_transactions=True)
+
+    # Non-finite Decimal scores fail closed before editing the ledger.
+    for bad in (Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"), Decimal("sNaN")):
+        with pytest.raises(ValueError, match="Non-finite"):
+            adapter.annotate_findings_batch(
+                [_make_finding("CM-1", "ecod", "bad score", score=bad)],  # type: ignore[list-item]
+                write=True,
+            )
+    assert main.read_text(encoding="utf-8") == src
+
+    # Unquoted falsy verdicts (FALSE, 0) are skipped; control/line-sep chars stripped;
+    # SpendComb-flagged CM-1 loads as posted while user-flagged UB-1 stays pending;
+    # subsequent legit verdict clears SpendComb #anomaly/! and preserves UB-1's.
+    res = adapter.annotate_findings_batch(
+        [
+            _make_finding("FB-1", "dup", "skip bool"),  # type: ignore[list-item]
+            _make_finding("FZ-1", "dup", "skip zero"),  # type: ignore[list-item]
+            _make_finding(
+                "CM-1",
+                "dup\x00\x1b[31m\u2028rule",
+                "bad\x00\x07\x1b]52;c;xx\x07\u2029detail",
+                score=Decimal("0.75"),
+            ),  # type: ignore[list-item]
+            _make_finding("UB-1", "dup", "manual flag"),  # type: ignore[list-item]
+        ],
+        write=True,
+    )
+    assert res.skipped_already_reviewed == 2
+    assert res.annotated == 2
+    after = main.read_text(encoding="utf-8")
+    assert "\x00" not in after
+    assert "\x1b" not in after
+    assert "\x07" not in after
+    assert "\u2028" not in after
+    assert "\u2029" not in after
+    assert 'anomaly_rule: "dup rule"' in after
+    assert 'anomaly_detail: "bad detail"' in after
+    assert 'spendcomb_tagged: "anomaly"' in after
+    assert 'spendcomb_flagged: "true"' in after
+    txs_by_id = {t.tx_id: t for t in adapter.load_transactions()}
+    assert txs_by_id["CM-1"].status == "posted"
+    assert txs_by_id["UB-1"].status == "pending"
+
+    assert adapter.apply_verdict(_verdict("CM-1", "legit", "ok"), write=True) is True
+    assert adapter.apply_verdict(_verdict("UB-1", "legit", "ok"), write=True) is True
+    final_txt = main.read_text(encoding="utf-8")
+    assert '2026-12-03 * "CleanMe" "Control"\n' in final_txt
+    assert '2026-12-04 ! "UserBang" "Manual" #anomaly\n' in final_txt

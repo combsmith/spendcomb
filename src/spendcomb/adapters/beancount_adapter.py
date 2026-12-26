@@ -36,6 +36,7 @@ from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sanitizers import (
     clean_text,
     quote_beancount_string,
+    terminal_safe_text,
     validate_beancount_tag_or_link,
     validate_currency,
     validate_iso_date,
@@ -684,6 +685,37 @@ class _TxBatchInfo:
     prior_flagged: bool
 
 
+def _sanitize_meta_text(raw: str) -> str:
+    return terminal_safe_text(raw.replace("\u2028", " ").replace("\u2029", " "))
+
+
+def _apply_batch_provenance(
+    eff_meta: dict[str, str],
+    eff_remove: list[str],
+    info: _TxBatchInfo,
+    *,
+    flag_transactions: bool,
+    added_anomaly: bool,
+    flipped_star_to_bang: bool,
+    header_has_bang: bool,
+    header_has_anomaly: bool,
+) -> None:
+    if flag_transactions:
+        if (added_anomaly or info.prior_tagged) and header_has_anomaly:
+            eff_meta["spendcomb_tagged"] = "anomaly"
+        else:
+            eff_remove.append("spendcomb_tagged")
+        if (flipped_star_to_bang or info.prior_flagged) and header_has_bang:
+            eff_meta["spendcomb_flagged"] = "true"
+        else:
+            eff_remove.append("spendcomb_flagged")
+        return
+    if not header_has_bang:
+        eff_remove.append("spendcomb_flagged")
+    if not header_has_anomaly:
+        eff_remove.append("spendcomb_tagged")
+
+
 def _update_metadata_block(
     lines: list[str],
     header_idx: int,
@@ -1110,7 +1142,8 @@ class BeancountAdapter:
         for entry in entries:
             entry_meta = dict(getattr(entry, "meta", None) or {})
             raw_filename = str(entry_meta.get("filename") or "")
-            has_verdict = bool(str(entry_meta.get("spendcomb_verdict") or "").strip())
+            raw_verdict = entry_meta.get("spendcomb_verdict")
+            has_verdict = raw_verdict is not None and bool(str(raw_verdict).strip())
             prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
             for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
                 refs = dict(tx.external_refs)
@@ -1137,7 +1170,7 @@ class BeancountAdapter:
         tx_index: Mapping[str, _TxBatchInfo],
     ) -> tuple[dict[Path, list[tuple[Finding, _TxBatchInfo]]], int, int, int]:
         grouped: dict[Path, list[tuple[Finding, _TxBatchInfo]]] = {}
-        seen_directives: set[tuple[str, int]] = set()
+        seen_directives: set[tuple[str, int] | tuple[str, str]] = set()
         skipped_no_tx = 0
         skipped_outside_root = 0
         skipped_already_reviewed = 0
@@ -1146,7 +1179,10 @@ class BeancountAdapter:
                 skipped_no_tx += 1
                 continue
             info = tx_index[finding.tx_id]
-            dir_key = (info.rel_file or info.raw_filename, info.lineno)
+            loc_key = info.rel_file or info.raw_filename
+            dir_key: tuple[str, int] | tuple[str, str] = (
+                (loc_key, info.lineno) if loc_key else ("tx", finding.tx_id)
+            )
             if dir_key in seen_directives:
                 continue
             seen_directives.add(dir_key)
@@ -1181,30 +1217,28 @@ class BeancountAdapter:
         if delta is None:
             return "multiline"
         rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
+        if finding.score is not None and not finding.score.is_finite():
+            raise ValueError(f"Non-finite anomaly_score: {finding.score!r}")
         eff_meta = {
             "spendcomb_status": "flagged",
-            "anomaly_rule": finding.rule_id,
-            "anomaly_detail": finding.detail,
+            "anomaly_rule": _sanitize_meta_text(finding.rule_id),
+            "anomaly_detail": _sanitize_meta_text(finding.detail),
         }
         eff_remove: list[str] = []
         if finding.score is not None:
             eff_meta["anomaly_score"] = format(finding.score, "f")
         else:
             eff_remove.append("anomaly_score")
-        if self.flag_transactions:
-            if (added_anomaly or info.prior_tagged) and header_has_anomaly:
-                eff_meta["spendcomb_tagged"] = "anomaly"
-            else:
-                eff_remove.append("spendcomb_tagged")
-            if (flipped_star_to_bang or info.prior_flagged) and header_has_bang:
-                eff_meta["spendcomb_flagged"] = "true"
-            else:
-                eff_remove.append("spendcomb_flagged")
-        else:
-            if not header_has_bang:
-                eff_remove.append("spendcomb_flagged")
-            if not header_has_anomaly:
-                eff_remove.append("spendcomb_tagged")
+        _apply_batch_provenance(
+            eff_meta,
+            eff_remove,
+            info,
+            flag_transactions=self.flag_transactions,
+            added_anomaly=added_anomaly,
+            flipped_star_to_bang=flipped_star_to_bang,
+            header_has_bang=header_has_bang,
+            header_has_anomaly=header_has_anomaly,
+        )
         lines[header_idx] = rewritten
         meta_changed = _update_metadata_block(
             lines, header_idx, eff_meta, keys_to_remove=eff_remove
@@ -1251,14 +1285,22 @@ class BeancountAdapter:
         post_entries: list[Any] | None = None
         files_written: tuple[Path, ...] = ()
         if write and edits:
-            post_entries = self._commit_bean_edits(
-                edits,
-                pre_entries=pre_entries,
-                pre_errors=pre_errors,
-                pre_options=pre_options,
-                expected_entry_count=len(pre_entries),
-            )
-            files_written = tuple(p for p, _ in edits)
+            try:
+                post_entries = self._commit_bean_edits(
+                    edits,
+                    pre_entries=pre_entries,
+                    pre_errors=pre_errors,
+                    pre_options=pre_options,
+                    expected_entry_count=len(pre_entries),
+                )
+            except LedgerRollbackError:
+                raise
+            except Exception as exc:
+                raise LedgerRollbackError(
+                    f"Batch annotation failed and rolled back: {type(exc).__name__}: {exc}"
+                ) from exc
+            if post_entries is not None:
+                files_written = tuple(p for p, _ in edits)
         return (
             BatchAnnotateResult(
                 annotated=annotated,
@@ -1280,7 +1322,11 @@ class BeancountAdapter:
         lock_held: bool = False,
         pre_loaded: tuple[list[Any], list[Any], dict[str, Any]] | None = None,
     ) -> BatchAnnotateResult:
-        """Annotate many findings in one locked, 2-load, rollback-safe batch."""
+        """Annotate many findings in one locked, 2-load, rollback-safe batch.
+
+        Callers passing ``pre_loaded`` should hold ``_ledger_lock`` and set
+        ``lock_held=True`` to avoid stale-snapshot races.
+        """
         if lock_held:
             res, _ = self._annotate_findings_batch_locked(
                 findings, write=write, pre_loaded=pre_loaded
