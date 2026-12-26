@@ -13,6 +13,8 @@ from hypothesis import strategies as st
 
 from spendcomb.adapters.beancount_adapter import BeancountAdapter
 from spendcomb.adapters.beancount_subscriptions import (
+    append_subscription_directive_text,
+    apply_subscription_directive_edit,
     format_subscription_directive,
     load_user_subscription_directives,
     parse_subscriptions_bean,
@@ -624,3 +626,375 @@ def test_hypothesis_format_parse_roundtrip(
         assert got.rule.expected_refund.as_tuple() == rule.expected_refund.as_tuple()
     assert got.explicit_status == rule.status
     assert got.read_only is False
+
+
+def test_inplace_edit_noop_byte_identical_comments_clear_and_append(tmp_path: Path) -> None:
+    # No-op leaves LF, CRLF, and missing-trailing-newline files byte-identical.
+    for src in (
+        '2026-12-01 custom "spendcomb-subscription" "streamco" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"  ; keep note\n'
+        "  expected_refund: 5.00 USD\n"
+        "  refund_due_by: 2026-12-20\n",
+        '2026-12-01 custom "spendcomb-subscription" "streamco" 14.99 USD\r\n'
+        '  account: "Liabilities:CardA"\r\n'
+        '  cadence: "monthly"\r\n'
+        '  status: "active"  ; keep note\r\n'
+        "  expected_refund: 5.00 USD\r\n"
+        "  refund_due_by: 2026-12-20",
+    ):
+        same = apply_subscription_directive_edit(
+            src,
+            rel_file="subscriptions.bean",
+            slug="streamco",
+            set_fields={"status": "active", "expected_refund": Decimal("5.00")},
+            clear_fields=("refund_cleared_at",),
+        )
+        assert same == src
+
+    # Update one line preserving trailing comment, spacing, and CRLF; add missing line; clear line.
+    crlf_src = (
+        "; top comment\r\n"
+        '2026-12-01 custom "spendcomb-subscription" "streamco" 14.99 USD\r\n'
+        '  account: "Liabilities:CardA"\r\n'
+        '  cadence: "monthly"\r\n'
+        '  status: "active"  ; preserve me\r\n'
+        "  expected_refund: 5.00 USD\r\n"
+        "  refund_due_by: 2026-12-20\r\n"
+        "  refund_cleared_at: 2026-12-10\r\n"
+    )
+    edited = apply_subscription_directive_edit(
+        crlf_src,
+        rel_file="subscriptions.bean",
+        slug="streamco",
+        set_fields={"status": "canceled", "canceled_at": datetime.date(2026, 12, 15)},
+        clear_fields=("refund_cleared_at",),
+    )
+    assert edited == (
+        "; top comment\r\n"
+        '2026-12-01 custom "spendcomb-subscription" "streamco" 14.99 USD\r\n'
+        '  account: "Liabilities:CardA"\r\n'
+        '  cadence: "monthly"\r\n'
+        '  status: "canceled"  ; preserve me\r\n'
+        "  expected_refund: 5.00 USD\r\n"
+        "  refund_due_by: 2026-12-20\r\n"
+        "  canceled_at: 2026-12-15\r\n"
+    )
+
+    # Adding a field to an EOF-unterminated directive preserves no trailing newline.
+    no_eof = (
+        '2026-12-01 custom "spendcomb-subscription" "solo" 9.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"'
+    )
+    added = apply_subscription_directive_edit(
+        no_eof,
+        rel_file="subscriptions.bean",
+        slug="solo",
+        set_fields={"canceled_at": datetime.date(2026, 12, 2)},
+    )
+    assert added == (
+        '2026-12-01 custom "spendcomb-subscription" "solo" 9.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        "  canceled_at: 2026-12-02"
+    )
+
+    # Append preserves all prior bytes and line ending (CRLF) and creates missing file.
+    rule = SubscriptionRule(
+        slug="music-box",
+        merchant_match="music-box",
+        account="Assets:Checking",
+        currency="USD",
+        cadence="monthly",
+        expected_amount=Decimal("7.50"),
+    )
+    main = tmp_path / "main.bean"
+    main.write_text('option "operating_currency" "USD"\ninclude "subscriptions.bean"\n')
+    adapter = BeancountAdapter(main, ledger_root=tmp_path)
+    assert adapter.append_subscription_bean(rule, directive_date=datetime.date(2026, 12, 1)) is None
+    assert not (tmp_path / "subscriptions.bean").exists()
+    out_path = adapter.append_subscription_bean(
+        rule, directive_date=datetime.date(2026, 12, 1), write=True
+    )
+    assert out_path == (tmp_path / "subscriptions.bean").resolve()
+    assert (
+        adapter.edit_subscriptions_bean("music-box", set_fields={"status": "canceled"}, write=False)
+        is None
+    )
+
+    # Appending to CRLF file without trailing newline keeps existing bytes as exact prefix.
+    prefix_raw = "; existing\r\n; line two"
+    appended = append_subscription_directive_text(
+        prefix_raw,
+        rel_file="subscriptions.bean",
+        rule=rule,
+        directive_date=datetime.date(2026, 12, 3),
+    )
+    assert appended.startswith(prefix_raw + "\r\n")
+    assert "\r\n" in appended[len(prefix_raw) :]
+    assert "\n" not in appended.replace("\r\n", "")
+
+    # Append to empty string and edit cadence/merchant_match/account + comment gap insertion.
+    empty_app = append_subscription_directive_text(
+        "", rel_file="subscriptions.bean", rule=rule, directive_date=datetime.date(2026, 12, 3)
+    )
+    assert empty_app.startswith('2026-12-03 custom "spendcomb-subscription" "music-box"')
+    updated_meta = apply_subscription_directive_edit(
+        '2026-12-01 custom "spendcomb-subscription" "m" 5.00 USD\n'
+        '  account: "Assets:Old"\n'
+        '  cadence: "monthly"\n'
+        '  merchant_match: "old"\n'
+        "  canceled_at: 2026-12-01;tight\n",
+        rel_file="subscriptions.bean",
+        slug="m",
+        set_fields={
+            "account": "Assets:New",
+            "cadence": "annual",
+            "merchant_match": r"new[- ]?co",
+            "canceled_at": datetime.date(2026, 12, 2),
+        },
+    )
+    assert '  account: "Assets:New"\n' in updated_meta
+    assert '  cadence: "annual"\n' in updated_meta
+    assert '  merchant_match: "new[- ]?co"\n' in updated_meta
+    assert "  canceled_at: 2026-12-02 ;tight\n" in updated_meta
+
+
+def test_inplace_edit_refusals_and_rollback(tmp_path: Path) -> None:
+    from unittest.mock import patch
+
+    from spendcomb.exceptions import LedgerRollbackError
+
+    # Read-only custom "subscription" refused without modifying bytes.
+    ro_src = (
+        '2026-12-01 custom "subscription" "ro-plan" 12.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+    )
+    with pytest.raises(ConfigurationError, match=r"subscriptions\.bean:1.*read-only"):
+        apply_subscription_directive_edit(
+            ro_src, rel_file="subscriptions.bean", slug="ro-plan", set_fields={"status": "canceled"}
+        )
+
+    # Multiline directive header (split line and helper checks) refused with file:line.
+    from spendcomb.adapters.beancount_subscriptions import _is_single_line_directive_header
+
+    assert (
+        _is_single_line_directive_header('2026-12-01 custom "spendcomb-subscription" "ml-plan"\n')
+        is False
+    )
+    assert (
+        _is_single_line_directive_header('2026-12-01 custom "spendcomb-subscription" "unclosed\n')
+        is False
+    )
+    assert (
+        _is_single_line_directive_header(
+            '2026-12-01 custom "spendcomb-subscription" "ok" 12.00 USD ; comment\n'
+        )
+        is True
+    )
+    ml_src = (
+        '2026-12-01 custom "spendcomb-subscription" "ml-plan"\n'
+        "  12.00 USD\n"
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+    )
+    with pytest.raises(ConfigurationError, match=r"subscriptions\.bean:\d+"):
+        apply_subscription_directive_edit(
+            ml_src, rel_file="subscriptions.bean", slug="ml-plan", set_fields={"status": "canceled"}
+        )
+
+    # Forced multiline-header path raises ConfigurationError naming file:line.
+    ok_src = (
+        '2026-12-01 custom "spendcomb-subscription" "ok-hdr" 12.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+    )
+    with (
+        patch(
+            "spendcomb.adapters.beancount_subscriptions._is_single_line_directive_header",
+            return_value=False,
+        ),
+        pytest.raises(ConfigurationError, match=r"subscriptions\.bean:1.*multiline"),
+    ):
+        apply_subscription_directive_edit(
+            ok_src, rel_file="subscriptions.bean", slug="ok-hdr", set_fields={"status": "canceled"}
+        )
+
+    # Invalid edit combinations fail closed.
+    valid_src = (
+        '2026-12-01 custom "spendcomb-subscription" "ok-plan" 12.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+    )
+    with pytest.raises(ConfigurationError, match="both set and cleared"):
+        apply_subscription_directive_edit(
+            valid_src,
+            rel_file="subscriptions.bean",
+            slug="ok-plan",
+            set_fields={"status": "canceled"},
+            clear_fields=("status",),
+        )
+    with pytest.raises(ConfigurationError, match="cannot clear required"):
+        apply_subscription_directive_edit(
+            valid_src,
+            rel_file="subscriptions.bean",
+            slug="ok-plan",
+            clear_fields=("account",),
+        )
+    with pytest.raises(ConfigurationError, match="unsupported"):
+        apply_subscription_directive_edit(
+            valid_src,
+            rel_file="subscriptions.bean",
+            slug="ok-plan",
+            set_fields={"expected_amount": Decimal("15.00")},
+        )
+    with pytest.raises(ConfigurationError, match="refund_due_by"):
+        apply_subscription_directive_edit(
+            valid_src,
+            rel_file="subscriptions.bean",
+            slug="ok-plan",
+            set_fields={"expected_refund": Decimal("5.00")},
+        )
+    with pytest.raises(ConfigurationError, match="unknown subscription slug"):
+        apply_subscription_directive_edit(
+            valid_src,
+            rel_file="subscriptions.bean",
+            slug="missing",
+            set_fields={"status": "canceled"},
+        )
+
+    # Adapter edit rollback restores exact original bytes on post-write load error.
+    main = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    main.write_text('option "operating_currency" "USD"\ninclude "subscriptions.bean"\n')
+    subs.write_text(valid_src, encoding="utf-8")
+    adapter = BeancountAdapter(main, ledger_root=tmp_path)
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+
+    pre_res = real_load(main)
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+            side_effect=[pre_res, (pre_res[0], [object()], pre_res[2])],
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        adapter.edit_subscriptions_bean("ok-plan", set_fields={"status": "canceled"}, write=True)
+    assert subs.read_text(encoding="utf-8") == valid_src
+
+    # Adapter no-op edit leaves file untouched (and succeeds).
+    assert (
+        adapter.edit_subscriptions_bean("ok-plan", set_fields={"cadence": "monthly"}, write=True)
+        == subs.resolve()
+    )
+    assert subs.read_text(encoding="utf-8") == valid_src
+
+    # Adapter refuses spendcomb-detected.bean and missing file for edit.
+    with pytest.raises(ConfigurationError, match="spendcomb-detected.bean"):
+        adapter.edit_subscriptions_bean(
+            "ok-plan",
+            set_fields={"status": "canceled"},
+            filename="spendcomb-detected.bean",
+            write=True,
+        )
+    subs.unlink()
+    with pytest.raises(ConfigurationError, match="unknown subscription slug"):
+        adapter.edit_subscriptions_bean("ok-plan", set_fields={"status": "canceled"}, write=True)
+
+
+@settings(max_examples=1000, deadline=None)
+@given(
+    use_crlf=st.booleans(),
+    trailing_nl=st.booleans(),
+    indent=st.sampled_from(["  ", "    ", "\t"]),
+    new_status=st.sampled_from(["active", "cancel_pending", "canceled"]),
+    new_canceled=_DATES,
+    add_comment=st.booleans(),
+    keep_cleared=st.booleans(),
+    prefix_comment=st.sampled_from(["", "; header note"]),
+)
+def test_hypothesis_inplace_edit_preserves_unmodified_bytes(
+    use_crlf: bool,
+    trailing_nl: bool,
+    indent: str,
+    new_status: str,
+    new_canceled: datetime.date,
+    add_comment: bool,
+    keep_cleared: bool,
+    prefix_comment: str,
+) -> None:
+    eol = "\r\n" if use_crlf else "\n"
+    comment_tail = "  ; keep me" if add_comment else ""
+    parts = []
+    if prefix_comment:
+        parts.append(f"{prefix_comment}{eol}")
+    tail_eol = eol if trailing_nl else ""
+    parts.extend(
+        [
+            'option "operating_currency" "USD"' + eol,
+            f'include "other.bean"{eol}',
+            f"2026-01-01 open Liabilities:CardA USD{eol}",
+            f'2026-11-01 custom "spendcomb-subscription" "keep-me" 11.00 USD{eol}',
+            f'{indent}account: "Liabilities:CardA"{eol}',
+            f'{indent}cadence: "monthly"{eol}',
+            f"{eol}",
+            f'2026-11-02 custom "spendcomb-subscription" "target" 14.99 USD{eol}',
+            f'{indent}account: "Liabilities:CardA"{eol}',
+            f'{indent}cadence: "monthly"{eol}',
+            f'{indent}status: "active"{comment_tail}{eol}',
+            f"{indent}expected_refund: 5.00 USD{eol}",
+            f"{indent}refund_due_by: 2026-12-20{eol}",
+            f"{indent}refund_cleared_at: 2026-12-01{eol}" if keep_cleared else "",
+        ]
+    )
+    end_marker = f"; tail comment{tail_eol}"
+    parts.append(end_marker)
+    original = "".join(parts)
+    edited = apply_subscription_directive_edit(
+        original,
+        rel_file="subscriptions.bean",
+        slug="target",
+        set_fields={"status": new_status, "canceled_at": new_canceled},
+        clear_fields=("refund_cleared_at",) if keep_cleared else (),
+    )
+    from beancount.parser import parser as bc_parser
+
+    _, errs, _ = bc_parser.parse_string(edited)
+    assert errs == []
+    # Everything before the target's status line and the tail comment are byte-identical.
+    anchor = f'{indent}status: "'
+    prefix_end = original.index(anchor)
+    assert edited.startswith(original[:prefix_end])
+    assert edited.endswith(end_marker)
+    if add_comment:
+        assert f'{indent}status: "{new_status}"{comment_tail}{eol}' in edited
+    assert f"{indent}refund_cleared_at:" not in edited
+    assert f"{indent}canceled_at: {new_canceled.isoformat()}" in edited
+
+
+def test_inplace_edit_with_real_included_file_zero_load_errors(tmp_path: Path) -> None:
+    from beancount import loader as bc_loader
+
+    (tmp_path / "other.bean").write_text("2026-01-01 open Expenses:Subs USD\n", encoding="utf-8")
+    subs = tmp_path / "subscriptions.bean"
+    original = (
+        'option "operating_currency" "USD"\n'
+        'include "other.bean"\n'
+        '2026-11-02 custom "spendcomb-subscription" "target" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"  ; note\n'
+    )
+    subs.write_text(original, encoding="utf-8")
+    edited = apply_subscription_directive_edit(
+        original,
+        rel_file="subscriptions.bean",
+        slug="target",
+        set_fields={"status": "canceled", "canceled_at": datetime.date(2026, 12, 1)},
+    )
+    subs.write_text(edited, encoding="utf-8")
+    _, errs, _ = bc_loader.load_file(str(subs))
+    assert errs == []

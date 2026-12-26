@@ -7,14 +7,20 @@ import io
 import os
 import re
 import stat
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 
 from spendcomb._safe_io import PinnedDir
-from spendcomb.adapters.beancount_adapter import _confine_path
+from spendcomb.adapters.beancount_adapter import (
+    _confine_path,
+    _index_metadata_block,
+    _scan_header_line,
+    _split_lf_keepends,
+    _split_line_ending,
+)
 from spendcomb.exceptions import ConfigurationError, InputLimitError, UnsafeEndpointError
 from spendcomb.models import CADENCE_MAX_AGE_DAYS, CadenceType, SubscriptionRule, SubStatus
 from spendcomb.sanitizers import (
@@ -42,6 +48,8 @@ _TRACKED_META_FIELDS = frozenset(
         "refund_requested_at",
     }
 )
+_REQUIRED_META_FIELDS = frozenset({"account", "cadence"})
+_META_LINE_RE_CACHE: dict[str, re.Pattern[str]] = {}
 _OPTIONAL_DATE_FIELDS = (
     "canceled_at",
     "refund_due_by",
@@ -407,17 +415,16 @@ def _classify_directive(entry: Any, bc_data: Any, bc_amount: Any) -> bool | None
     return None
 
 
-def parse_subscriptions_bean(
-    ledger_root: Path,
-    filename: str = USER_SUBSCRIPTIONS_FILENAME,
+def _parse_subscription_bytes(
+    raw: bytes,
+    *,
+    rel_file: str,
+    report_filename: str,
 ) -> list[ParsedSubscriptionDirective]:
-    """Parse user-owned subscriptions.bean into validated rules without loading the whole ledger."""
-    loaded = _read_subscriptions_bytes(ledger_root, filename)
-    if loaded is None:
-        return []
-    target, rel_file, raw = loaded
+    if b"\x00" in raw:
+        raise ConfigurationError(f"NUL byte in subscriptions file {rel_file}")
     bc_parser, bc_data, bc_amount = _import_beancount_parser()
-    entries, errors, _ = bc_parser.parse_file(io.BytesIO(raw), report_filename=str(target))
+    entries, errors, _ = bc_parser.parse_file(io.BytesIO(raw), report_filename=report_filename)
     if errors:
         first = errors[0]
         src = getattr(first, "source", None) or {}
@@ -442,6 +449,18 @@ def parse_subscriptions_bean(
         seen_slugs[item.rule.slug] = loc
         parsed.append(item)
     return parsed
+
+
+def parse_subscriptions_bean(
+    ledger_root: Path,
+    filename: str = USER_SUBSCRIPTIONS_FILENAME,
+) -> list[ParsedSubscriptionDirective]:
+    """Parse user-owned subscriptions.bean into validated rules without loading the whole ledger."""
+    loaded = _read_subscriptions_bytes(ledger_root, filename)
+    if loaded is None:
+        return []
+    target, rel_file, raw = loaded
+    return _parse_subscription_bytes(raw, rel_file=rel_file, report_filename=str(target))
 
 
 def load_user_subscription_directives(ledger_root: Path) -> list[ParsedSubscriptionDirective]:
@@ -533,3 +552,290 @@ def format_subscription_directive(
         if val is not None:
             lines.append(f"  {key}: {val}\n")
     return "".join(lines)
+
+
+def _detect_eol(text: str) -> str:
+    return "\r\n" if "\r\n" in text else "\n"
+
+
+def _is_single_line_directive_header(raw_header_line: str) -> bool:
+    body, _ = _split_line_ending(raw_header_line)
+    balanced, _ = _scan_header_line(body)
+    if not balanced:
+        return False
+    bc_parser, bc_data, bc_amount = _import_beancount_parser()
+    entries, errors, _ = bc_parser.parse_file(io.BytesIO(body.encode("utf-8")))
+    if errors or len(entries) != 1:
+        return False
+    entry = entries[0]
+    if not isinstance(entry, bc_data.Custom):
+        return False
+    values = list(entry.values or ())
+    return bool(
+        len(values) == 2
+        and isinstance(values[0].value, str)
+        and isinstance(values[1].value, bc_amount.Amount)
+    )
+
+
+def _format_meta_field_value(
+    key: str,
+    value: Any,
+    *,
+    currency: str,
+    loc: str,
+) -> tuple[str, Any]:
+    if key in _OPTIONAL_DATE_FIELDS:
+        dt = _parse_directive_date(value, field_name=key, loc=loc)
+        return validate_iso_date(dt.isoformat()), dt
+    if key == "expected_refund":
+        _, _, bc_amount = _import_beancount_parser()
+        num, _ = _parse_directive_amount(
+            value,
+            bc_amount=bc_amount,
+            field_name=key,
+            loc=loc,
+            expected_currency=currency,
+        )
+        return f"{format(num, 'f')} {currency}", num
+    if key == "status":
+        val = _parse_enum(value, allowed=_VALID_STATUSES, field_name="status", loc=loc)
+        return quote_beancount_string(val), val
+    if key == "cadence":
+        val = _parse_enum(value, allowed=_VALID_CADENCES, field_name="cadence", loc=loc)
+        return quote_beancount_string(val), val
+    if key == "merchant_match":
+        val = _parse_merchant_match({"merchant_match": value}, "", loc=loc)
+        return quote_beancount_string(val), val
+    if key == "account":
+        val = _parse_required_string({"account": value}, "account", loc=loc)
+        return quote_beancount_string(val), val
+    raise ConfigurationError(f"{loc}: unsupported subscription metadata field {key!r}")
+
+
+def _existing_field_matches(
+    key: str,
+    item: ParsedSubscriptionDirective,
+    expected_val: Any,
+) -> bool:
+    if key not in item.present_fields:
+        return False
+    if key == "status":
+        return bool(item.explicit_status == expected_val)
+    cur_val = getattr(item.rule, key)
+    if isinstance(expected_val, Decimal) and isinstance(cur_val, Decimal):
+        return cur_val.as_tuple() == expected_val.as_tuple()
+    return bool(cur_val == expected_val)
+
+
+def _replace_meta_value_preserving_comment(
+    raw_line: str,
+    new_formatted: str,
+    *,
+    key: str,
+    loc: str,
+) -> str:
+    body, eol = _split_line_ending(raw_line)
+    balanced, comment_idx = _scan_header_line(body)
+    if not balanced:
+        raise ConfigurationError(
+            f"{loc}: multiline metadata value for {key!r} cannot be edited in place"
+        )
+    code_part = body[:comment_idx]
+    comment_part = body[comment_idx:]
+    pat = _META_LINE_RE_CACHE.get(key)
+    if pat is None:
+        pat = re.compile(rf"^([ \t]*{re.escape(key)}:[ \t]*)(.*)$")
+        _META_LINE_RE_CACHE[key] = pat
+    match = pat.match(code_part)
+    if match is None:
+        raise ConfigurationError(f"{loc}: unable to locate metadata key {key!r}")
+    prefix = match.group(1)
+    val_and_ws = match.group(2)
+    val_trimmed = val_and_ws.rstrip(" \t")
+    gap = val_and_ws[len(val_trimmed) :]
+    if comment_part and gap == "" and not new_formatted.endswith('"'):
+        gap = " "
+    return f"{prefix}{new_formatted}{gap}{comment_part}{eol}"
+
+
+def _validate_edit_keys(
+    set_fields: Mapping[str, Any],
+    clear_fields: Sequence[str],
+    rel_file: str,
+) -> None:
+    overlap = set(set_fields) & set(clear_fields)
+    if overlap:
+        raise ConfigurationError(
+            f"{rel_file}: fields cannot be both set and cleared: {', '.join(sorted(overlap))}"
+        )
+    bad_set = set(set_fields) - _TRACKED_META_FIELDS
+    if bad_set:
+        raise ConfigurationError(
+            f"{rel_file}: unsupported metadata fields to set: {', '.join(sorted(bad_set))}"
+        )
+    bad_clear = set(clear_fields) - (_TRACKED_META_FIELDS - _REQUIRED_META_FIELDS)
+    if bad_clear:
+        raise ConfigurationError(
+            f"{rel_file}: cannot clear required or unsupported fields: "
+            f"{', '.join(sorted(bad_clear))}"
+        )
+
+
+def _plan_directive_line_edits(
+    lines: list[str],
+    item: ParsedSubscriptionDirective,
+    *,
+    meta_spans: Mapping[str, tuple[int, int]],
+    set_fields: Mapping[str, Any],
+    clear_fields: Sequence[str],
+) -> tuple[list[tuple[int, int, list[str]]], list[tuple[str, str]]]:
+    loc = f"{item.source_file}:{item.source_line}"
+    replacements: list[tuple[int, int, list[str]]] = []
+    to_insert: list[tuple[str, str]] = []
+    for key in dict.fromkeys(clear_fields):
+        if key in meta_spans:
+            start, end = meta_spans[key]
+            replacements.append((start, end, []))
+    for key, raw_val in set_fields.items():
+        formatted, comparable = _format_meta_field_value(
+            key, raw_val, currency=item.rule.currency, loc=loc
+        )
+        if _existing_field_matches(key, item, comparable):
+            continue
+        if key in meta_spans:
+            start, end = meta_spans[key]
+            if end - start != 1:
+                raise ConfigurationError(
+                    f"{loc}: multiline metadata value for {key!r} cannot be edited in place"
+                )
+            new_line = _replace_meta_value_preserving_comment(
+                lines[start], formatted, key=key, loc=loc
+            )
+            replacements.append((start, end, [new_line]))
+        else:
+            to_insert.append((key, formatted))
+    return replacements, to_insert
+
+
+def _apply_directive_line_edits(
+    lines: list[str],
+    *,
+    header_idx: int,
+    meta_spans: Mapping[str, tuple[int, int]],
+    indent: str,
+    replacements: Sequence[tuple[int, int, list[str]]],
+    to_insert: Sequence[tuple[str, str]],
+    file_eol: str,
+) -> str:
+    # Determine insertion position BEFORE applying replacements (only replaces/deletes above).
+    insert_at = max((end for _, end in meta_spans.values()), default=header_idx + 1)
+    shift = 0
+    for start, end, new_lines in sorted(replacements, key=lambda entry: entry[0], reverse=True):
+        if end <= insert_at:
+            shift += len(new_lines) - (end - start)
+        lines[start:end] = new_lines
+    if to_insert:
+        adj_insert = insert_at + shift
+        prev_body, prev_eol = _split_line_ending(lines[adj_insert - 1])
+        use_eol = prev_eol or file_eol
+        new_block: list[str] = []
+        if not prev_eol:
+            lines[adj_insert - 1] = f"{prev_body}{use_eol}"
+            last_idx = len(to_insert) - 1
+            for idx, (key, val) in enumerate(to_insert):
+                suffix = "" if idx == last_idx else use_eol
+                new_block.append(f"{indent}{key}: {val}{suffix}")
+        else:
+            new_block = [f"{indent}{key}: {val}{use_eol}" for key, val in to_insert]
+        lines[adj_insert:adj_insert] = new_block
+    return "".join(lines)
+
+
+def apply_subscription_directive_edit(
+    original_text: str,
+    *,
+    rel_file: str,
+    slug: str,
+    set_fields: Mapping[str, Any] | None = None,
+    clear_fields: Sequence[str] = (),
+) -> str:
+    """Apply minimal in-place metadata edits to one directive without touching other bytes."""
+    eff_set = dict(set_fields or {})
+    _validate_edit_keys(eff_set, clear_fields, rel_file)
+    parsed = _parse_subscription_bytes(
+        original_text.encode("utf-8"), rel_file=rel_file, report_filename=rel_file
+    )
+    target_item = next((p for p in parsed if p.rule.slug == slug), None)
+    if target_item is None:
+        raise ConfigurationError(f"{rel_file}: unknown subscription slug {slug!r}")
+    loc = f"{rel_file}:{target_item.source_line}"
+    if target_item.read_only:
+        raise ConfigurationError(
+            f'{loc}: cannot edit read-only custom "{_CUSTOM_FOREIGN}" directive for {slug!r}'
+        )
+    lines = _split_lf_keepends(original_text)
+    header_idx = target_item.source_line - 1
+    if header_idx < 0 or header_idx >= len(lines):
+        raise ConfigurationError(f"{loc}: directive line out of range")
+    if not _is_single_line_directive_header(lines[header_idx]):
+        raise ConfigurationError(
+            f"{loc}: multiline directive header for {slug!r} cannot be edited in place"
+        )
+    indent, meta_spans = _index_metadata_block(lines, header_idx)
+    if meta_spans:
+        first_meta_line = lines[min(start for start, _ in meta_spans.values())]
+        indent = first_meta_line[: len(first_meta_line) - len(first_meta_line.lstrip(" \t"))] or (
+            indent
+        )
+    replacements, to_insert = _plan_directive_line_edits(
+        lines,
+        target_item,
+        meta_spans=meta_spans,
+        set_fields=eff_set,
+        clear_fields=clear_fields,
+    )
+    if not replacements and not to_insert:
+        return original_text
+    updated = _apply_directive_line_edits(
+        lines,
+        header_idx=header_idx,
+        meta_spans=meta_spans,
+        indent=indent,
+        replacements=replacements,
+        to_insert=to_insert,
+        file_eol=_detect_eol(original_text),
+    )
+    _parse_subscription_bytes(updated.encode("utf-8"), rel_file=rel_file, report_filename=rel_file)
+    return updated
+
+
+def append_subscription_directive_text(
+    original_text: str | None,
+    *,
+    rel_file: str,
+    rule: SubscriptionRule,
+    directive_date: datetime.date,
+) -> str:
+    """Append a formatted directive while preserving every existing byte and line ending."""
+    block = format_subscription_directive(rule, directive_date=directive_date)
+    if original_text is None:
+        return block
+    parsed = _parse_subscription_bytes(
+        original_text.encode("utf-8"), rel_file=rel_file, report_filename=rel_file
+    )
+    existing = next((p for p in parsed if p.rule.slug == rule.slug), None)
+    if existing is not None:
+        raise ConfigurationError(
+            f"{rel_file}:{existing.source_line}: duplicate subscription slug {rule.slug!r}"
+        )
+    eol = _detect_eol(original_text)
+    block_eol = block.replace("\n", eol)
+    if not original_text:
+        result = block_eol
+    elif original_text.endswith("\n"):
+        result = original_text + block_eol
+    else:
+        result = original_text + eol + block_eol
+    _parse_subscription_bytes(result.encode("utf-8"), rel_file=rel_file, report_filename=rel_file)
+    return result
