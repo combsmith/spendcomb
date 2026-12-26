@@ -168,6 +168,35 @@ def _validate_explicit_merchant_match(raw: str | None) -> str | None:
     return raw
 
 
+def _commit_bean_then_state(
+    adapter: Any,
+    edits: Sequence[tuple[Path, str]],
+    commit_state: Callable[[], object],
+    *,
+    pre_entries: Sequence[Any],
+    pre_errors: Sequence[Any],
+    pre_options: Mapping[str, Any],
+) -> None:
+    """Commit bean edits, then state.yaml; restore the bean files if the state commit fails."""
+    snapshots = (
+        [snap for snap, _ in adapter._collect_snapshots(edits, pre_options)] if edits else []
+    )
+    if edits:
+        adapter._commit_bean_edits(
+            edits,
+            pre_entries=pre_entries,
+            pre_errors=pre_errors,
+            pre_options=pre_options,
+            expected_entry_count=len(pre_entries),
+        )
+    try:
+        commit_state()
+    except BaseException:
+        if snapshots:
+            adapter._restore_snapshots(snapshots)
+        raise
+
+
 def _commit_verdict_bean(
     adapter: Any,
     rec: Any,
@@ -207,15 +236,14 @@ def _commit_verdict_bean(
         tx_edit, subs_edit, apply_subs_onto=apply_onto
     )
     with raw_store.staged_save(state_path) as commit_state:
-        if edits:
-            adapter._commit_bean_edits(
-                edits,
-                pre_entries=pre_entries,
-                pre_errors=pre_errors,
-                pre_options=pre_options,
-                expected_entry_count=len(pre_entries),
-            )
-        commit_state()
+        _commit_bean_then_state(
+            adapter,
+            edits,
+            commit_state,
+            pre_entries=pre_entries,
+            pre_errors=pre_errors,
+            pre_options=pre_options,
+        )
     if not write_tx:
         return False, subs_changed, ("updated" if subs_changed else "disabled")
     if tx_edit is None:
@@ -605,15 +633,14 @@ def _commit_refund_edit_bean(
             merchant_match_explicit=merchant_match_explicit,
         )
         with raw_store.staged_save(state_path) as commit_state:
-            if subs_changed:
-                adapter._commit_bean_edits(
-                    [(target, updated)],
-                    pre_entries=pre_entries,
-                    pre_errors=pre_errors,
-                    pre_options=pre_options,
-                    expected_entry_count=len(pre_entries),
-                )
-            commit_state()
+            _commit_bean_then_state(
+                adapter,
+                [(target, updated)] if subs_changed else [],
+                commit_state,
+                pre_entries=pre_entries,
+                pre_errors=pre_errors,
+                pre_options=pre_options,
+            )
     elif subs_changed:
         adapter._commit_bean_edits(
             [(target, updated)],
