@@ -33,6 +33,9 @@ spendcomb anomalies path/to/ledger.bean --severity high
 spendcomb subscriptions path/to/ledger.bean --active-only
 spendcomb verify-refunds path/to/ledger.bean --state state.yaml
 
+# Scan multiple sources together (configure account_aliases to unify account names; CSV default is CSV:Default)
+spendcomb scan path/to/main.bean statements/*.csv --source path/to/plaid-sync.json --source-format plaid --config spendcomb.yaml --json
+
 # Optional multivariate ML outlier pass (requires spendcomb[ml])
 spendcomb scan path/to/ledger.bean --enable-ml --json
 ```

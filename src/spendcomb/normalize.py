@@ -90,6 +90,30 @@ def normalize_account(account: str, aliases: dict[str, str] | None = None) -> st
 
 
 @dataclass(frozen=True)
+class CollapsedRow:
+    """Record describing one overlapping row collapsed into an earlier source's row."""
+
+    source_index: int
+    source_label: str
+    tx_id: str
+    kept_source_index: int
+    kept_source_label: str
+    kept_tx_id: str
+
+
+@dataclass(frozen=True)
+class OverlapReport:
+    """Summary of cross-source multiset-intersection overlap collapses."""
+
+    collapsed: tuple[CollapsedRow, ...] = ()
+
+    @property
+    def collapsed_count(self) -> int:
+        """Return total number of rows collapsed across sources."""
+        return len(self.collapsed)
+
+
+@dataclass(frozen=True)
 class ReconciliationResult:
     """Output of 3-stage FR-1 reconciliation."""
 
@@ -98,6 +122,126 @@ class ReconciliationResult:
     dropped_removed: int = 0
     linked_pairs: int = 0
     fuzzy_pairs: int = 0
+
+
+def _disambiguate_tx_id(tx_id: str, src_idx: int, seen_ids: set[str]) -> str:
+    if tx_id not in seen_ids:
+        return tx_id
+    candidate = f"{tx_id}#src{src_idx}"
+    counter = 1
+    while candidate in seen_ids:
+        candidate = f"{tx_id}#src{src_idx}-{counter}"
+        counter += 1
+    return candidate
+
+
+_OverlapKey = tuple[str, str, str, datetime.date, Decimal, str]
+
+
+def _resolve_overlap_key(
+    tx: Transaction,
+    acct_cache: dict[str, str],
+    merch_cache: dict[tuple[str, str], str],
+    account_aliases: dict[str, str] | None,
+    merchant_aliases: dict[str, str] | None,
+) -> _OverlapKey:
+    acct = acct_cache.get(tx.account)
+    if acct is None:
+        acct = normalize_account(tx.account, account_aliases)
+        acct_cache[tx.account] = acct
+    m_pair = (tx.payee, tx.narration)
+    mkey = merch_cache.get(m_pair)
+    if mkey is None:
+        mkey = normalize_merchant(tx.payee, tx.narration, merchant_aliases)
+        merch_cache[m_pair] = mkey
+    return (tx.status, acct, tx.currency, tx.posted_date, tx.amount, mkey)
+
+
+def _remap_src_pending_links(
+    out: list[Transaction],
+    start_idx: int,
+    src_renamed: dict[str, str],
+    donated_links: list[tuple[int, str]],
+) -> None:
+    if not src_renamed:
+        return
+    for idx in range(start_idx, len(out)):
+        pid = out[idx].pending_tx_id
+        if pid and pid in src_renamed:
+            out[idx] = replace(out[idx], pending_tx_id=src_renamed[pid])
+    for kept_idx, raw_pid in donated_links:
+        if raw_pid in src_renamed:
+            out[kept_idx] = replace(out[kept_idx], pending_tx_id=src_renamed[raw_pid])
+
+
+def collapse_cross_source_overlaps(
+    source_batches: Sequence[tuple[str, Sequence[Transaction]]],
+    *,
+    removed_ids: frozenset[str] = frozenset(),
+    account_aliases: dict[str, str] | None = None,
+    merchant_aliases: dict[str, str] | None = None,
+) -> tuple[list[Transaction], OverlapReport]:
+    """Collapse exact cross-source overlaps in O(N) via multiset intersection.
+
+    Rows sharing ``(status, canonical_account, currency, posted_date, amount,
+    merchant_key)`` across different sources keep the earliest source's row for
+    each occurrence ordinal so the merged set retains the max count seen in any
+    single source. Intra-source rows are never collapsed against each other, and
+    IDs in ``removed_ids`` pass through untouched for ``reconcile_transactions()``.
+    """
+    if len(source_batches) <= 1:
+        return (list(source_batches[0][1]) if source_batches else [], OverlapReport())
+
+    acct_cache: dict[str, str] = {}
+    merch_cache: dict[tuple[str, str], str] = {}
+    kept_slots: dict[tuple[_OverlapKey, int], tuple[int, int, str]] = {}
+    out: list[Transaction] = []
+    collapsed: list[CollapsedRow] = []
+    seen_kept_ids: set[str] = set()
+
+    for src_idx, (src_label, batch) in enumerate(source_batches):
+        src_counts: dict[_OverlapKey, int] = {}
+        src_start = len(out)
+        src_renamed: dict[str, str] = {}
+        donated_links: list[tuple[int, str]] = []
+        for tx in batch:
+            if tx.tx_id in removed_ids:
+                # Never allow a removed row to win an overlap; let reconcile drop it.
+                out.append(tx)
+                continue
+            key = _resolve_overlap_key(
+                tx, acct_cache, merch_cache, account_aliases, merchant_aliases
+            )
+            occ = src_counts.get(key, 0)
+            src_counts[key] = occ + 1
+            slot = (key, occ)
+            if slot in kept_slots:
+                out_idx, kept_src_idx, kept_src_label = kept_slots[slot]
+                kept_tx = out[out_idx]
+                if not kept_tx.pending_tx_id and tx.pending_tx_id:
+                    kept_tx = replace(kept_tx, pending_tx_id=tx.pending_tx_id)
+                    out[out_idx] = kept_tx
+                    donated_links.append((out_idx, tx.pending_tx_id))
+                collapsed.append(
+                    CollapsedRow(
+                        source_index=src_idx,
+                        source_label=src_label,
+                        tx_id=tx.tx_id,
+                        kept_source_index=kept_src_idx,
+                        kept_source_label=kept_src_label,
+                        kept_tx_id=kept_tx.tx_id,
+                    )
+                )
+                continue
+            new_id = _disambiguate_tx_id(tx.tx_id, src_idx, seen_kept_ids)
+            seen_kept_ids.add(new_id)
+            if new_id != tx.tx_id:
+                src_renamed[tx.tx_id] = new_id
+            kept_row = replace(tx, tx_id=new_id) if new_id != tx.tx_id else tx
+            kept_slots[slot] = (len(out), src_idx, src_label)
+            out.append(kept_row)
+        _remap_src_pending_links(out, src_start, src_renamed, donated_links)
+    return out, OverlapReport(collapsed=tuple(collapsed))
 
 
 def _reconcile_explicit_links(
