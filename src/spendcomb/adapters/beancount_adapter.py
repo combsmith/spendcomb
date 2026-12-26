@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import fcntl
 import hashlib
+import io
 import os
 import re
 import stat
@@ -43,7 +44,6 @@ _PAYMENT_PREFIXES = ("Assets:", "Liabilities:")
 _VALID_VERDICTS = frozenset({"legit", "cancel", "fraud", "ignore"})
 _META_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\s|$)")
-_LF_SPLIT_RE = re.compile(r"[^\n]*\n|[^\n]+")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
@@ -53,13 +53,21 @@ class _FileSnapshot:
     target: Path
     existed: bool
     original_text: str
+    raw_bytes: bytes
     mode: int
+    was_included: bool
     pre_parse_errors: int
 
 
 def _split_lf_keepends(text: str) -> list[str]:
     """Split strictly on LF so Unicode breaks (e.g. U+2028) never shift Beancount lineno."""
-    return _LF_SPLIT_RE.findall(text)
+    if not text:
+        return []
+    parts = text.split("\n")
+    out = [f"{p}\n" for p in parts[:-1]]
+    if parts[-1]:
+        out.append(parts[-1])
+    return out
 
 
 def _included_paths(main_bean: Path, options_map: Mapping[str, Any]) -> set[Path]:
@@ -73,14 +81,15 @@ def _included_paths(main_bean: Path, options_map: Mapping[str, Any]) -> set[Path
     return out
 
 
-def _parse_unincluded_error_count(target: Path) -> int:
+def _parse_unincluded_error_count(raw: bytes, report_filename: str) -> int:
+    """Count single-file Beancount syntax errors from bounded bytes (does not follow includes)."""
     try:
         from beancount.parser import parser as bc_parser
     except ImportError as exc:
         raise ConfigurationError(
             "Beancount extra not installed. Install with: pip install 'spendcomb[beancount]'"
         ) from exc
-    _, errs, _ = bc_parser.parse_file(str(target.resolve()))
+    _, errs, _ = bc_parser.parse_file(io.BytesIO(raw), report_filename=report_filename)
     return len(errs)
 
 
@@ -100,7 +109,7 @@ def _snapshot_target(
                 else os.lstat(pdir._target(confined.name))
             )
         except FileNotFoundError:
-            return _FileSnapshot(confined, False, "", 0o600, 0)
+            return _FileSnapshot(confined, False, "", b"", 0o600, False, 0)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
             raise ConfigurationError(
                 f"Refusing symlink or non-regular Beancount target: {confined.name}"
@@ -114,13 +123,9 @@ def _snapshot_target(
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ConfigurationError(f"Non-UTF-8 bytes in Beancount file {confined.name}") from exc
-    resolved = confined.resolve()
-    pre_extra = (
-        _parse_unincluded_error_count(confined)
-        if resolved != main_bean.resolve() and resolved not in included_resolved
-        else 0
-    )
-    return _FileSnapshot(confined, True, text, orig_mode, pre_extra)
+    was_included = confined == main_bean.resolve() or confined in included_resolved
+    pre_extra = 0 if was_included else _parse_unincluded_error_count(raw, confined.name)
+    return _FileSnapshot(confined, True, text, raw, orig_mode, was_included, pre_extra)
 
 
 def _import_beancount() -> tuple[Any, Any]:
@@ -171,6 +176,20 @@ def _confine_path(target: Path, ledger_root: Path) -> Path:
     if not raw or "\x00" in raw or ".." in target.parts:
         raise UnsafeEndpointError(f"Unsafe ledger path: {target!r}")
     root_resolved = ledger_root.resolve()
+    abs_root = Path(os.path.abspath(str(ledger_root)))
+    abs_candidate = (
+        Path(os.path.abspath(raw))
+        if target.is_absolute()
+        else Path(os.path.abspath(str(root_resolved / target)))
+    )
+    for base in (root_resolved, abs_root):
+        if abs_candidate.is_relative_to(base):
+            cur = base
+            for part in abs_candidate.relative_to(base).parts:
+                cur = cur / part
+                if os.path.islink(cur):
+                    raise UnsafeEndpointError(f"Refusing symlink ledger path: {target!r}")
+            break
     resolved = target.resolve()
     if not resolved.is_relative_to(root_resolved):
         raise UnsafeEndpointError(f"Ledger path escapes root {root_resolved}: {resolved}")
@@ -586,12 +605,89 @@ class BeancountAdapter:
 
     @classmethod
     def _restore_snapshots(cls, snapshots: Sequence[_FileSnapshot]) -> None:
+        failures: list[str] = []
+        restored: list[str] = []
         for snap in reversed(snapshots):
-            if snap.existed:
-                cls._restore_target(snap.target, snap.original_text, snap.mode)
+            try:
+                if snap.existed:
+                    cls._restore_target(snap.target, snap.original_text, snap.mode)
+                else:
+                    with PinnedDir(snap.target.parent) as pdir:
+                        pdir.unlink_if_exists(snap.target.name)
+                restored.append(snap.target.name)
+            except BaseException as exc:
+                failures.append(f"{snap.target.name} ({type(exc).__name__}: {exc})")
+        if failures:
+            raise LedgerRollbackError(
+                f"Rollback incomplete; failed: {', '.join(failures)}; "
+                f"restored: {', '.join(restored) or 'none'}."
+            )
+
+    def _collect_snapshots(
+        self,
+        edits: Sequence[tuple[Path, str]],
+        pre_options: Mapping[str, Any],
+    ) -> list[tuple[_FileSnapshot, str]]:
+        included_pre = _included_paths(self.main_bean, pre_options)
+        seen: set[Path] = set()
+        changed: list[tuple[_FileSnapshot, str]] = []
+        for target, new_text in edits:
+            snap = _snapshot_target(
+                target,
+                ledger_root=self.ledger_root,
+                main_bean=self.main_bean,
+                included_resolved=included_pre,
+            )
+            if snap.target in seen:
+                raise ConfigurationError(
+                    f"Duplicate target in multi-file Beancount commit: {snap.target.name}"
+                )
+            seen.add(snap.target)
+            if (not snap.existed) or new_text != snap.original_text:
+                changed.append((snap, new_text))
+        return changed
+
+    def _validate_post_commit(
+        self,
+        changed: Sequence[tuple[_FileSnapshot, str]],
+        *,
+        pre_entries: Sequence[Any],
+        pre_errors: Sequence[Any],
+        expected_entry_count: int | None,
+    ) -> None:
+        post_entries, post_errors, post_options = _load_beancount_uncached(self.main_bean)
+        if len(post_errors) > len(pre_errors):
+            raise LedgerRollbackError(
+                f"Beancount reload failed validation "
+                f"(errors {len(pre_errors)}->{len(post_errors)}, "
+                f"entries {len(pre_entries)}->{len(post_entries)}); "
+                f"rolled back {', '.join(s.target.name for s, _ in changed)}."
+            )
+        if expected_entry_count is not None and len(post_entries) != expected_entry_count:
+            raise LedgerRollbackError(
+                f"Beancount entry count changed ({expected_entry_count}->{len(post_entries)}); "
+                f"rolled back {', '.join(s.target.name for s, _ in changed)}."
+            )
+        included_post = _included_paths(self.main_bean, post_options)
+        main_resolved = self.main_bean.resolve()
+        for snap, _ in changed:
+            if snap.target == main_resolved or snap.target in included_post:
+                continue
+            with PinnedDir(snap.target.parent) as pdir:
+                post_raw = pdir.open_bytes(snap.target.name)
+            post_file_errs = _parse_unincluded_error_count(post_raw, snap.target.name)
+            if not snap.existed:
+                pre_file_errs = 0
+            elif snap.was_included:
+                pre_file_errs = _parse_unincluded_error_count(snap.raw_bytes, snap.target.name)
             else:
-                with PinnedDir(snap.target.parent) as pdir:
-                    pdir._discard(snap.target.name)
+                pre_file_errs = snap.pre_parse_errors
+            if post_file_errs > pre_file_errs:
+                raise LedgerRollbackError(
+                    f"Beancount syntax check failed for {snap.target.name} "
+                    f"(errors {pre_file_errs}->{post_file_errs}); "
+                    f"rolled back {', '.join(s.target.name for s, _ in changed)}."
+                )
 
     def _commit_bean_edits(
         self,
@@ -605,66 +701,27 @@ class BeancountAdapter:
         """Apply multi-file edits atomically under an already-held _ledger_lock."""
         if not edits:
             return
-        included_pre = _included_paths(self.main_bean, pre_options)
-        snapshots: list[_FileSnapshot] = [
-            _snapshot_target(
-                target,
-                ledger_root=self.ledger_root,
-                main_bean=self.main_bean,
-                included_resolved=included_pre,
-            )
-            for target, _ in edits
-        ]
-        seen: set[Path] = set()
-        for snap in snapshots:
-            if snap.target in seen:
-                raise ConfigurationError(
-                    f"Duplicate target in multi-file Beancount commit: {snap.target.name}"
-                )
-            seen.add(snap.target)
-
-        changed = [
-            (snap, new_text)
-            for snap, (_, new_text) in zip(snapshots, edits, strict=True)
-            if (not snap.existed) or new_text != snap.original_text
-        ]
+        changed = self._collect_snapshots(edits, pre_options)
         if not changed:
             return
-
         written: list[_FileSnapshot] = []
         try:
             for snap, new_text in changed:
-                self._restore_target(snap.target, new_text, snap.mode)
                 written.append(snap)
+                self._restore_target(snap.target, new_text, snap.mode)
         except BaseException:
             self._restore_snapshots(written)
             raise
-
         try:
-            post_entries, post_errors, post_options = _load_beancount_uncached(self.main_bean)
-            included_post = _included_paths(self.main_bean, post_options)
-            pre_extra = sum(snap.pre_parse_errors for snap, _ in changed)
-            post_extra = sum(
-                _parse_unincluded_error_count(snap.target)
-                for snap, _ in changed
-                if snap.target.resolve() != self.main_bean.resolve()
-                and snap.target.resolve() not in included_post
+            self._validate_post_commit(
+                changed,
+                pre_entries=pre_entries,
+                pre_errors=pre_errors,
+                expected_entry_count=expected_entry_count,
             )
         except BaseException:
             self._restore_snapshots(written)
             raise
-
-        entry_mismatch = (
-            expected_entry_count is not None and len(post_entries) != expected_entry_count
-        )
-        if len(post_errors) + post_extra > len(pre_errors) + pre_extra or entry_mismatch:
-            self._restore_snapshots(written)
-            names = ", ".join(s.target.name for s in written)
-            raise LedgerRollbackError(
-                f"Beancount reload failed validation "
-                f"(errors {len(pre_errors) + pre_extra}->{len(post_errors) + post_extra}, "
-                f"entries {len(pre_entries)}->{len(post_entries)}); rolled back {names}."
-            )
 
     def _find_tx_location(
         self,

@@ -714,3 +714,144 @@ def test_u2028_comment_line_shift_crlf_and_two_load_invariant(tmp_path: Path) ->
     assert b"\r\n" in out_bytes
     assert '"First" "Keep clean"\r\n' in out_text
     assert '"Second" "Tag me" #anomaly\r\n' in out_text
+    assert 'spendcomb_verdict: "fraud"\r\n' in out_text
+
+
+def test_pr67_review_regressions(tmp_path: Path) -> None:
+    import os
+
+    from spendcomb.adapters.beancount_adapter import (
+        _FileSnapshot,
+        _ledger_lock,
+        _load_beancount_uncached,
+        _split_lf_keepends,
+    )
+    from spendcomb.exceptions import ConfigurationError
+
+    # P1-1: intra-root symlink (and broken symlink) refused before .resolve()
+    root = tmp_path / "sym"
+    root.mkdir()
+    main = root / "main.bean"
+    main_orig = 'option "operating_currency" "USD"\n2026-01-01 open Liabilities:CardA USD\n'
+    main.write_text(main_orig, encoding="utf-8")
+    (root / "subscriptions.bean").symlink_to(main)
+    (root / "broken.bean").symlink_to(root / "missing.bean")
+    sym_adapter = BeancountAdapter(main, ledger_root=root)
+    with pytest.raises(UnsafeEndpointError, match="symlink"):
+        sym_adapter.write_subscriptions_bean([])
+    assert main.read_text(encoding="utf-8") == main_orig
+    with pytest.raises(UnsafeEndpointError, match="symlink"):
+        sym_adapter.write_subscriptions_bean([], output_name="broken.bean")
+    assert not (root / "missing.bean").exists()
+
+    # P1-2: _restore_snapshots attempts every file and surfaces failed unlinks
+    f1 = root / "f1.bean"
+    f2 = root / "f2.bean"
+    f3 = root / "f3.bean"
+    f1.write_text("; mut1\n", encoding="utf-8")
+    f2.write_text("; mut2\n", encoding="utf-8")
+    f3.write_text("; new3\n", encoding="utf-8")
+    snaps = [
+        _FileSnapshot(f1, True, "; orig1\n", b"; orig1\n", 0o600, True, 0),
+        _FileSnapshot(f2, True, "; orig2\n", b"; orig2\n", 0o600, True, 0),
+        _FileSnapshot(f3, False, "", b"", 0o600, False, 0),
+    ]
+    real_restore = BeancountAdapter._restore_target
+
+    def _fail_f2(target: Path, original: str, orig_mode: int) -> None:
+        if target == f2:
+            raise OSError("perm denied")
+        real_restore(target, original, orig_mode)
+
+    with (
+        patch.object(BeancountAdapter, "_restore_target", side_effect=_fail_f2),
+        patch(
+            "spendcomb._safe_io.PinnedDir.unlink_if_exists",
+            side_effect=OSError("unlink denied"),
+        ),
+        pytest.raises(LedgerRollbackError, match=r"Rollback incomplete.*f3\.bean.*f2\.bean"),
+    ):
+        BeancountAdapter._restore_snapshots(snaps)
+    assert f1.read_text(encoding="utf-8") == "; orig1\n"
+
+    # P2-1: cross-file masking & unincluded->included smuggling both roll back
+    mask_dir = tmp_path / "mask"
+    mask_dir.mkdir()
+    m_main = mask_dir / "main.bean"
+    m_uninc = mask_dir / "notes.bean"
+    m_main_orig = 'option "operating_currency" "USD"\n2026-01-01 open Liabilities:CardA USD\n'
+    m_uninc_bad = "2026-12-01 * BROKEN SYNTAX\n"
+    m_main.write_text(m_main_orig, encoding="utf-8")
+    m_uninc.write_text(m_uninc_bad, encoding="utf-8")
+    m_adapter = BeancountAdapter(m_main, ledger_root=mask_dir)
+    with _ledger_lock(m_adapter.ledger_root):
+        pe, perr, popts = _load_beancount_uncached(m_main)
+        with pytest.raises(LedgerRollbackError, match="rolled back"):
+            m_adapter._commit_bean_edits(
+                [
+                    (m_uninc, "; fixed syntax\n"),
+                    (m_main, m_main_orig + "2026-12-02 * BROKEN\n"),
+                ],
+                pre_entries=pe,
+                pre_errors=perr,
+                pre_options=popts,
+            )
+    assert m_main.read_text(encoding="utf-8") == m_main_orig
+    assert m_uninc.read_text(encoding="utf-8") == m_uninc_bad
+
+    # Smuggling: unincluded broken file newly included into main.bean
+    with _ledger_lock(m_adapter.ledger_root):
+        pe, perr, popts = _load_beancount_uncached(m_main)
+        with pytest.raises(LedgerRollbackError, match="rolled back"):
+            m_adapter._commit_bean_edits(
+                [(m_main, m_main_orig + 'include "notes.bean"\n')],
+                pre_entries=pe,
+                pre_errors=perr,
+                pre_options=popts,
+            )
+    assert m_main.read_text(encoding="utf-8") == m_main_orig
+
+    # Included -> unincluded flip without adding errors succeeds; duplicate target rejected
+    inc_flip = tmp_path / "flip"
+    inc_flip.mkdir()
+    fl_main = inc_flip / "main.bean"
+    fl_part = inc_flip / "part.bean"
+    fl_main.write_text('option "operating_currency" "USD"\ninclude "part.bean"\n', encoding="utf-8")
+    fl_part.write_text("2026-12-01 * BROKEN\n", encoding="utf-8")
+    fl_adapter = BeancountAdapter(fl_main, ledger_root=inc_flip)
+    with _ledger_lock(fl_adapter.ledger_root):
+        pe, perr, popts = _load_beancount_uncached(fl_main)
+        with pytest.raises(ConfigurationError, match="Duplicate target"):
+            fl_adapter._commit_bean_edits(
+                [(fl_part, "; a\n"), (fl_part, "; b\n")],
+                pre_entries=pe,
+                pre_errors=perr,
+                pre_options=popts,
+            )
+        fl_adapter._commit_bean_edits(
+            [(fl_main, 'option "operating_currency" "USD"\n')],
+            pre_entries=pe,
+            pre_errors=perr,
+            pre_options=popts,
+        )
+    assert 'include "part.bean"' not in fl_main.read_text(encoding="utf-8")
+
+    # P3: BaseException cleanup of newly created file, 0o600 mode, and U+0085 / \x0c splitting
+    fresh_subs = inc_flip / "subscriptions.bean"
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+            side_effect=[
+                _load_beancount_uncached(fl_main),
+                RuntimeError("boom"),
+            ],
+        ),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        fl_adapter.write_subscriptions_bean([])
+    assert not fresh_subs.exists()
+    out_subs = fl_adapter.write_subscriptions_bean([])
+    assert (os.stat(out_subs).st_mode & 0o777) == 0o600
+
+    assert _split_lf_keepends("a\u0085b\x0cc\nd\n") == ["a\u0085b\x0cc\n", "d\n"]
+    assert _split_lf_keepends("") == []
