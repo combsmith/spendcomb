@@ -24,6 +24,7 @@ from spendcomb.exceptions import (
     UnsafeEndpointError,
 )
 from spendcomb.models import (
+    Finding,
     SubscriptionRule,
     SubscriptionSeries,
     Transaction,
@@ -658,14 +659,39 @@ def _apply_provenance_metadata(
         eff_remove.append("spendcomb_flagged")
 
 
+@dataclass(frozen=True)
+class BatchAnnotateResult:
+    """Summary returned by BeancountAdapter.annotate_findings_batch()."""
+
+    annotated: int = 0
+    already_up_to_date: int = 0
+    skipped_no_tx: int = 0
+    skipped_already_reviewed: int = 0
+    skipped_multiline_header: int = 0
+    skipped_outside_root: int = 0
+    files_written: tuple[Path, ...] = ()
+
+
+@dataclass(frozen=True)
+class _TxBatchInfo:
+    raw_filename: str
+    rel_file: str | None
+    lineno: int
+    expected_date: datetime.date
+    has_verdict: bool
+    prior_status: str
+    prior_tagged: bool
+    prior_flagged: bool
+
+
 def _update_metadata_block(
     lines: list[str],
     header_idx: int,
     metadata: dict[str, str],
     keys_to_remove: Sequence[str] = (),
-) -> None:
+) -> bool:
     if not metadata and not keys_to_remove:
-        return
+        return False
     eol = "\r\n" if lines[header_idx].endswith("\r\n") else "\n"
     indent, meta_spans = _index_metadata_block(lines, header_idx)
     replacements: list[tuple[int, int, list[str]]] = []
@@ -681,13 +707,17 @@ def _update_metadata_block(
         formatted = f"{indent}{raw_key}: {quote_beancount_string(raw_val)}{eol}"
         if raw_key in meta_spans:
             start, end = meta_spans[raw_key]
-            replacements.append((start, end, [formatted]))
+            if lines[start:end] != [formatted]:
+                replacements.append((start, end, [formatted]))
         else:
             to_insert.append(formatted)
+    if not replacements and not to_insert:
+        return False
     for start, end, new_lines in sorted(replacements, key=lambda item: item[0], reverse=True):
         lines[start:end] = new_lines
     if to_insert:
         lines[header_idx + 1 : header_idx + 1] = to_insert
+    return True
 
 
 def load_beancount_transactions(main_bean: Path) -> list[Transaction]:
@@ -787,7 +817,7 @@ class BeancountAdapter:
         pre_entries: Sequence[Any],
         pre_errors: Sequence[Any],
         expected_entry_count: int | None,
-    ) -> None:
+    ) -> list[Any]:
         post_entries, post_errors, post_options = _load_beancount_uncached(self.main_bean)
         if len(post_errors) > len(pre_errors):
             raise LedgerRollbackError(
@@ -821,6 +851,7 @@ class BeancountAdapter:
                     f"(errors {pre_file_errs}->{post_file_errs}); "
                     f"rolled back {', '.join(s.target.name for s, _ in changed)}."
                 )
+        return post_entries
 
     def _commit_bean_edits(
         self,
@@ -830,13 +861,13 @@ class BeancountAdapter:
         pre_errors: Sequence[Any],
         pre_options: Mapping[str, Any],
         expected_entry_count: int | None = None,
-    ) -> None:
+    ) -> list[Any] | None:
         """Apply multi-file edits atomically under an already-held _ledger_lock."""
         if not edits:
-            return
+            return None
         changed = self._collect_snapshots(edits, pre_options)
         if not changed:
-            return
+            return None
         written: list[_FileSnapshot] = []
         try:
             for snap, new_text in changed:
@@ -846,7 +877,7 @@ class BeancountAdapter:
             self._restore_snapshots(written)
             raise
         try:
-            self._validate_post_commit(
+            return self._validate_post_commit(
                 changed,
                 pre_entries=pre_entries,
                 pre_errors=pre_errors,
@@ -1071,6 +1102,195 @@ class BeancountAdapter:
             return False
         kwargs = self._verdict_annotation_kwargs(verdict, flag_transactions=self.flag_transactions)
         return self.annotate_transaction(verdict.tx_id, **kwargs, write=True)
+
+    def _index_batch_transactions(
+        self, entries: Sequence[Any], bc_data: Any
+    ) -> dict[str, _TxBatchInfo]:
+        index: dict[str, _TxBatchInfo] = {}
+        for entry in entries:
+            entry_meta = dict(getattr(entry, "meta", None) or {})
+            raw_filename = str(entry_meta.get("filename") or "")
+            has_verdict = bool(str(entry_meta.get("spendcomb_verdict") or "").strip())
+            prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
+            for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
+                refs = dict(tx.external_refs)
+                rel_file = refs.get("source_file")
+                lineno = int(refs.get("source_line") or entry_meta.get("lineno") or 0)
+                index.setdefault(
+                    tx.tx_id,
+                    _TxBatchInfo(
+                        raw_filename=raw_filename,
+                        rel_file=rel_file,
+                        lineno=lineno,
+                        expected_date=tx.posted_date,
+                        has_verdict=has_verdict,
+                        prior_status=prior_status,
+                        prior_tagged=prior_tagged,
+                        prior_flagged=prior_flagged,
+                    ),
+                )
+        return index
+
+    def _group_batch_findings(
+        self,
+        findings: Sequence[Finding],
+        tx_index: Mapping[str, _TxBatchInfo],
+    ) -> tuple[dict[Path, list[tuple[Finding, _TxBatchInfo]]], int, int, int]:
+        grouped: dict[Path, list[tuple[Finding, _TxBatchInfo]]] = {}
+        seen_directives: set[tuple[str, int]] = set()
+        skipped_no_tx = 0
+        skipped_outside_root = 0
+        skipped_already_reviewed = 0
+        for finding in findings:
+            if not finding.tx_id or finding.tx_id not in tx_index:
+                skipped_no_tx += 1
+                continue
+            info = tx_index[finding.tx_id]
+            dir_key = (info.rel_file or info.raw_filename, info.lineno)
+            if dir_key in seen_directives:
+                continue
+            seen_directives.add(dir_key)
+            if info.rel_file is None or info.lineno <= 0:
+                skipped_outside_root += 1
+                continue
+            if info.has_verdict or info.prior_status == "reviewed":
+                skipped_already_reviewed += 1
+                continue
+            target = _confine_path(self.ledger_root / info.rel_file, self.ledger_root)
+            grouped.setdefault(target, []).append((finding, info))
+        return grouped, skipped_no_tx, skipped_already_reviewed, skipped_outside_root
+
+    def _apply_finding_to_lines(
+        self,
+        lines: list[str],
+        finding: Finding,
+        info: _TxBatchInfo,
+    ) -> str:
+        header_idx = info.lineno - 1
+        if header_idx < 0 or header_idx >= len(lines):
+            return "multiline"
+        orig_header = lines[header_idx]
+        delta = _rewrite_header_line_with_delta(
+            orig_header,
+            expected_date=info.expected_date,
+            tags_to_add=("anomaly",) if self.flag_transactions else (),
+            tags_to_remove=(),
+            flag_transactions=self.flag_transactions,
+            unflag=False,
+        )
+        if delta is None:
+            return "multiline"
+        rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
+        eff_meta = {
+            "spendcomb_status": "flagged",
+            "anomaly_rule": finding.rule_id,
+            "anomaly_detail": finding.detail,
+        }
+        eff_remove: list[str] = []
+        if finding.score is not None:
+            eff_meta["anomaly_score"] = format(finding.score, "f")
+        else:
+            eff_remove.append("anomaly_score")
+        if self.flag_transactions:
+            if (added_anomaly or info.prior_tagged) and header_has_anomaly:
+                eff_meta["spendcomb_tagged"] = "anomaly"
+            else:
+                eff_remove.append("spendcomb_tagged")
+            if (flipped_star_to_bang or info.prior_flagged) and header_has_bang:
+                eff_meta["spendcomb_flagged"] = "true"
+            else:
+                eff_remove.append("spendcomb_flagged")
+        else:
+            if not header_has_bang:
+                eff_remove.append("spendcomb_flagged")
+            if not header_has_anomaly:
+                eff_remove.append("spendcomb_tagged")
+        lines[header_idx] = rewritten
+        meta_changed = _update_metadata_block(
+            lines, header_idx, eff_meta, keys_to_remove=eff_remove
+        )
+        return "annotated" if (rewritten != orig_header or meta_changed) else "unchanged"
+
+    def _annotate_findings_batch_locked(
+        self,
+        findings: Sequence[Finding],
+        *,
+        write: bool = False,
+        pre_loaded: tuple[list[Any], list[Any], dict[str, Any]] | None = None,
+    ) -> tuple[BatchAnnotateResult, list[Any] | None]:
+        _, bc_data = _import_beancount()
+        if pre_loaded is None:
+            pre_entries, pre_errors, pre_options = _load_beancount_uncached(self.main_bean)
+        else:
+            pre_entries, pre_errors, pre_options = pre_loaded
+        tx_index = self._index_batch_transactions(pre_entries, bc_data)
+        grouped, skipped_no_tx, skipped_reviewed, skipped_outside = self._group_batch_findings(
+            findings, tx_index
+        )
+        annotated = 0
+        up_to_date = 0
+        skipped_multiline = 0
+        edits: list[tuple[Path, str]] = []
+        for target in sorted(grouped):
+            original = _read_utf8_strict(target)
+            lines = _split_lf_keepends(original)
+            file_changed = False
+            for finding, info in sorted(
+                grouped[target], key=lambda item: item[1].lineno, reverse=True
+            ):
+                outcome = self._apply_finding_to_lines(lines, finding, info)
+                if outcome == "multiline":
+                    skipped_multiline += 1
+                elif outcome == "unchanged":
+                    up_to_date += 1
+                else:
+                    annotated += 1
+                    file_changed = True
+            if file_changed:
+                edits.append((target, "".join(lines)))
+        post_entries: list[Any] | None = None
+        files_written: tuple[Path, ...] = ()
+        if write and edits:
+            post_entries = self._commit_bean_edits(
+                edits,
+                pre_entries=pre_entries,
+                pre_errors=pre_errors,
+                pre_options=pre_options,
+                expected_entry_count=len(pre_entries),
+            )
+            files_written = tuple(p for p, _ in edits)
+        return (
+            BatchAnnotateResult(
+                annotated=annotated,
+                already_up_to_date=up_to_date,
+                skipped_no_tx=skipped_no_tx,
+                skipped_already_reviewed=skipped_reviewed,
+                skipped_multiline_header=skipped_multiline,
+                skipped_outside_root=skipped_outside,
+                files_written=files_written,
+            ),
+            post_entries,
+        )
+
+    def annotate_findings_batch(
+        self,
+        findings: Sequence[Finding],
+        *,
+        write: bool = False,
+        lock_held: bool = False,
+        pre_loaded: tuple[list[Any], list[Any], dict[str, Any]] | None = None,
+    ) -> BatchAnnotateResult:
+        """Annotate many findings in one locked, 2-load, rollback-safe batch."""
+        if lock_held:
+            res, _ = self._annotate_findings_batch_locked(
+                findings, write=write, pre_loaded=pre_loaded
+            )
+            return res
+        with _ledger_lock(self.ledger_root):
+            res, _ = self._annotate_findings_batch_locked(
+                findings, write=write, pre_loaded=pre_loaded
+            )
+            return res
 
     def write_subscriptions_bean(
         self,

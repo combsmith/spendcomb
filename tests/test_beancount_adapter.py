@@ -1027,3 +1027,253 @@ def test_story41_status_provenance_legacy_v01_and_posted_status(tmp_path: Path) 
     assert '2026-12-01 * "LegBang" "v01"\n' in lb_cleared
     assert "spendcomb_flagged" not in lb_cleared
     assert "spendcomb_tagged" not in lb_cleared
+
+
+def _make_finding(
+    tx_id: str | None,
+    rule_id: str,
+    detail: str,
+    *,
+    score: Decimal | None = None,
+    severity: str = "high",
+    event_date: datetime.date = datetime.date(2026, 12, 1),
+) -> object:
+    from spendcomb.models import Finding
+
+    return Finding(
+        rule_id=rule_id,
+        severity=severity,  # type: ignore[arg-type]
+        title=f"{rule_id}: {detail}",
+        detail=detail,
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("25.00"),
+        event_date=event_date,
+        tx_id=tx_id,
+        merchant_key="testco",
+        score=score,
+    )
+
+
+def test_annotate_findings_batch_default_and_flagged_multi_file(tmp_path: Path) -> None:
+    import os
+    import shutil
+
+    from spendcomb.adapters.beancount_adapter import BatchAnnotateResult
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+    from spendcomb.engine import run_scan
+    from spendcomb.models import Finding
+
+    ledger_dir = tmp_path / "ledger"
+    ledger_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside = outside_dir / "ext.bean"
+    outside.write_text(
+        '2026-12-03 * "ExtShop" "Outside"\n'
+        '  spendcomb_id: "EXT-1"\n'
+        "  Liabilities:CardA -40.00 USD\n"
+        "  Expenses:Misc 40.00 USD\n",
+        encoding="utf-8",
+    )
+    inc = ledger_dir / "extra.bean"
+    inc_src = (
+        '2026-12-02 * "MultiLeg" "Split"\n'
+        '  spendcomb_id: "MLG-1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Liabilities:CardB -15.00 USD\n"
+        "  Expenses:Misc 25.00 USD\n"
+        '2026-12-04 * "MultiLine" "line one\n'
+        'line two"\n'
+        '  spendcomb_id: "MLH-1"\n'
+        "  Liabilities:CardA -12.00 USD\n"
+        "  Expenses:Misc 12.00 USD\n"
+    )
+    inc.write_text(inc_src, encoding="utf-8")
+    main = ledger_dir / "main.bean"
+    main_src = (
+        'option "operating_currency" "USD"\n'
+        'include "extra.bean"\n'
+        f'include "{outside}"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Liabilities:CardB USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "WinCo" "First wins" ; keep note\n'
+        '  spendcomb_id: "WIN-1"\n'
+        "  Liabilities:CardA -50.00 USD\n"
+        "  Expenses:Misc 50.00 USD\n"
+        '2026-12-05 * "RevCo" "Already reviewed"\n'
+        '  spendcomb_id: "REV-1"\n'
+        '  spendcomb_status: "reviewed"\n'
+        "  Liabilities:CardA -18.00 USD\n"
+        "  Expenses:Misc 18.00 USD\n"
+        '2026-12-06 * "CustomVer" "Legacy verdict"\n'
+        '  spendcomb_id: "CV-1"\n'
+        '  spendcomb_verdict: "custom_keep"\n'
+        "  Liabilities:CardA -19.00 USD\n"
+        "  Expenses:Misc 19.00 USD\n"
+        '2026-12-07 * "NoScore" "Clear stale score"\n'
+        '  spendcomb_id: "NS-1"\n'
+        '  anomaly_score: "0.99"\n'
+        "  Liabilities:CardA -22.00 USD\n"
+        "  Expenses:Misc 22.00 USD\n"
+    )
+    main.write_text(main_src, encoding="utf-8")
+    findings: list[Finding] = [
+        _make_finding("WIN-1", "high_rule", "Top finding", score=Decimal("0.9125")),  # type: ignore[list-item]
+        _make_finding("WIN-1", "low_rule", "Should lose", severity="low"),  # type: ignore[list-item]
+        _make_finding("MLG-1-0", "leg_rule", "Multi-leg wins"),  # type: ignore[list-item]
+        _make_finding("MLG-1-1", "leg_second", "Second leg ignored", severity="low"),  # type: ignore[list-item]
+        _make_finding("NS-1", "price_hike", "No score rule", score=None),  # type: ignore[list-item]
+        _make_finding("MLH-1", "dup", "Multiline header"),  # type: ignore[list-item]
+        _make_finding("REV-1", "dup", "Reviewed skip"),  # type: ignore[list-item]
+        _make_finding("CV-1", "dup", "Verdict skip"),  # type: ignore[list-item]
+        _make_finding("EXT-1", "dup", "Outside root"),  # type: ignore[list-item]
+        _make_finding("EXT-1", "dup2", "Outside root second"),  # type: ignore[list-item]
+        _make_finding(None, "refund_overdue", "No tx id"),  # type: ignore[list-item]
+        _make_finding("MISSING-ID", "ghost", "Unknown tx id"),  # type: ignore[list-item]
+    ]
+
+    load_count = 0
+
+    def _spy_load(
+        path: Path, **kwargs: object
+    ) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal load_count
+        load_count += 1
+        return real_load(path, **kwargs)  # type: ignore[arg-type]
+
+    adapter = BeancountAdapter(main, flag_transactions=False)
+    with patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _spy_load):
+        dry = adapter.annotate_findings_batch(findings, write=False)
+    assert isinstance(dry, BatchAnnotateResult)
+    assert load_count == 1
+    assert dry.annotated == 3
+    assert dry.already_up_to_date == 0
+    assert dry.skipped_no_tx == 2
+    assert dry.skipped_already_reviewed == 2
+    assert dry.skipped_multiline_header == 1
+    assert dry.skipped_outside_root == 1
+    assert dry.files_written == ()
+    assert main.read_text(encoding="utf-8") == main_src
+    assert inc.read_text(encoding="utf-8") == inc_src
+
+    load_count = 0
+    with patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _spy_load):
+        written = adapter.annotate_findings_batch(findings, write=True)
+    # Exactly 2 uncached loads regardless of findings/files count (AC #5).
+    assert load_count == 2
+    assert written.annotated == 3
+    assert set(written.files_written) == {main.resolve(), inc.resolve()}
+
+    main_after = main.read_text(encoding="utf-8")
+    inc_after = inc.read_text(encoding="utf-8")
+    assert '2026-12-01 * "WinCo" "First wins" ; keep note\n' in main_after
+    assert 'spendcomb_status: "flagged"' in main_after
+    assert 'anomaly_rule: "high_rule"' in main_after
+    assert 'anomaly_detail: "Top finding"' in main_after
+    assert 'anomaly_score: "0.9125"' in main_after
+    assert "low_rule" not in main_after
+    assert "#anomaly" not in main_after
+    assert 'anomaly_rule: "leg_rule"' in inc_after
+    assert "leg_second" not in inc_after
+    assert 'anomaly_score: "0.99"' not in main_after
+    assert "spendcomb_tagged" not in main_after
+    assert "spendcomb_flagged" not in main_after
+    assert outside.read_text(encoding="utf-8").count("spendcomb_status") == 0
+    assert main_after.count('spendcomb_status: "reviewed"') == 1
+    assert main_after.count('spendcomb_verdict: "custom_keep"') == 1
+
+    # Re-running the same batch leaves bytes & mtime untouched and does only 1 load (AC #8).
+    main_mtime = os.stat(main).st_mtime_ns
+    inc_mtime = os.stat(inc).st_mtime_ns
+    load_count = 0
+    with patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _spy_load):
+        rerun = adapter.annotate_findings_batch(findings, write=True)
+    assert load_count == 1
+    assert rerun.annotated == 0
+    assert rerun.already_up_to_date == 3
+    assert rerun.files_written == ()
+    assert main.read_text(encoding="utf-8") == main_after
+    assert inc.read_text(encoding="utf-8") == inc_after
+    assert os.stat(main).st_mtime_ns == main_mtime
+    assert os.stat(inc).st_mtime_ns == inc_mtime
+
+    # flag_transactions=True adds #anomaly, flips * -> !, and records provenance (AC #2).
+    flagging = BeancountAdapter(main, flag_transactions=True)
+    pre_loaded = real_load(main)
+    load_count = 0
+    with patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _spy_load):
+        flagged_res, post_entries = flagging._annotate_findings_batch_locked(
+            findings, write=True, pre_loaded=pre_loaded
+        )
+    # With pre_loaded supplied, only the post-commit validation load runs (1 load total).
+    assert load_count == 1
+    assert post_entries is not None
+    assert flagged_res.annotated == 3
+    flagged_main = main.read_text(encoding="utf-8")
+    assert '2026-12-01 ! "WinCo" "First wins" #anomaly ; keep note\n' in flagged_main
+    assert 'spendcomb_tagged: "anomaly"' in flagged_main
+    assert 'spendcomb_flagged: "true"' in flagged_main
+
+    # Copy examples/household.bean and verify BC-0017 receives its highest-priority finding.
+    hh_copy = tmp_path / "household.bean"
+    shutil.copy2("examples/household.bean", hh_copy)
+    hh_adapter = BeancountAdapter(hh_copy)
+    hh_scan = run_scan(hh_adapter.load_transactions())
+    bc17_findings = [f for f in hh_scan.findings if f.tx_id == "BC-0017"]
+    assert len(bc17_findings) >= 1
+    hh_res = hh_adapter.annotate_findings_batch(hh_scan.findings, write=True)
+    assert hh_res.annotated >= 1
+    hh_txt = hh_copy.read_text(encoding="utf-8")
+    assert f'anomaly_rule: "{bc17_findings[0].rule_id}"' in hh_txt
+
+
+def test_annotate_findings_batch_rolls_back_all_files_on_error(tmp_path: Path) -> None:
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+
+    inc = tmp_path / "sub.bean"
+    inc_src = (
+        '2026-12-02 * "Beta" "Included"\n'
+        '  spendcomb_id: "B1"\n'
+        "  Liabilities:CardA -15.00 USD\n"
+        "  Expenses:Misc 15.00 USD\n"
+    )
+    main = tmp_path / "main.bean"
+    main_src = (
+        'option "operating_currency" "USD"\n'
+        'include "sub.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+        '2026-12-01 * "Alpha" "Main"\n'
+        '  spendcomb_id: "A1"\n'
+        "  Liabilities:CardA -10.00 USD\n"
+        "  Expenses:Misc 10.00 USD\n"
+    )
+    main.write_text(main_src, encoding="utf-8")
+    inc.write_text(inc_src, encoding="utf-8")
+
+    calls = 0
+
+    def _fail_second(
+        path: Path, **kwargs: object
+    ) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        entries, errs, opts = real_load(path, **kwargs)  # type: ignore[arg-type]
+        if calls > 1:
+            return (list(entries), [*errs, "simulated batch error"], dict(opts))
+        return (list(entries), list(errs), dict(opts))
+
+    adapter = BeancountAdapter(main)
+    findings = [
+        _make_finding("A1", "dup", "Alpha dup"),
+        _make_finding("B1", "dup", "Beta dup"),
+    ]
+    with (
+        patch("spendcomb.adapters.beancount_adapter._load_beancount_uncached", _fail_second),
+        pytest.raises(LedgerRollbackError),
+    ):
+        adapter.annotate_findings_batch(findings, write=True)  # type: ignore[arg-type]
+    assert main.read_text(encoding="utf-8") == main_src
+    assert inc.read_text(encoding="utf-8") == inc_src

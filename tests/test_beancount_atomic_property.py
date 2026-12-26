@@ -122,3 +122,102 @@ def test_beancount_write_is_valid_idempotent_and_lossless(
             assert " #anomaly" in code2
         assert adapter.apply_verdict(rec2, write=True) is True
         assert main.read_text(encoding="utf-8") == second
+
+
+@given(
+    payee=st.text(_SAFE_CHARS, min_size=1, max_size=24),
+    comment=st.text(_SAFE_CHARS, min_size=0, max_size=24),
+    detail=st.text(_SAFE_CHARS, min_size=1, max_size=36),
+    cents=st.integers(min_value=1, max_value=99999),
+    flag_tx=st.booleans(),
+    use_crlf=st.booleans(),
+    with_score=st.booleans(),
+)
+def test_beancount_batch_annotate_property_idempotent_and_valid(
+    payee: str,
+    comment: str,
+    detail: str,
+    cents: int,
+    flag_tx: bool,
+    use_crlf: bool,
+    with_score: bool,
+) -> None:
+    from decimal import Decimal
+
+    from spendcomb.models import Finding
+
+    eol = "\r\n" if use_crlf else "\n"
+    amount_str = f"{cents // 100}.{cents % 100:02d}"
+    comment_part = f" ; {comment}" if comment else ""
+    main_src = (
+        f'option "operating_currency" "USD"{eol}'
+        f'include "sub.bean"{eol}'
+        f"2026-01-01 open Liabilities:CardA USD{eol}"
+        f"2026-01-01 open Expenses:Misc USD{eol}"
+        f'2026-12-01 * "{payee}" "Main"{comment_part}{eol}'
+        f'  spendcomb_id: "BP-1"{eol}'
+        f"  Liabilities:CardA -{amount_str} USD{eol}"
+        f"  Expenses:Misc {amount_str} USD{eol}"
+    )
+    sub_src = (
+        f'2026-12-02 * "{payee}" "Sub"{comment_part}{eol}'
+        f'  spendcomb_id: "BP-2"{eol}'
+        f"  Liabilities:CardA -{amount_str} USD{eol}"
+        f"  Expenses:Misc {amount_str} USD{eol}"
+    )
+    score = Decimal("0.875") if with_score else None
+    findings = [
+        Finding(
+            rule_id="duplicate_charge",
+            severity="high",
+            title="Dup",
+            detail=detail,
+            account="Liabilities:CardA",
+            currency="USD",
+            amount=Decimal(amount_str),
+            event_date=datetime.date(2026, 12, 1),
+            tx_id="BP-1",
+            merchant_key="bp",
+            score=score,
+        ),
+        Finding(
+            rule_id="mad_outlier",
+            severity="medium",
+            title="Outlier",
+            detail=detail,
+            account="Liabilities:CardA",
+            currency="USD",
+            amount=Decimal(amount_str),
+            event_date=datetime.date(2026, 12, 2),
+            tx_id="BP-2",
+            merchant_key="bp",
+            score=score,
+        ),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        main = Path(tmp) / "main.bean"
+        sub = Path(tmp) / "sub.bean"
+        main.write_bytes(main_src.encode("utf-8"))
+        sub.write_bytes(sub_src.encode("utf-8"))
+        adapter = BeancountAdapter(main, flag_transactions=flag_tx)
+        first = adapter.annotate_findings_batch(findings, write=True)
+        assert first.annotated == 2
+        main_bytes = main.read_bytes()
+        sub_bytes = sub.read_bytes()
+        _, errors, _ = _load_beancount_uncached(main)
+        assert errors == []
+        main_txt = main_bytes.decode("utf-8")
+        if not flag_tx:
+            assert '2026-12-01 * "' in main_txt
+            assert "#anomaly" not in main_txt
+        else:
+            assert '2026-12-01 ! "' in main_txt
+            assert "#anomaly" in main_txt
+        if use_crlf:
+            assert "\r\n" in main_txt
+        second = adapter.annotate_findings_batch(findings, write=True)
+        assert second.annotated == 0
+        assert second.already_up_to_date == 2
+        assert second.files_written == ()
+        assert main.read_bytes() == main_bytes
+        assert sub.read_bytes() == sub_bytes
