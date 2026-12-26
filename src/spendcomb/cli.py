@@ -1314,6 +1314,11 @@ def _format_verdict_import_summary(res: PatchImportResult) -> str:
     return "\n".join(lines) + "\n"
 
 
+def _coerce_source_item(raw: str) -> Path | str:
+    stripped = raw.strip()
+    return stripped if "://" in stripped else _sanitize_cli_path(raw)
+
+
 def _resolve_import_sources(
     args: argparse.Namespace,
 ) -> tuple[list[tuple[Path | str, str]], Path | None]:
@@ -1332,15 +1337,15 @@ def _resolve_import_sources(
     source_specs: list[tuple[Path | str, str]] = []
     bean_target: Path | None = None
     if raw_target is not None:
-        stripped = str(raw_target).strip()
-        target_item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw_target)
+        target_item = _coerce_source_item(str(raw_target))
         source_specs.append((target_item, args.fmt))
         if isinstance(target_item, Path) and is_beancount_target(target_item, args.fmt):
             bean_target = target_item
 
     for idx, raw in enumerate(extra_sources):
-        stripped = raw.strip()
-        item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw)
+        item = _coerce_source_item(raw)
+        # Default extra --source format to "auto" so --format (which applies to --target)
+        # does not misparse secondary sources.
         fmt_val = extra_formats[idx] if extra_formats else "auto"
         if fmt_val == "beancount" or (
             isinstance(item, Path) and is_beancount_target(item, fmt_val)
@@ -1352,21 +1357,23 @@ def _resolve_import_sources(
     return source_specs, bean_target
 
 
-def _handle_verdict_import(args: argparse.Namespace) -> int:
-    from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
-
-    patch_path = _sanitize_cli_path(args.patch)
-    state_path = _sanitize_cli_path(args.state)
+def _build_import_config(
+    args: argparse.Namespace,
+    *,
+    has_sources: bool,
+) -> SpendCombConfig:
     cfg = load_config(_sanitize_cli_path(args.config) if args.config is not None else None)
     raw_preset = getattr(args, "csv_preset", None)
     raw_rules = getattr(args, "csv_rules", None)
     safe_rules = _sanitize_cli_path(raw_rules) if raw_rules is not None else None
+    if not has_sources and (raw_preset is not None or safe_rules is not None):
+        raise ConfigurationError("--csv-preset/--csv-rules require --target or --source")
     eff_preset = raw_preset if raw_preset is not None else cfg.csv_preset
     eff_rules = safe_rules if safe_rules is not None else cfg.csv_rules
     if eff_preset is not None and eff_rules is not None:
         raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
     sign_arg = getattr(args, "csv_amount_sign", None)
-    cfg = replace(
+    return replace(
         cfg,
         csv_preset=eff_preset,
         csv_rules=eff_rules,
@@ -1376,7 +1383,48 @@ def _handle_verdict_import(args: argparse.Namespace) -> int:
         ),
     )
 
+
+def _load_import_transactions(
+    source_specs: Sequence[tuple[Path | str, str]],
+    bean_target: Path | None,
+    state_path: Path,
+    cfg: SpendCombConfig,
+) -> tuple[list[Transaction], dict[str, SubscriptionRule]]:
+    from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+
+    if not source_specs:
+        return [], {}
+    csv_warnings: list[str] = []
+    txs, removed_ids, _ = load_sources(source_specs, config=cfg, csv_warnings_out=csv_warnings)
+    for warning in dict.fromkeys(csv_warnings):
+        sys.stderr.write(warning + "\n")
+    reconciled = reconcile_transactions(
+        txs,
+        removed_ids=removed_ids,
+        pending_window_days=cfg.pending_match_window_days,
+        account_aliases=cfg.account_aliases,
+        merchant_aliases=cfg.merchant_aliases,
+    )
+    bean_rules: dict[str, SubscriptionRule] = {}
+    if bean_target is not None:
+        ledger_root = bean_target.resolve().parent
+        bean_directives = load_user_subscription_directives(ledger_root)
+        bean_rules = {d.rule.slug: d.rule for d in bean_directives}
+        # Fail fast on state/subscriptions.bean conflicts before planning.
+        if state_path.exists():
+            merge_subscription_rules(
+                StateStore.load(state_path),
+                bean_directives,
+                state_label=relative_state_label(state_path, ledger_root),
+            )
+    return list(reconciled.transactions), bean_rules
+
+
+def _handle_verdict_import(args: argparse.Namespace) -> int:
+    patch_path = _sanitize_cli_path(args.patch)
+    state_path = _sanitize_cli_path(args.state)
     source_specs, bean_target = _resolve_import_sources(args)
+    cfg = _build_import_config(args, has_sources=bool(source_specs))
     if not source_specs and not args.allow_stale:
         raise ConfigurationError(
             "Provide --target or --source to verify patch fingerprints, "
@@ -1386,32 +1434,9 @@ def _handle_verdict_import(args: argparse.Namespace) -> int:
         raise ConfigurationError("Beancount ledger writes are not supported by verdict import yet")
 
     patch = parse_verdict_patch(patch_path)
-    bean_rules: dict[str, SubscriptionRule] = {}
-    reconciled_txs: list[Transaction] = []
-    if source_specs:
-        csv_warnings: list[str] = []
-        txs, removed_ids, _ = load_sources(source_specs, config=cfg, csv_warnings_out=csv_warnings)
-        for warning in dict.fromkeys(csv_warnings):
-            sys.stderr.write(warning + "\n")
-        reconciled = reconcile_transactions(
-            txs,
-            removed_ids=removed_ids,
-            pending_window_days=cfg.pending_match_window_days,
-            account_aliases=cfg.account_aliases,
-            merchant_aliases=cfg.merchant_aliases,
-        )
-        reconciled_txs = list(reconciled.transactions)
-        if bean_target is not None:
-            ledger_root = bean_target.resolve().parent
-            bean_directives = load_user_subscription_directives(ledger_root)
-            bean_rules = {d.rule.slug: d.rule for d in bean_directives}
-            # Fail fast on state/subscriptions.bean conflicts before planning.
-            if state_path.exists():
-                merge_subscription_rules(
-                    StateStore.load(state_path),
-                    bean_directives,
-                    state_label=relative_state_label(state_path, ledger_root),
-                )
+    reconciled_txs, bean_rules = _load_import_transactions(
+        source_specs, bean_target, state_path, cfg
+    )
 
     def _match_fn(raw_store: StateStore) -> MatchedPatch:
         if not source_specs:
@@ -1424,10 +1449,11 @@ def _handle_verdict_import(args: argparse.Namespace) -> int:
         subs = list(raw_store.subscriptions.values()) + [
             r for slug, r in bean_rules.items() if slug not in raw_store.subscriptions
         ]
+        # Pass account_aliases=None: reconciled_txs already applied account_aliases once.
         return match_patch_rows(
             patch,
             reconciled_txs,
-            account_aliases=cfg.account_aliases,
+            account_aliases=None,
             merchant_aliases=cfg.merchant_aliases,
             subscriptions=subs,
         )

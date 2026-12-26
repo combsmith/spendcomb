@@ -5,7 +5,6 @@ from __future__ import annotations
 import csv
 import datetime
 import random
-import shutil
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -918,7 +917,379 @@ def test_fuzz_500_malformed_patches_leave_state_byte_identical(
         assert "\x1b" not in capsys.readouterr().err
         assert state_path.read_bytes() == before
 
-    # Ensure household copy test remains valid when copied
-    dup_h = tmp_path / "household.csv"
-    shutil.copyfile(HOUSEHOLD_CSV, dup_h)
-    assert dup_h.exists()
+
+def test_pr99_adversarial_and_bot_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from spendcomb.sanitizers import terminal_safe_text
+
+    # 1. Strict YAML rejects duplicate keys, merge keys, anchors, and aliases.
+    for bad_yaml in (
+        "schema_version: 2\nschema_version: 1\nverdicts: []\n",
+        (
+            "schema_version: 1\nverdicts:\n"
+            '  - tx_id: "T1"\n    fingerprint: "a"\n    verdict: "fraud"\n    verdict: "legit"\n'
+        ),
+        (
+            "schema_version: 1\nbase: &b\n"
+            '  tx_id: "T1"\nverdicts:\n  - <<: *b\n    fingerprint: "a"\n    verdict: "legit"\n'
+        ),
+        "schema_version: &a 1\nverdicts: []\n",
+        "schema_version: 1\nverdicts: [*x]\n",
+    ):
+        with pytest.raises(ConfigurationError, match="Malformed YAML"):
+            parse_verdict_patch(bad_yaml)
+
+    # 2. >5000 rows fails immediately without listing thousands of per-row errors.
+    with pytest.raises(ConfigurationError) as exc_many:
+        parse_verdict_patch_data({"schema_version": 1, "verdicts": [123] * (MAX_PATCH_ROWS + 50)})
+    assert "exceeding maximum" in str(exc_many.value)
+    assert len(str(exc_many.value).splitlines()) == 1
+
+    # 3. Lone surrogates rejected in tx_id & note; controls/bidi rejected in identifiers
+    #    while note keeps newlines, controls, U+2028, and emoji for Story #82 round-trips.
+    with pytest.raises(ConfigurationError, match="surrogate"):
+        parse_verdict_patch_data(
+            {
+                "schema_version": 1,
+                "verdicts": [{"tx_id": "T\ud800", "fingerprint": "a", "verdict": "legit"}],
+            }
+        )
+    with pytest.raises(ConfigurationError, match="surrogate"):
+        parse_verdict_patch_data(
+            {
+                "schema_version": 1,
+                "verdicts": [
+                    {"tx_id": "T1", "fingerprint": "a", "verdict": "legit", "note": "bad\ud800"}
+                ],
+            }
+        )
+    for bad_id in ("T1\x1b", "T1\u202e", "T1\u2028", "T1\x00"):
+        with pytest.raises(ConfigurationError, match="forbidden control"):
+            parse_verdict_patch_data(
+                {
+                    "schema_version": 1,
+                    "verdicts": [{"tx_id": bad_id, "fingerprint": "a", "verdict": "legit"}],
+                }
+            )
+    rich_note = "line1\nline2\t\x07\x1b[31m\u2028- #1:😀"
+    parsed_note = parse_verdict_patch_data(
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {"tx_id": "T1", "fingerprint": "a", "verdict": "legit", "note": rich_note}
+            ],
+        }
+    )
+    assert parsed_note.verdicts[0].note == rich_note
+    safe_term = terminal_safe_text("a\u202eb\u200bc\u2028d\ud800e")
+    assert "\u202e" not in safe_term and "\u200b" not in safe_term and "\ud800" not in safe_term
+    assert safe_term == "abc de"
+
+    # 4. Unicode digits rejected in amount strings.
+    with pytest.raises(ConfigurationError, match="positive plain decimal"):
+        parse_verdict_patch_data(
+            {
+                "schema_version": 1,
+                "refunds": [
+                    {
+                        "tx_id": "T1",
+                        "fingerprint": "a",
+                        "subscription_slug": "s",
+                        "expected_refund": "٥.٠٠",
+                        "refund_due_by": "2026-11-01",
+                    }
+                ],
+            }
+        )
+
+    # 5. Case-variant duplicate refund slugs rejected.
+    with pytest.raises(ConfigurationError, match="duplicate subscription_slug"):
+        parse_verdict_patch_data(
+            {
+                "schema_version": 1,
+                "refunds": [
+                    {
+                        "tx_id": "T1",
+                        "fingerprint": "a",
+                        "subscription_slug": "gym",
+                        "expected_refund": "10.00",
+                        "refund_due_by": "2026-11-01",
+                    },
+                    {
+                        "tx_id": "T2",
+                        "fingerprint": "b",
+                        "subscription_slug": "GYM",
+                        "expected_refund": "10.00",
+                        "refund_due_by": "2026-11-01",
+                    },
+                ],
+            }
+        )
+
+    # 6. Conflicting explicit row.account / row.currency rejected even when creating a new rule.
+    csv_path = _write_csv(tmp_path / "own.csv", [_row("N1", "2026-10-01", "NewSub", "19.99")])
+    bad_new = _write_patch(
+        tmp_path / "bad_new.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "N1",
+                    "fingerprint": _fp("2026-10-01", "newsub", "19.99"),
+                    "verdict": "cancel",
+                    "subscription_slug": "newsub",
+                    "account": "Liabilities:Other",
+                    "currency": "EUR",
+                }
+            ],
+        },
+    )
+    rc_bad_new = cli.main(
+        [
+            "verdict",
+            "import",
+            str(bad_new),
+            "--target",
+            str(csv_path),
+            "--state",
+            str(tmp_path / "new_state.yaml"),
+            "--write",
+        ]
+    )
+    assert rc_bad_new == 1
+    assert "belongs to account" in capsys.readouterr().err
+
+    # 7. Case-insensitive slug collision against existing rule rejected.
+    case_state = tmp_path / "case_state.yaml"
+    StateStore(
+        subscriptions={
+            "newsub": SubscriptionRule(
+                slug="newsub",
+                merchant_match="^newsub$",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("19.99"),
+                status="active",
+            )
+        }
+    ).save(case_state)
+    case_patch = _write_patch(
+        tmp_path / "case.yaml",
+        {
+            "schema_version": 1,
+            "refunds": [
+                {
+                    "tx_id": "N1",
+                    "fingerprint": _fp("2026-10-01", "newsub", "19.99"),
+                    "subscription_slug": "NEWSUB",
+                    "expected_refund": "19.99",
+                    "refund_due_by": "2026-11-01",
+                }
+            ],
+        },
+    )
+    rc_case = cli.main(
+        [
+            "verdict",
+            "import",
+            str(case_patch),
+            "--target",
+            str(csv_path),
+            "--state",
+            str(case_state),
+            "--write",
+        ]
+    )
+    assert rc_case == 1
+    assert "collides case-insensitively" in capsys.readouterr().err
+
+    # 8. Chained account_aliases normalize once (matching run_scan), and row.account aliases work.
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(
+        "account_aliases:\n"
+        '  "CardA": "Liabilities:CardA"\n'
+        '  "Liabilities:CardA": "Liabilities:Shared"\n',
+        encoding="utf-8",
+    )
+    chain_csv = _write_csv(
+        tmp_path / "chain.csv",
+        [_row("CH1", "2026-10-01", "StreamX", "12.00", account="CardA")],
+    )
+    chain_patch = _write_patch(
+        tmp_path / "chain.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "CH1",
+                    "fingerprint": _fp(
+                        "2026-10-01", "streamx", "12.00", account="Liabilities:CardA"
+                    ),
+                    "verdict": "cancel",
+                    "subscription_slug": "streamx",
+                    "account": "CardA",
+                    "reviewed_at": "2026-10-05",
+                }
+            ],
+        },
+    )
+    chain_state = tmp_path / "chain_state.yaml"
+    rc_chain = cli.main(
+        [
+            "verdict",
+            "import",
+            str(chain_patch),
+            "--target",
+            str(chain_csv),
+            "--config",
+            str(cfg_path),
+            "--state",
+            str(chain_state),
+            "--write",
+        ]
+    )
+    assert rc_chain == 0
+    assert StateStore.load(chain_state).subscriptions["streamx"].account == "Liabilities:CardA"
+
+    # 9. Ambiguous duplicate fingerprint disambiguates by tx_id; unique fp remaps OLD -> NEW.
+    dup_csv = _write_csv(
+        tmp_path / "dup_ok.csv",
+        [
+            _row("A1", "2026-10-05", "Coffee", "5.00"),
+            _row("A2", "2026-10-05", "Coffee", "5.00"),
+            _row("NEW-ID", "2026-10-06", "TeaHouse", "7.00"),
+        ],
+    )
+    disamb_patch = _write_patch(
+        tmp_path / "disamb.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "A2",
+                    "fingerprint": _fp("2026-10-05", "coffee", "5.00"),
+                    "verdict": "legit",
+                    "reviewed_at": "2026-10-10",
+                },
+                {
+                    "tx_id": "OLD-ID",
+                    "fingerprint": _fp("2026-10-06", "teahouse", "7.00"),
+                    "verdict": "ignore",
+                    "reviewed_at": "2026-10-10",
+                },
+            ],
+        },
+    )
+    disamb_state = tmp_path / "disamb_state.yaml"
+    rc_disamb = cli.main(
+        [
+            "verdict",
+            "import",
+            str(disamb_patch),
+            "--target",
+            str(dup_csv),
+            "--state",
+            str(disamb_state),
+            "--write",
+        ]
+    )
+    out_disamb = capsys.readouterr().out
+    assert rc_disamb == 0
+    assert "OLD-ID -> NEW-ID" in out_disamb
+    assert "A2" in StateStore.load(disamb_state).verdicts
+    assert "NEW-ID" in StateStore.load(disamb_state).verdicts
+
+    # 10. Re-importing an unchanged patch does not rewrite state.yaml.
+    mtime_before = disamb_state.stat().st_mtime_ns
+    rc_noop = cli.main(
+        [
+            "verdict",
+            "import",
+            str(disamb_patch),
+            "--target",
+            str(dup_csv),
+            "--state",
+            str(disamb_state),
+            "--write",
+        ]
+    )
+    assert rc_noop == 0
+    assert disamb_state.stat().st_mtime_ns == mtime_before
+
+    # 11. Duplicate resolved tx_id does not double-prefix verdicts[1]:.
+    dup_res_patch = _write_patch(
+        tmp_path / "dupres.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "OLD-1",
+                    "fingerprint": _fp("2026-10-06", "teahouse", "7.00"),
+                    "verdict": "legit",
+                },
+                {
+                    "tx_id": "OLD-2",
+                    "fingerprint": _fp("2026-10-06", "teahouse", "7.00"),
+                    "verdict": "ignore",
+                },
+            ],
+        },
+    )
+    rc_dupres = cli.main(
+        [
+            "verdict",
+            "import",
+            str(dup_res_patch),
+            "--target",
+            str(dup_csv),
+            "--state",
+            str(tmp_path / "s2.yaml"),
+        ]
+    )
+    err_dupres = capsys.readouterr().err
+    assert rc_dupres == 1
+    assert "verdicts[1]: verdicts[1]:" not in err_dupres
+
+    # 12. Extra --source without --source-format auto-detects CSV even when --format is set.
+    bean_only = tmp_path / "main.bean"
+    bean_only.write_text(
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Food USD\n"
+        '2026-10-01 * "Cafe" "Tea"\n'
+        "  Expenses:Food  4.00 USD\n"
+        "  Liabilities:CardA  -4.00 USD\n",
+        encoding="utf-8",
+    )
+    extra_csv = _write_csv(tmp_path / "extra.csv", [_row("EX1", "2026-10-02", "Bakery", "8.00")])
+    multi_patch = _write_patch(
+        tmp_path / "multi.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "EX1",
+                    "fingerprint": _fp("2026-10-02", "bakery", "8.00"),
+                    "verdict": "legit",
+                }
+            ],
+        },
+    )
+    rc_multi = cli.main(
+        [
+            "verdict",
+            "import",
+            str(multi_patch),
+            "--target",
+            str(bean_only),
+            "--format",
+            "beancount",
+            "--source",
+            str(extra_csv),
+            "--state",
+            str(tmp_path / "ms.yaml"),
+        ]
+    )
+    assert rc_multi == 0

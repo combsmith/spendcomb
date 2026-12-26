@@ -928,19 +928,56 @@ def _rule_merchant_match(
     return re.escape(slug)
 
 
+def _norm_opt_account(
+    raw_account: str | None, account_aliases: Mapping[str, str] | None
+) -> str | None:
+    if raw_account is None or not raw_account.strip():
+        return None
+    return normalize_account(raw_account.strip(), dict(account_aliases or {}))
+
+
+def _check_slug_case_collision(
+    slug: str,
+    working: StateStore,
+    bean_rules: Mapping[str, SubscriptionRule],
+) -> None:
+    if slug in working.subscriptions or slug in bean_rules:
+        return
+    slug_low = slug.lower()
+    for existing in (*working.subscriptions, *bean_rules):
+        if existing.lower() == slug_low:
+            raise ConfigurationError(
+                f"Subscription slug {slug!r} collides case-insensitively with {existing!r}"
+            )
+
+
 def _validate_owner_against_match_and_row(
-    rule: SubscriptionRule,
     *,
+    slug: str,
+    expected_account: str,
+    expected_currency: str,
     match: MatchedTransaction | None,
     row_account: str | None,
     row_currency: str | None,
+    account_aliases: Mapping[str, str] | None,
 ) -> None:
+    norm_row_acct = _norm_opt_account(row_account, account_aliases)
+    norm_row_cur = row_currency.strip().upper() if row_currency and row_currency.strip() else None
+    dummy = SubscriptionRule(
+        slug=slug,
+        merchant_match="",
+        account=expected_account,
+        currency=expected_currency,
+        cadence="monthly",
+        expected_amount=Decimal("1"),
+        status="active",
+    )
     if match is not None:
         validate_rule_owner(
-            rule, account=match.canonical_account, currency=match.tx.currency.upper()
+            dummy, account=match.canonical_account, currency=match.tx.currency.upper()
         )
-    if row_account is not None or row_currency is not None:
-        validate_rule_owner(rule, account=row_account, currency=row_currency)
+    if norm_row_acct is not None or norm_row_cur is not None:
+        validate_rule_owner(dummy, account=norm_row_acct, currency=norm_row_cur)
 
 
 def _resolve_cancel_slug(
@@ -987,25 +1024,45 @@ def _apply_patch_cancel_rule(
     working: StateStore,
     bean_rules: Mapping[str, SubscriptionRule],
     reserved_slugs: set[str],
+    account_aliases: Mapping[str, str] | None,
 ) -> tuple[str | None, bool]:
-    """Ensure/validate a canceled rule; return (state_slug_arg, rule_changed)."""
+    """Ensure/validate a canceled rule; return (state_slug_arg, rule_changed).
+
+    Note: ``expected_amount``, ``cadence``, and ``merchant_key`` are creation-only
+    defaults for new rules (matching ``cli.py`` ``_ensure_canceled_rule``) so imports
+    from HTML reports never overwrite hand-written regexes or expected amounts.
+    """
+    _check_slug_case_collision(slug, working, bean_rules)
     existing_state = working.subscriptions.get(slug)
     existing_bean = bean_rules.get(slug)
     if existing_state is not None or existing_bean is not None:
         target_rule = existing_state if existing_state is not None else existing_bean
         assert target_rule is not None
         _validate_owner_against_match_and_row(
-            target_rule,
+            slug=slug,
+            expected_account=target_rule.account,
+            expected_currency=target_rule.currency,
             match=match,
             row_account=row.account,
             row_currency=row.currency,
+            account_aliases=account_aliases,
         )
         changed = target_rule.status != "canceled" or target_rule.canceled_at != eff_canceled
         return (slug if existing_state is not None else None), changed
 
-    raw_acct = match.canonical_account if match is not None else row.account
+    norm_row_acct = _norm_opt_account(row.account, account_aliases)
+    raw_acct = match.canonical_account if match is not None else norm_row_acct
     raw_cur = match.tx.currency.upper() if match is not None else row.currency
     norm_acct, norm_cur = _require_new_rule_fields(raw_acct, raw_cur)
+    _validate_owner_against_match_and_row(
+        slug=slug,
+        expected_account=norm_acct,
+        expected_currency=norm_cur,
+        match=match,
+        row_account=row.account,
+        row_currency=row.currency,
+        account_aliases=account_aliases,
+    )
     if row.expected_amount is not None:
         expected = row.expected_amount
     elif match is not None and abs(match.tx.amount) > Decimal("0"):
@@ -1029,7 +1086,6 @@ def _apply_patch_cancel_rule(
 
 
 def _apply_patch_verdict_row(
-    idx: int,
     row: VerdictPatchRow,
     match: MatchedTransaction | None,
     *,
@@ -1042,9 +1098,7 @@ def _apply_patch_verdict_row(
 ) -> PatchRowSummary:
     eff_tx_id = match.tx.tx_id if match is not None else row.tx_id
     if eff_tx_id in seen_resolved_tx_ids:
-        raise ConfigurationError(
-            f"verdicts[{idx}]: resolves to duplicate transaction tx_id {eff_tx_id!r}"
-        )
+        raise ConfigurationError(f"resolves to duplicate transaction tx_id {eff_tx_id!r}")
     seen_resolved_tx_ids.add(eff_tx_id)
     eff_fp = match.canonical_fingerprint if match is not None else row.fingerprint
     eff_mkey = row.merchant_key or (match.canonical_merchant_key if match is not None else None)
@@ -1072,6 +1126,7 @@ def _apply_patch_verdict_row(
                 working=working,
                 bean_rules=bean_rules,
                 reserved_slugs=reserved_slugs,
+                account_aliases=account_aliases,
             )
 
     if existing_verdict is None:
@@ -1098,13 +1153,71 @@ def _apply_patch_verdict_row(
         canceled_at=eff_canceled if row.verdict == "cancel" else None,
         note=row.note,
     )
+    display_id = (
+        f"{row.tx_id} -> {eff_tx_id}"
+        if (match is not None and eff_tx_id != row.tx_id)
+        else eff_tx_id
+    )
     return PatchRowSummary(
         kind="verdict",
-        identifier=eff_tx_id,
+        identifier=display_id,
         detail=row.verdict,
         status=status,
         stale=match is None,
     )
+
+
+def _classify_existing_refund(target_rule: SubscriptionRule, row: RefundPatchRow) -> str:
+    if target_rule.expected_refund is None and target_rule.refund_due_by is None:
+        return "new"
+    eff_req = target_rule.refund_requested_at or target_rule.canceled_at
+    if (
+        target_rule.expected_refund == row.expected_refund
+        and target_rule.refund_due_by == row.refund_due_by
+        and target_rule.refund_cleared_at is None
+        and target_rule.refund_requested_at == eff_req
+    ):
+        return "unchanged"
+    return "changed"
+
+
+def _create_new_patch_refund(
+    row: RefundPatchRow,
+    match: MatchedTransaction | None,
+    *,
+    working: StateStore,
+    reserved_slugs: set[str],
+    account_aliases: Mapping[str, str] | None,
+) -> None:
+    norm_row_acct = _norm_opt_account(row.account, account_aliases)
+    raw_acct = match.canonical_account if match is not None else norm_row_acct
+    raw_cur = match.tx.currency.upper() if match is not None else row.currency
+    norm_acct, norm_cur = _require_new_rule_fields(raw_acct, raw_cur)
+    _validate_owner_against_match_and_row(
+        slug=row.subscription_slug,
+        expected_account=norm_acct,
+        expected_currency=norm_cur,
+        match=match,
+        row_account=row.account,
+        row_currency=row.currency,
+        account_aliases=account_aliases,
+    )
+    eff_mkey = row.merchant_key or (match.canonical_merchant_key if match is not None else None)
+    working.subscriptions[row.subscription_slug] = SubscriptionRule(
+        slug=row.subscription_slug,
+        merchant_match=_rule_merchant_match(eff_mkey, match, row.subscription_slug),
+        account=norm_acct,
+        currency=norm_cur,
+        cadence=row.cadence or "monthly",
+        expected_amount=row.expected_refund,
+        status="cancel_pending",
+    )
+    working.set_refund(
+        row.subscription_slug,
+        expected_refund=row.expected_refund,
+        refund_due_by=row.refund_due_by,
+    )
+    reserved_slugs.add(row.subscription_slug.lower())
 
 
 def _apply_patch_refund_row(
@@ -1114,28 +1227,25 @@ def _apply_patch_refund_row(
     working: StateStore,
     bean_rules: Mapping[str, SubscriptionRule],
     reserved_slugs: set[str],
+    account_aliases: Mapping[str, str] | None,
 ) -> PatchRowSummary:
+    """Apply one refund row; ``cadence``/``merchant_key`` are creation-only defaults."""
+    _check_slug_case_collision(row.subscription_slug, working, bean_rules)
     existing_state = working.subscriptions.get(row.subscription_slug)
     existing_bean = bean_rules.get(row.subscription_slug)
     if existing_state is not None or existing_bean is not None:
         target_rule = existing_state if existing_state is not None else existing_bean
         assert target_rule is not None
         _validate_owner_against_match_and_row(
-            target_rule,
+            slug=row.subscription_slug,
+            expected_account=target_rule.account,
+            expected_currency=target_rule.currency,
             match=match,
             row_account=row.account,
             row_currency=row.currency,
+            account_aliases=account_aliases,
         )
-        if target_rule.expected_refund is None and target_rule.refund_due_by is None:
-            status = "new"
-        elif (
-            target_rule.expected_refund == row.expected_refund
-            and target_rule.refund_due_by == row.refund_due_by
-            and target_rule.refund_cleared_at is None
-        ):
-            status = "unchanged"
-        else:
-            status = "changed"
+        status = _classify_existing_refund(target_rule, row)
         if existing_state is not None:
             working.set_refund(
                 row.subscription_slug,
@@ -1143,27 +1253,14 @@ def _apply_patch_refund_row(
                 refund_due_by=row.refund_due_by,
             )
     else:
-        raw_acct = match.canonical_account if match is not None else row.account
-        raw_cur = match.tx.currency.upper() if match is not None else row.currency
-        norm_acct, norm_cur = _require_new_rule_fields(raw_acct, raw_cur)
-        eff_mkey = row.merchant_key or (match.canonical_merchant_key if match is not None else None)
-        working.subscriptions[row.subscription_slug] = SubscriptionRule(
-            slug=row.subscription_slug,
-            merchant_match=_rule_merchant_match(eff_mkey, match, row.subscription_slug),
-            account=norm_acct,
-            currency=norm_cur,
-            cadence=row.cadence or "monthly",
-            expected_amount=row.expected_refund,
-            status="cancel_pending",
+        _create_new_patch_refund(
+            row,
+            match,
+            working=working,
+            reserved_slugs=reserved_slugs,
+            account_aliases=account_aliases,
         )
-        working.set_refund(
-            row.subscription_slug,
-            expected_refund=row.expected_refund,
-            refund_due_by=row.refund_due_by,
-        )
-        reserved_slugs.add(row.subscription_slug.lower())
         status = "new"
-
     return PatchRowSummary(
         kind="refund",
         identifier=row.subscription_slug,
@@ -1195,7 +1292,6 @@ def _apply_patch_in_memory(
         try:
             verdict_summaries.append(
                 _apply_patch_verdict_row(
-                    idx,
                     vrow,
                     vmatch,
                     working=working,
@@ -1218,6 +1314,7 @@ def _apply_patch_in_memory(
                     working=working,
                     bean_rules=bean_rules,
                     reserved_slugs=reserved_slugs,
+                    account_aliases=account_aliases,
                 )
             )
         except ConfigurationError as exc:
@@ -1285,10 +1382,14 @@ def plan_and_apply_verdict_patch(
             default_reviewed_at=eff_date,
             account_aliases=cfg.account_aliases,
         )
-        working.save(state_path)
+        has_changes = any(s.status != "unchanged" for s in (*v_sums, *r_sums))
+        state_saved = False
+        if has_changes or not state_path.exists():
+            working.save(state_path)
+            state_saved = True
     return PatchImportResult(
         verdict_summaries=v_sums,
         refund_summaries=r_sums,
         written=True,
-        state_saved=True,
+        state_saved=state_saved,
     )
