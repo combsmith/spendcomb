@@ -9,6 +9,7 @@ from typing import Any
 from spendcomb._safe_io import read_bounded_text
 from spendcomb.adapters.actual_adapter import ActualAdapter, load_actual_transactions
 from spendcomb.adapters.beancount_adapter import BeancountAdapter, load_beancount_transactions
+from spendcomb.adapters.constants import ISO_CURRENCY_RE
 from spendcomb.adapters.csv_adapter import CsvAdapter, load_csv_transactions
 from spendcomb.adapters.firefly_adapter import FireflyAdapter, load_firefly_transactions
 from spendcomb.adapters.hledger_adapter import HledgerAdapter, load_hledger_transactions
@@ -179,6 +180,7 @@ __all__ = [
     "CsvAdapter",
     "FireflyAdapter",
     "HledgerAdapter",
+    "ISO_CURRENCY_RE",
     "OfxAdapter",
     "PlaidAdapter",
     "SimpleFinAdapter",

@@ -12,10 +12,11 @@ import re
 from pathlib import Path
 
 from spendcomb._safe_io import max_line_bytes, read_bounded_bytes, reject_symlink_ancestors
+from spendcomb.adapters.constants import ISO_CURRENCY_RE
 from spendcomb.csv_profiles import CsvProfile, DecimalSeparator
 from spendcomb.exceptions import ConfigurationError, InputLimitError
 
-_ISO_CURRENCY_RE = re.compile(r"^[A-Za-z]{3}$")
+_ISO_CURRENCY_RE = ISO_CURRENCY_RE
 _NUMBERED_POSTING_RE = re.compile(r"^(?:amount(?:-in|-out)?|currency)\d+$")
 _DIRECTIVE_RE = re.compile(r"^(\S+)(.*)$")
 

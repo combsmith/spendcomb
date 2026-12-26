@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from spendcomb._safe_io import max_line_bytes, read_bounded_bytes
+from spendcomb.adapters.constants import ISO_CURRENCY_RE
 from spendcomb.csv_profiles import (
     MAX_PREAMBLE_ROWS,
     AmountSign,
@@ -44,7 +45,7 @@ _YEAR_FIRST_DATE_RE = re.compile(
     r"(?:[T ](\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?))?$"
 )
 _YEAR_FIRST_DOT_DATE_RE = re.compile(r"^(\d{4})\.(\d{1,2})\.(\d{1,2})$")
-_ISO_CURRENCY_RE = re.compile(r"^[A-Za-z]{3}$")
+_ISO_CURRENCY_RE = ISO_CURRENCY_RE
 _CURRENCY_SYMBOLS = "$€£¥"
 _ALLOWED_AMOUNT_CHARS_RE = re.compile(r"^[0-9.,]+$")
 _ALLOWED_AMOUNT_CHARS_SPACE_RE = re.compile(r"^[0-9., \u00a0]+$")
