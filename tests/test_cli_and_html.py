@@ -815,6 +815,79 @@ def test_cli_merges_subscriptions_bean_hand_edit_and_conflict(
     assert os.stat(subs).st_mtime_ns == subs_mtime
     assert os.stat(state).st_mtime_ns == state_mtime
 
+    # Mutate canceled_at by hand between scans (AC #7) + verify subcommands (AC #1).
+    subs.write_text(
+        subs.read_text(encoding="utf-8").replace("2026-11-15", "2026-12-01"),
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "anomalies",
+                str(bean),
+                "--state",
+                str(state),
+                "--as-of",
+                "2026-12-15",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    anom_out = json.loads(capsys.readouterr().out)
+    assert any(
+        f["rule_id"] == "zombie_renewal" and "2026-12-01" in f["detail"]
+        for f in anom_out["findings"]
+    )
+    assert (
+        cli.main(
+            ["verify-refunds", str(bean), "--state", str(state), "--as-of", "2026-12-15", "--json"]
+        )
+        == 0
+    )
+    assert any(
+        f["rule_id"] == "refund_overdue" for f in json.loads(capsys.readouterr().out)["findings"]
+    )
+    assert (
+        cli.main(
+            ["subscriptions", str(bean), "--state", str(state), "--as-of", "2026-12-15", "--json"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    # AC #5: verdict in state.yaml still suppresses matching charge after merging.
+    from spendcomb.state import tx_fingerprint
+
+    str_fp = tx_fingerprint(
+        "Liabilities:CardA", "USD", datetime.date(2026, 12, 10), Decimal("14.99"), "streamco"
+    )
+    state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    expected_refund: '5.00'\n"
+        "    refund_due_by: '2026-12-01'\n"
+        "verdicts:\n"
+        "  - tx_id: STR-1\n"
+        f"    fingerprint: {str_fp}\n"
+        "    verdict: legit\n"
+        "    reviewed_at: '2026-12-11'\n"
+        "    merchant_key: streamco\n"
+        "    note: ''\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(["scan", str(bean), "--state", str(state), "--as-of", "2026-12-15", "--json"]) == 0
+    )
+    supp = json.loads(capsys.readouterr().out)
+    assert not any(f["rule_id"] == "zombie_renewal" for f in supp["findings"])
+
     # Conflict exits 1 naming slug, field, state.yaml, and subscriptions.bean:1.
     state.write_text(
         "version: 1\n"

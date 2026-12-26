@@ -33,7 +33,12 @@ from spendcomb.exceptions import (
 from spendcomb.models import ScanResult, Transaction, VerdictType
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import validate_iso_date
-from spendcomb.state import StateStore, merge_subscription_rules, resolve_target_transaction
+from spendcomb.state import (
+    StateStore,
+    merge_subscription_rules,
+    relative_state_label,
+    resolve_target_transaction,
+)
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -130,6 +135,7 @@ def _load_runtime_data(
     config_path: Path | None,
     state_path: Path | None,
     as_of: str | None,
+    merge_bean_rules: bool = True,
 ) -> tuple[list[Transaction], StateStore, SpendCombConfig, datetime.date, frozenset[str]]:
     cfg = load_config(config_path)
     if sandbox:
@@ -143,18 +149,16 @@ def _load_runtime_data(
         raise ConfigurationError("Provide --target or pass --sandbox")
     resolved_fmt, txs, removed_ids = load_transactions_bundle(target_path, fmt=fmt, config=cfg)
     store = StateStore.load(state_path) if state_path is not None else StateStore()
-    if resolved_fmt == "beancount":
+    if merge_bean_rules and resolved_fmt == "beancount":
         from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
 
         ledger_root = target_path.resolve().parent
         bean_directives = load_user_subscription_directives(ledger_root)
-        label = "state.yaml"
-        if state_path is not None:
-            try:
-                label = str(state_path.resolve().relative_to(ledger_root))
-            except ValueError:
-                label = state_path.name
-        store = merge_subscription_rules(store, bean_directives, state_label=label)
+        store = merge_subscription_rules(
+            store,
+            bean_directives,
+            state_label=relative_state_label(state_path, ledger_root),
+        )
     effective_date = (
         datetime.date.fromisoformat(validate_iso_date(as_of)) if as_of else datetime.date.today()
     )
@@ -250,6 +254,7 @@ def _persist_verdict(
             config_path=config_path,
             state_path=state_path,
             as_of=None,
+            merge_bean_rules=False,
         )
         live_txs = [tx for tx in txs if tx.tx_id not in removed_ids]
         fp, canonical_mkey, matched_tx = resolve_target_transaction(
@@ -297,6 +302,8 @@ def _persist_verdict(
 
 
 def _verdict_error_message(exc: ConfigurationError) -> str:
+    if isinstance(exc, SubscriptionConflictError):
+        return exc.public_message()
     if isinstance(exc, AmbiguousTransactionError):
         return "Ambiguous transaction fingerprint"
     if isinstance(exc, TransactionNotFoundError):
@@ -355,7 +362,7 @@ def _run_scan_payload(
         )
     except SubscriptionConflictError as exc:
         logger.warning("SpendComb MCP %s subscription conflict", tool_name)
-        return None, str(exc)
+        return None, exc.public_message()
     except (SpendCombError, ValueError) as exc:
         logger.warning("SpendComb MCP %s error: %s", tool_name, type(exc).__name__)
         return None, "Invalid scan request"

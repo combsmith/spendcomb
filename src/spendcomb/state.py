@@ -122,7 +122,10 @@ def _parse_subscription(item: Any) -> SubscriptionRule:
             currency=str(item["currency"]),
             cadence=cast(CadenceType, str(item["cadence"])),
             expected_amount=Decimal(str(item["expected_amount"])),
-            status=cast(SubStatus, str(item.get("status", "active"))),
+            status=cast(
+                SubStatus,
+                "active" if item.get("status") is None else str(item.get("status")),
+            ),
             canceled_at=_parse_date(item.get("canceled_at")),
             expected_refund=expected_refund,
             refund_due_by=_parse_date(item.get("refund_due_by")),
@@ -135,23 +138,47 @@ def _parse_subscription(item: Any) -> SubscriptionRule:
         ) from exc
 
 
-def _dump_subscription(sub: SubscriptionRule) -> dict[str, Any]:
-    return {
+def _dump_subscription(
+    sub: SubscriptionRule,
+    *,
+    present_fields: frozenset[str] | None = None,
+) -> dict[str, Any]:
+    out: dict[str, Any] = {
         "slug": sub.slug,
         "merchant_match": sub.merchant_match,
         "account": sub.account,
         "currency": sub.currency,
         "cadence": sub.cadence,
         "expected_amount": str(sub.expected_amount),
-        "status": sub.status,
-        "canceled_at": sub.canceled_at.isoformat() if sub.canceled_at else None,
-        "expected_refund": str(sub.expected_refund) if sub.expected_refund is not None else None,
-        "refund_due_by": sub.refund_due_by.isoformat() if sub.refund_due_by else None,
-        "refund_cleared_at": sub.refund_cleared_at.isoformat() if sub.refund_cleared_at else None,
-        "refund_requested_at": (
-            sub.refund_requested_at.isoformat() if sub.refund_requested_at else None
-        ),
     }
+    if present_fields is None or "status" in present_fields:
+        out["status"] = sub.status
+    out.update(
+        {
+            "canceled_at": sub.canceled_at.isoformat() if sub.canceled_at else None,
+            "expected_refund": str(sub.expected_refund)
+            if sub.expected_refund is not None
+            else None,
+            "refund_due_by": sub.refund_due_by.isoformat() if sub.refund_due_by else None,
+            "refund_cleared_at": (
+                sub.refund_cleared_at.isoformat() if sub.refund_cleared_at else None
+            ),
+            "refund_requested_at": (
+                sub.refund_requested_at.isoformat() if sub.refund_requested_at else None
+            ),
+        }
+    )
+    return out
+
+
+def relative_state_label(state_path: Path | None, ledger_root: Path) -> str:
+    """Format state_path relative to ledger_root when inside it, else basename only."""
+    if state_path is None:
+        return "state.yaml"
+    try:
+        return str(state_path.resolve().relative_to(ledger_root.resolve()))
+    except ValueError:
+        return state_path.name
 
 
 _MERGE_FIELDS = (
@@ -173,17 +200,60 @@ _REQUIRED_RULE_FIELDS = frozenset(
 
 
 def _infer_present_fields(rule: SubscriptionRule) -> frozenset[str]:
-    present = set(_REQUIRED_RULE_FIELDS)
-    for field_name in _MERGE_FIELDS:
-        if field_name not in present and getattr(rule, field_name) is not None:
-            present.add(field_name)
-    return frozenset(present)
+    return frozenset(
+        _REQUIRED_RULE_FIELDS | {f for f in _MERGE_FIELDS if getattr(rule, f) is not None}
+    )
 
 
-def _values_equal(left: Any, right: Any) -> bool:
-    if isinstance(left, Decimal) and isinstance(right, Decimal):
-        return left == right
-    return bool(left == right)
+def _present_fields_from_yaml(item: dict[str, Any]) -> frozenset[str]:
+    return frozenset(k for k, v in item.items() if k in _MERGE_FIELDS and v is not None)
+
+
+def _field_value(rule: SubscriptionRule, field_name: str, *, explicit_status: Any = None) -> Any:
+    if field_name == "status":
+        return explicit_status if explicit_status is not None else rule.status
+    return getattr(rule, field_name)
+
+
+def _resolve_merged_field(
+    slug: str,
+    field_name: str,
+    state_rule: SubscriptionRule,
+    state_present: frozenset[str],
+    directive: Any,
+    *,
+    state_label: str,
+) -> tuple[Any, bool]:
+    bean_rule = directive.rule
+    in_state = field_name in state_present
+    in_bean = field_name in directive.present_fields
+    if in_state and in_bean:
+        s_val = _field_value(state_rule, field_name)
+        b_val = _field_value(bean_rule, field_name, explicit_status=directive.explicit_status)
+        if s_val != b_val:
+            bean_loc = f"{directive.source_file}:{directive.source_line}"
+            msg = (
+                f"Subscription conflict for {slug!r} field {field_name!r}: "
+                f"{state_label}={s_val!r} vs {bean_loc}={b_val!r}"
+            )
+            raise SubscriptionConflictError(
+                msg,
+                slug=slug,
+                field_name=field_name,
+                state_label=state_label,
+                state_value=repr(s_val),
+                bean_loc=bean_loc,
+                bean_value=repr(b_val),
+            )
+        return b_val, True
+    if in_bean:
+        return (
+            _field_value(bean_rule, field_name, explicit_status=directive.explicit_status),
+            True,
+        )
+    if in_state:
+        return _field_value(state_rule, field_name), True
+    return ("active" if field_name == "status" else getattr(bean_rule, field_name)), False
 
 
 def _merge_single_rule(
@@ -194,44 +264,20 @@ def _merge_single_rule(
     *,
     state_label: str,
 ) -> tuple[SubscriptionRule, frozenset[str]]:
-    bean_rule = directive.rule
-    bean_present: frozenset[str] = directive.present_fields
     merged: dict[str, Any] = {"slug": slug}
     combined_present: set[str] = set()
-    bean_loc = f"{directive.source_file}:{directive.source_line}"
     for field_name in _MERGE_FIELDS:
-        in_state = field_name in state_present
-        in_bean = field_name in bean_present
-        if in_state and in_bean:
-            s_val = state_rule.status if field_name == "status" else getattr(state_rule, field_name)
-            b_val = (
-                directive.explicit_status
-                if field_name == "status"
-                else getattr(bean_rule, field_name)
-            )
-            if not _values_equal(s_val, b_val):
-                raise SubscriptionConflictError(
-                    f"Subscription conflict for {slug!r} field {field_name!r}: "
-                    f"{state_label}={s_val!r} vs {bean_loc}={b_val!r}"
-                )
-            merged[field_name] = b_val
+        val, is_present = _resolve_merged_field(
+            slug,
+            field_name,
+            state_rule,
+            state_present,
+            directive,
+            state_label=state_label,
+        )
+        merged[field_name] = val
+        if is_present:
             combined_present.add(field_name)
-        elif in_bean:
-            merged[field_name] = (
-                directive.explicit_status
-                if field_name == "status"
-                else getattr(bean_rule, field_name)
-            )
-            combined_present.add(field_name)
-        elif in_state:
-            merged[field_name] = (
-                state_rule.status if field_name == "status" else getattr(state_rule, field_name)
-            )
-            combined_present.add(field_name)
-        elif field_name == "status":
-            merged[field_name] = "active"
-        else:
-            merged[field_name] = getattr(bean_rule, field_name)
     return SubscriptionRule(**merged), frozenset(combined_present)
 
 
@@ -318,9 +364,7 @@ class StateStore:
             for item in raw_subs:
                 sub = _parse_subscription(item)
                 subs[sub.slug] = sub
-                present_map[sub.slug] = frozenset(
-                    k for k, v in item.items() if k in _MERGE_FIELDS and v is not None
-                )
+                present_map[sub.slug] = _present_fields_from_yaml(item)
             for item in raw_verdicts:
                 if not isinstance(item, dict):
                     raise ConfigurationError("Verdict entry in state file must be a mapping")
@@ -349,7 +393,10 @@ class StateStore:
     def _serialize(self) -> str:
         payload = {
             "version": 1,
-            "subscriptions": [_dump_subscription(s) for s in self.subscriptions.values()],
+            "subscriptions": [
+                _dump_subscription(s, present_fields=self.subscription_present_fields.get(s.slug))
+                for s in self.subscriptions.values()
+            ],
             "verdicts": [
                 {
                     "tx_id": v.tx_id,

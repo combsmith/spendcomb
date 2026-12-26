@@ -96,7 +96,7 @@ Example entry in `subscriptions.bean`:
   refund_due_by: 2026-12-15
 ```
 
-`spendcomb.adapters.beancount_subscriptions` also reads SpendComb-shaped `custom "subscription"` directives as read-only (`read_only=True`) and skips unrelated schemas. Generated entries in `spendcomb-detected.bean` are never loaded as user rules. On Beancount scans (`cli`, Fava, and MCP), rules from `subscriptions.bean` are merged with `state.yaml` in memory without copying them into `state.yaml`; fields present in only one file are combined, numerically equal decimals (e.g. `14.99` vs `14.990`) agree, and conflicting values fail fast with a `SubscriptionConflictError` naming the slug, field, `state.yaml`, and `subscriptions.bean:<line>`.
+`spendcomb.adapters.beancount_subscriptions` also reads SpendComb-shaped `custom "subscription"` directives as read-only (`read_only=True`) and skips unrelated schemas. Generated entries in `spendcomb-detected.bean` are never loaded as user rules. On Beancount scans (`cli`, Fava, and MCP), rules from `subscriptions.bean` are merged with `state.yaml` in memory without copying them into `state.yaml`; fields present in only one file are combined (`expected_refund` and `refund_due_by` must stay together in whichever file sets `expected_refund`), numerically equal decimals (e.g. `14.99` vs `14.990`) agree, and conflicting values fail fast with a `SubscriptionConflictError` naming the slug, field, `state.yaml`, and `subscriptions.bean:<line>`.
 
 ### Notifiers (Webhook & Home Assistant)
 

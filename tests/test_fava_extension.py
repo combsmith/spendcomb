@@ -800,3 +800,31 @@ def test_fava_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) ->
     err_msg = scan_err.get_json()["error"]
     assert "streamco" in err_msg and "subscriptions.bean:1" in err_msg
     assert str(tmp_path) not in err_msg
+
+    # XSS check: HTML special characters in slug are auto-escaped by Jinja2.
+    subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "<img src=x onerror=alert(1)>" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n',
+        encoding="utf-8",
+    )
+    state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: '<img src=x onerror=alert(1)>'\n"
+        "    merchant_match: xss\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    status: active\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    xss_html = client.get(f"/{slug}/extension/SpendCombExtension/?as_of=2026-12-15").get_data(
+        as_text=True
+    )
+    assert "<img src=x onerror=alert(1)>" not in xss_html
+    assert "&lt;img src=x onerror=alert(1)&gt;" in xss_html
+    assert "spendcomb-alert" in xss_html

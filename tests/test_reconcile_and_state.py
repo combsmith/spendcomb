@@ -931,3 +931,90 @@ def test_merge_subscription_rules_combines_and_detects_conflicts(tmp_path: Path)
         ],
     )
     assert merged_state_only_status.subscriptions["streamco"].status == "active"
+
+    # Non-empty verdicts survive merge (AC #5); state_rule.status='canceled' kept; omitted status
+    # stays omitted after StateStore.save(); status: null treated as 'active'; default state_label.
+    from spendcomb.models import VerdictRecord
+    from spendcomb.state import relative_state_label
+
+    vrec = VerdictRecord(
+        tx_id="V-KEEP",
+        fingerprint=fp,
+        verdict="legit",
+        reviewed_at=datetime.date(2026, 12, 2),
+        merchant_key="streamco",
+    )
+    canceled_state = StateStore(
+        subscriptions={
+            "streamco": SubscriptionRule(
+                slug="streamco",
+                merchant_match="streamco",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("14.99"),
+                status="canceled",
+                canceled_at=datetime.date(2026, 11, 20),
+            )
+        },
+        verdicts={"V-KEEP": vrec},
+    )
+    assert "canceled_at" in canceled_state.subscription_present_fields["streamco"]
+    c_merged = merge_subscription_rules(
+        canceled_state,
+        [
+            _FakeDirective(
+                bean_no_status,
+                frozenset({"slug", "expected_amount", "currency", "account", "cadence"}),
+                None,
+            )
+        ],
+    )
+    assert c_merged.subscriptions["streamco"].status == "canceled"
+    assert c_merged.subscriptions["streamco"].canceled_at == datetime.date(2026, 11, 20)
+    assert "status" in c_merged.subscription_present_fields["streamco"]
+    assert "canceled_at" in c_merged.subscription_present_fields["streamco"]
+    assert c_merged.lookup_verdict("V-KEEP", fp) == vrec
+
+    # Saving a store whose status was omitted keeps status omitted on reload.
+    store.save(state_file)
+    reloaded = StateStore.load(state_file)
+    assert "status" not in reloaded.subscription_present_fields["streamco"]
+
+    # set_refund() clears refund_cleared_at from subscription_present_fields too.
+    mut_store.set_refund(
+        "streamco",
+        expected_refund=Decimal("6.00"),
+        refund_due_by=datetime.date(2026, 12, 25),
+    )
+    assert "refund_cleared_at" not in mut_store.subscription_present_fields["streamco"]
+    assert {"status", "canceled_at", "expected_refund", "refund_due_by"} <= (
+        mut_store.subscription_present_fields["streamco"]
+    )
+
+    # Explicit status: null in YAML normalizes to 'active' (not 'None').
+    null_status = tmp_path / "null_status.yaml"
+    null_status.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    status: null\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    ns_store = StateStore.load(null_status)
+    assert ns_store.subscriptions["streamco"].status == "active"
+    assert "status" not in ns_store.subscription_present_fields["streamco"]
+
+    # relative_state_label handles None, subdir, and outside ledger_root.
+    assert relative_state_label(None, tmp_path) == "state.yaml"
+    assert relative_state_label(tmp_path / "sub" / "state.yaml", tmp_path) == "sub/state.yaml"
+    assert relative_state_label(Path("/outside/custom.yaml"), tmp_path) == "custom.yaml"
+
+    # SubscriptionConflictError fallback public_message when slug is empty.
+    assert "Subscription conflict" in SubscriptionConflictError("raw").public_message()

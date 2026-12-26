@@ -37,7 +37,12 @@ from spendcomb.exceptions import (
 )
 from spendcomb.models import CadenceType, ScanResult, SubscriptionRule, Transaction, VerdictType
 from spendcomb.sanitizers import validate_currency, validate_iso_date
-from spendcomb.state import StateStore, merge_subscription_rules, resolve_target_transaction
+from spendcomb.state import (
+    StateStore,
+    merge_subscription_rules,
+    relative_state_label,
+    resolve_target_transaction,
+)
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -360,12 +365,6 @@ class SpendCombExtension(FavaExtensionBase):
             return bool(current_app.config.get("READ_ONLY", False))
         return False
 
-    def _state_label(self) -> str:
-        try:
-            return str(self.state_path.resolve().relative_to(self.ledger_root.resolve()))
-        except ValueError:
-            return self.state_path.name
-
     def _run_scan(
         self,
         *,
@@ -384,7 +383,9 @@ class SpendCombExtension(FavaExtensionBase):
         store = StateStore.load(self.state_path)
         bean_directives = load_user_subscription_directives(self.ledger_root)
         scan_store = merge_subscription_rules(
-            store, bean_directives, state_label=self._state_label()
+            store,
+            bean_directives,
+            state_label=relative_state_label(self.state_path, self.ledger_root),
         )
         txs = []
         for entry in self.ledger.all_entries:
@@ -420,7 +421,7 @@ class SpendCombExtension(FavaExtensionBase):
                 if sub.expected_refund is not None and sub.refund_cleared_at is None
             ]
         except SubscriptionConflictError as exc:
-            conflict_error = str(exc)
+            conflict_error = exc.public_message()
             result = ScanResult(as_of_date=as_of or datetime.date.today(), transactions_scanned=0)
             pending_refunds = []
         high_count = sum(1 for f in result.findings if f.severity == "high")
@@ -452,7 +453,7 @@ class SpendCombExtension(FavaExtensionBase):
             )
         except SubscriptionConflictError as exc:
             logger.warning("SpendComb Fava subscription conflict")
-            return jsonify({"ok": False, "error": str(exc)}), 400
+            return jsonify({"ok": False, "error": exc.public_message()}), 400
         except SpendCombError as exc:
             logger.warning("SpendComb Fava scan error: %s", type(exc).__name__)
             return jsonify({"ok": False, "error": "Invalid scan parameters or configuration"}), 400

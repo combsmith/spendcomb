@@ -722,12 +722,28 @@ def test_mcp_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) -> 
         "  canceled_at: 2026-11-15\n",
         encoding="utf-8",
     )
-    srv = create_mcp_server(target_path=bean, fmt="beancount", state_path=state)
+    srv = create_mcp_server(target_path=bean, fmt="beancount", state_path=state, allow_write=True)
 
     async def _run() -> None:
         anoms = await srv.call_tool("list_anomalies", {"severity": "low", "as_of": "2026-12-15"})
         assert "zombie_renewal" in str(anoms)
+        subs_out = await srv.call_tool("list_subscriptions", {"as_of": "2026-12-15"})
+        assert "ok" in str(subs_out).lower()
+        ref_out = await srv.call_tool("verify_refunds", {"as_of": "2026-12-15"})
+        assert "overdue_refunds" in str(ref_out)
         assert not state.exists()
+
+        # PR #71 P1 fix: record_verdict must NOT copy subscriptions.bean rules into state.yaml.
+        from spendcomb.adapters import BeancountAdapter
+        from spendcomb.state import StateStore
+
+        tx_id = BeancountAdapter(bean).load_transactions()[0].tx_id
+        res = await srv.call_tool(
+            "record_verdict",
+            {"tx_id": tx_id, "verdict": "legit", "reviewed_at": "2026-12-15"},
+        )
+        assert "ok" in str(res).lower()
+        assert StateStore.load(state).subscriptions == {}
 
         state.write_text(
             "version: 1\n"
