@@ -157,7 +157,7 @@
               <td>{{ sub.expected_refund }} {{ sub.currency }}</td>
               <td>{{ sub.refund_due_by.isoformat() if sub.refund_due_by else '' }}</td>
               <td>
-                {% if not ctx.read_only and sub.slug in ctx.state_refund_slugs %}
+                {% if not ctx.read_only and (ctx.write_beancount or sub.slug in ctx.state_refund_slugs) %}
                   <button type="button" class="spendcomb-btn" data-refund-clear="{{ sub.slug }}">Clear</button>
                 {% else %}
                   <span class="spendcomb-muted">—</span>

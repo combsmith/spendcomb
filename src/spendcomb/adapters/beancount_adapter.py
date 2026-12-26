@@ -892,6 +892,126 @@ class BeancountAdapter:
                         fp_matches.append(loc)
         return fp_matches[0] if len(fp_matches) == 1 else None
 
+    def _prepare_annotation_edit(
+        self,
+        pre_entries: Sequence[Any],
+        bc_data: Any,
+        tx_id: str,
+        *,
+        tags: Sequence[str] = (),
+        tags_to_remove: Sequence[str] = (),
+        metadata: dict[str, str] | None = None,
+        keys_to_remove: Sequence[str] = (),
+        flag: bool | None = None,
+        unflag: bool = False,
+        unflag_only_if_prior_fraud: bool = False,
+        only_remove_owned_anomaly: bool = False,
+        track_verdict_provenance: bool = False,
+        is_fraud_verdict: bool = False,
+        fallback_fingerprint: str = "",
+    ) -> tuple[Path, str, str] | None:
+        use_flag = (
+            False
+            if (unflag and flag is None)
+            else (self.flag_transactions if flag is None else flag)
+        )
+        loc = self._find_tx_location(
+            pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
+        )
+        if loc is None:
+            return None
+        target = _confine_path(loc.target, self.ledger_root)
+        original = _read_utf8_strict(target)
+        lines = _split_lf_keepends(original)
+        header_idx = loc.lineno - 1
+        if header_idx < 0 or header_idx >= len(lines):
+            return None
+        owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = _resolve_header_actions(
+            loc,
+            tags_to_remove=tags_to_remove,
+            flag_transactions=self.flag_transactions,
+            unflag=unflag,
+            unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
+            only_remove_owned_anomaly=only_remove_owned_anomaly,
+        )
+        delta = _rewrite_header_line_with_delta(
+            lines[header_idx],
+            expected_date=loc.expected_date,
+            tags_to_add=tags,
+            tags_to_remove=eff_tags_to_remove,
+            flag_transactions=use_flag,
+            unflag=effective_unflag,
+        )
+        if delta is None:
+            # Multiline header or shifted line — leave .bean untouched cleanly.
+            return None
+        rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
+        eff_meta = dict(metadata or {})
+        eff_remove = list(keys_to_remove)
+        if track_verdict_provenance:
+            _apply_provenance_metadata(
+                eff_meta,
+                eff_remove,
+                is_fraud_verdict=is_fraud_verdict,
+                added_anomaly=added_anomaly,
+                owned_anomaly=owned_anomaly,
+                flipped_star_to_bang=flipped_star_to_bang,
+                header_has_bang=header_has_bang,
+                header_has_anomaly=header_has_anomaly,
+                effective_unflag=effective_unflag,
+                owned_bang=owned_bang,
+            )
+        else:
+            if effective_unflag or not header_has_bang:
+                eff_remove.append("spendcomb_flagged")
+            if not header_has_anomaly:
+                eff_remove.append("spendcomb_tagged")
+        lines[header_idx] = rewritten
+        _update_metadata_block(lines, header_idx, eff_meta, keys_to_remove=eff_remove)
+        return target, original, "".join(lines)
+
+    @staticmethod
+    def _verdict_annotation_kwargs(
+        verdict: VerdictRecord, *, flag_transactions: bool
+    ) -> dict[str, Any]:
+        is_fraud = verdict.verdict == "fraud"
+        tags = ["anomaly"] if is_fraud else []
+        tags_to_remove = () if is_fraud else ("anomaly",)
+        meta = {
+            "spendcomb_verdict": verdict.verdict,
+            "spendcomb_status": "reviewed",
+            "spendcomb_reviewed_at": validate_iso_date(verdict.reviewed_at.isoformat()),
+        }
+        keys_to_remove: tuple[str, ...] = ()
+        if verdict.note:
+            meta["spendcomb_note"] = verdict.note
+        else:
+            keys_to_remove = ("spendcomb_note",)
+        return {
+            "tags": tags,
+            "tags_to_remove": tags_to_remove,
+            "metadata": meta,
+            "keys_to_remove": keys_to_remove,
+            "flag": flag_transactions and is_fraud,
+            "unflag": not is_fraud,
+            "unflag_only_if_prior_fraud": not is_fraud,
+            "only_remove_owned_anomaly": True,
+            "track_verdict_provenance": True,
+            "is_fraud_verdict": is_fraud,
+            "fallback_fingerprint": verdict.fingerprint,
+        }
+
+    def prepare_verdict_edit(
+        self,
+        verdict: VerdictRecord,
+        *,
+        pre_entries: Sequence[Any],
+        bc_data: Any,
+    ) -> tuple[Path, str, str] | None:
+        """Prepare a verdict transaction annotation under an already-held _ledger_lock."""
+        kwargs = self._verdict_annotation_kwargs(verdict, flag_transactions=self.flag_transactions)
+        return self._prepare_annotation_edit(pre_entries, bc_data, verdict.tx_id, **kwargs)
+
     def annotate_transaction(
         self,
         tx_id: str,
@@ -912,73 +1032,28 @@ class BeancountAdapter:
         """Surgically tag/annotate a single transaction with atomic reload verification."""
         if not write:
             return False
-        use_flag = (
-            False
-            if (unflag and flag is None)
-            else (self.flag_transactions if flag is None else flag)
-        )
-
         with _ledger_lock(self.ledger_root):
             _, bc_data = _import_beancount()
             pre_entries, pre_errors, pre_options = _load_beancount_uncached(self.main_bean)
-            loc = self._find_tx_location(
-                pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
+            prepared = self._prepare_annotation_edit(
+                pre_entries,
+                bc_data,
+                tx_id,
+                tags=tags,
+                tags_to_remove=tags_to_remove,
+                metadata=metadata,
+                keys_to_remove=keys_to_remove,
+                flag=flag,
+                unflag=unflag,
+                unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
+                only_remove_owned_anomaly=only_remove_owned_anomaly,
+                track_verdict_provenance=track_verdict_provenance,
+                is_fraud_verdict=is_fraud_verdict,
+                fallback_fingerprint=fallback_fingerprint,
             )
-            if loc is None:
+            if prepared is None:
                 return False
-            target = _confine_path(loc.target, self.ledger_root)
-            original = _read_utf8_strict(target)
-            lines = _split_lf_keepends(original)
-            header_idx = loc.lineno - 1
-            if header_idx < 0 or header_idx >= len(lines):
-                return False
-            owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = (
-                _resolve_header_actions(
-                    loc,
-                    tags_to_remove=tags_to_remove,
-                    flag_transactions=self.flag_transactions,
-                    unflag=unflag,
-                    unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
-                    only_remove_owned_anomaly=only_remove_owned_anomaly,
-                )
-            )
-            delta = _rewrite_header_line_with_delta(
-                lines[header_idx],
-                expected_date=loc.expected_date,
-                tags_to_add=tags,
-                tags_to_remove=eff_tags_to_remove,
-                flag_transactions=use_flag,
-                unflag=effective_unflag,
-            )
-            if delta is None:
-                # Multiline header or shifted line — leave .bean untouched cleanly.
-                return False
-            rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = (
-                delta
-            )
-            eff_meta = dict(metadata or {})
-            eff_remove = list(keys_to_remove)
-            if track_verdict_provenance:
-                _apply_provenance_metadata(
-                    eff_meta,
-                    eff_remove,
-                    is_fraud_verdict=is_fraud_verdict,
-                    added_anomaly=added_anomaly,
-                    owned_anomaly=owned_anomaly,
-                    flipped_star_to_bang=flipped_star_to_bang,
-                    header_has_bang=header_has_bang,
-                    header_has_anomaly=header_has_anomaly,
-                    effective_unflag=effective_unflag,
-                    owned_bang=owned_bang,
-                )
-            else:
-                if effective_unflag or not header_has_bang:
-                    eff_remove.append("spendcomb_flagged")
-                if not header_has_anomaly:
-                    eff_remove.append("spendcomb_tagged")
-            lines[header_idx] = rewritten
-            _update_metadata_block(lines, header_idx, eff_meta, keys_to_remove=eff_remove)
-            updated = "".join(lines)
+            target, original, updated = prepared
             if updated == original:
                 return True
             self._commit_bean_edits(
@@ -994,34 +1069,8 @@ class BeancountAdapter:
         """Persist a triage verdict onto the matching Beancount transaction safely."""
         if not write:
             return False
-        is_fraud = verdict.verdict == "fraud"
-        tags = ["anomaly"] if is_fraud else []
-        tags_to_remove = () if is_fraud else ("anomaly",)
-        meta = {
-            "spendcomb_verdict": verdict.verdict,
-            "spendcomb_status": "reviewed",
-            "spendcomb_reviewed_at": validate_iso_date(verdict.reviewed_at.isoformat()),
-        }
-        keys_to_remove: tuple[str, ...] = ()
-        if verdict.note:
-            meta["spendcomb_note"] = verdict.note
-        else:
-            keys_to_remove = ("spendcomb_note",)
-        return self.annotate_transaction(
-            verdict.tx_id,
-            tags=tags,
-            tags_to_remove=tags_to_remove,
-            metadata=meta,
-            keys_to_remove=keys_to_remove,
-            flag=self.flag_transactions and is_fraud,
-            unflag=not is_fraud,
-            unflag_only_if_prior_fraud=not is_fraud,
-            only_remove_owned_anomaly=True,
-            track_verdict_provenance=True,
-            is_fraud_verdict=is_fraud,
-            fallback_fingerprint=verdict.fingerprint,
-            write=True,
-        )
+        kwargs = self._verdict_annotation_kwargs(verdict, flag_transactions=self.flag_transactions)
+        return self.annotate_transaction(verdict.tx_id, **kwargs, write=True)
 
     def write_subscriptions_bean(
         self,

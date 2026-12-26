@@ -764,3 +764,52 @@ def test_mcp_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) -> 
         assert str(tmp_path) not in txt
 
     asyncio.run(_run())
+
+
+def test_mcp_cancel_verdict_updates_subscriptions_bean_without_copying_rule(tmp_path: Path) -> None:
+    from spendcomb.mcp_server import create_mcp_server
+    from spendcomb.state import StateStore
+
+    bean = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    state = tmp_path / "state.yaml"
+    bean.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-10 * "StreamCo" "Monthly"\n'
+        '  spendcomb_id: "MCP-C1"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n",
+        encoding="utf-8",
+    )
+    subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "streamco" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n'
+        "  expected_refund: 14.99 USD\n"
+        "  refund_due_by: 2026-12-01\n",
+        encoding="utf-8",
+    )
+    srv = create_mcp_server(target_path=bean, fmt="beancount", state_path=state, allow_write=True)
+
+    async def _run() -> None:
+        res = await srv.call_tool(
+            "record_verdict",
+            {"tx_id": "MCP-C1", "verdict": "cancel", "reviewed_at": "2026-11-20"},
+        )
+        assert "true" in str(res).lower()
+        subs_txt = subs.read_text(encoding="utf-8")
+        assert 'status: "canceled"' in subs_txt
+        assert "canceled_at: 2026-11-20" in subs_txt
+        assert "expected_refund: 14.99 USD\n" in subs_txt
+        assert "refund_due_by: 2026-12-01\n" in subs_txt
+        assert StateStore.load(state).subscriptions == {}
+
+        # Next scan reports refund_overdue (AC #9) and no conflict.
+        refs = await srv.call_tool("verify_refunds", {"as_of": "2026-12-15"})
+        assert "refund_overdue" in str(refs)
+
+    asyncio.run(_run())

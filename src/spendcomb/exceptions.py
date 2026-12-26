@@ -61,3 +61,11 @@ class SubscriptionConflictError(ConfigurationError):
             f"Subscription conflict for {self.slug!r} field {self.field_name!r}: "
             f"{self.state_label}={self.state_value!r} vs {self.bean_loc}={self.bean_value!r}"
         )
+
+
+class BeanWriteDisabledError(ConfigurationError):
+    """Raised when a mutation targets subscriptions.bean while write_beancount is disabled."""
+
+    def public_message(self) -> str:
+        """Return a constant trace-free message safe for UI and API responses."""
+        return "Cannot update rule in subscriptions.bean while write_beancount is disabled"

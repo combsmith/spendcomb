@@ -410,7 +410,7 @@ def test_cli_verdict_cancel_creates_rule_and_orders_bean_before_state(
     bean_file.write_text("2026-11-01 open Assets:Cash USD\n", encoding="utf-8")
     state_atomic = tmp_path / "atomic.yaml"
     with patch(
-        "spendcomb.cli.BeancountAdapter.apply_verdict",
+        "spendcomb.adapters.beancount_adapter.BeancountAdapter.prepare_verdict_edit",
         side_effect=RuntimeError("bean write failed"),
     ):
         with pytest.raises(RuntimeError, match="bean write failed"):
@@ -909,3 +909,476 @@ def test_cli_merges_subscriptions_bean_hand_edit_and_conflict(
     err = capsys.readouterr().err
     assert "streamco" in err and "status" in err
     assert "state.yaml" in err and "subscriptions.bean:1" in err
+
+
+def test_cli_writeback_routes_cancel_and_refund_to_subscriptions_bean_with_rollback(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from unittest.mock import patch
+
+    from spendcomb.exceptions import LedgerRollbackError
+    from spendcomb.state import StateStore
+
+    bean = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    state = tmp_path / "state.yaml"
+    bean_src = (
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-11-10 * "StreamCo" "Monthly"\n'
+        '  spendcomb_id: "STR-C"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n"
+        '2026-12-10 * "StreamCo" "Renewal"\n'
+        '  spendcomb_id: "STR-Z"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n"
+    )
+    subs_src = (
+        '2026-10-01 custom "spendcomb-subscription" "streamco" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n'
+        "  expected_refund: 14.99 USD  ; preserve exact\n"
+        "  refund_due_by: 2026-12-01\n"
+    )
+    bean.write_text(bean_src, encoding="utf-8")
+    subs.write_text(subs_src, encoding="utf-8")
+
+    # Without --write, nothing changes.
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "new-sub",
+                "--expected-amount",
+                "9.99",
+                "--due-by",
+                "2026-12-20",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+            ]
+        )
+        == 1
+    )
+    assert subs.read_text(encoding="utf-8") == subs_src
+    assert not state.exists()
+
+    # Rollback across main.bean, subscriptions.bean, and state.yaml restores all bytes.
+    with patch(
+        "spendcomb.adapters.beancount_adapter.BeancountAdapter._commit_bean_edits",
+        side_effect=LedgerRollbackError("boom"),
+    ):
+        rc_rb = cli.main(
+            [
+                "verdict",
+                "set",
+                "STR-C",
+                "cancel",
+                "--subscription-slug",
+                "streamco",
+                "--reviewed-at",
+                "2026-11-15",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+    assert rc_rb == 1
+    assert bean.read_text(encoding="utf-8") == bean_src
+    assert subs.read_text(encoding="utf-8") == subs_src
+    assert not state.exists()
+
+    # Cancel verdict updates main.bean + subscriptions.bean, leaves refund lines byte-identical,
+    # and never copies bean-only streamco into state.yaml.
+    capsys.readouterr()
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "STR-C",
+                "cancel",
+                "--subscription-slug",
+                "streamco",
+                "--reviewed-at",
+                "2026-11-15",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    subs_txt = subs.read_text(encoding="utf-8")
+    assert 'status: "canceled"' in subs_txt
+    assert "canceled_at: 2026-11-15" in subs_txt
+    assert "  expected_refund: 14.99 USD  ; preserve exact\n" in subs_txt
+    assert "  refund_due_by: 2026-12-01\n" in subs_txt
+    assert StateStore.load(state).subscriptions == {}
+
+    # Scan reports both zombie_renewal and refund_overdue (AC #9).
+    capsys.readouterr()
+    assert (
+        cli.main(["scan", str(bean), "--state", str(state), "--as-of", "2026-12-15", "--json"]) == 0
+    )
+    rules = {f["rule_id"] for f in json.loads(capsys.readouterr().out)["findings"]}
+    assert {"zombie_renewal", "refund_overdue"} <= rules
+
+    # Dual-defined slug updates both files with 0 conflict on next scan.
+    state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    status: canceled\n"
+        "    canceled_at: '2026-11-15'\n"
+        "    expected_refund: '14.99'\n"
+        "    refund_due_by: '2026-12-01'\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "streamco",
+                "--expected-amount",
+                "10.00",
+                "--due-by",
+                "2026-12-22",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert (
+        cli.main(
+            [
+                "refund",
+                "clear",
+                "streamco",
+                "--cleared-at",
+                "2026-12-23",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert "refund_cleared_at: 2026-12-23" in subs.read_text(encoding="utf-8")
+    assert StateStore.load(state).subscriptions["streamco"].refund_cleared_at == datetime.date(
+        2026, 12, 23
+    )
+    assert (
+        cli.main(["scan", str(bean), "--state", str(state), "--as-of", "2026-12-24", "--json"]) == 0
+    )
+
+    # New slug appends to subscriptions.bean when it exists (not state.yaml).
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "appended-sub",
+                "--expected-amount",
+                "8.00",
+                "--due-by",
+                "2026-12-28",
+                "--account",
+                "Liabilities:CardA",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert 'custom "spendcomb-subscription" "appended-sub"' in subs.read_text(encoding="utf-8")
+    assert "appended-sub" not in StateStore.load(state).subscriptions
+
+    # Dual-defined rollback restores pre-existing state.yaml bytes on refund set failure.
+    prior_state_bytes = state.read_bytes()
+    prior_subs_bytes = subs.read_bytes()
+    with patch(
+        "spendcomb.adapters.beancount_adapter.BeancountAdapter._commit_bean_edits",
+        side_effect=LedgerRollbackError("refund boom"),
+    ):
+        rc_ref_rb = cli.main(
+            [
+                "refund",
+                "set",
+                "streamco",
+                "--expected-amount",
+                "5.55",
+                "--due-by",
+                "2026-12-30",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+    assert rc_ref_rb == 1
+    assert state.read_bytes() == prior_state_bytes
+    assert subs.read_bytes() == prior_subs_bytes
+
+    # Same-file composition: transaction living inside subscriptions.bean cancels cleanly in 1 edit.
+    sf_dir = tmp_path / "same_file"
+    sf_dir.mkdir()
+    sf_main = sf_dir / "main.bean"
+    sf_subs = sf_dir / "subscriptions.bean"
+    sf_state = sf_dir / "state.yaml"
+    sf_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n",
+        encoding="utf-8",
+    )
+    sf_subs.write_text(
+        '2026-10-01 custom "spendcomb-subscription" "inline-co" 12.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n'
+        "  expected_refund: 6.00 USD\n"
+        "  refund_due_by: 2026-12-01\n"
+        '2026-11-10 * "InlineCo" "Charge"\n'
+        '  spendcomb_id: "INL-1"\n'
+        "  Expenses:Media  12.00 USD\n"
+        "  Liabilities:CardA  -12.00 USD\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "INL-1",
+                "cancel",
+                "--subscription-slug",
+                "inline-co",
+                "--reviewed-at",
+                "2026-11-12",
+                "--target",
+                str(sf_main),
+                "--state",
+                str(sf_state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    sf_txt = sf_subs.read_text(encoding="utf-8")
+    assert 'status: "canceled"' in sf_txt
+    assert "canceled_at: 2026-11-12" in sf_txt
+    assert 'spendcomb_verdict: "cancel"' in sf_txt
+    assert "expected_refund: 6.00 USD\n" in sf_txt
+
+    # Regression (PRRT_kwDOWfeIgs7JBKzl): dual-defined asymmetric refund_requested_at resolves once.
+    asym_dir = tmp_path / "asym"
+    asym_dir.mkdir()
+    asym_main = asym_dir / "main.bean"
+    asym_subs = asym_dir / "subscriptions.bean"
+    asym_state = asym_dir / "state.yaml"
+    asym_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-02 * "AsymCo" "Charge"\n'
+        '  spendcomb_id: "ASYM-1"\n'
+        "  Expenses:Media  10.00 USD\n"
+        "  Liabilities:CardA  -10.00 USD\n",
+        encoding="utf-8",
+    )
+    asym_subs.write_text(
+        '2026-10-01 custom "spendcomb-subscription" "asymco" 10.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n'
+        "  canceled_at: 2026-11-01\n",
+        encoding="utf-8",
+    )
+    asym_state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: asymco\n"
+        "    merchant_match: asymco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '10.00'\n"
+        "    status: canceled\n"
+        "    canceled_at: '2026-11-01'\n"
+        "    refund_requested_at: '2026-11-05'\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "asymco",
+                "--expected-amount",
+                "10.00",
+                "--due-by",
+                "2026-12-20",
+                "--target",
+                str(asym_main),
+                "--state",
+                str(asym_state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert "refund_requested_at: 2026-11-05" in asym_subs.read_text(encoding="utf-8")
+    assert StateStore.load(asym_state).subscriptions["asymco"].refund_requested_at == datetime.date(
+        2026, 11, 5
+    )
+    assert (
+        cli.main(
+            ["scan", str(asym_main), "--state", str(asym_state), "--as-of", "2026-12-15", "--json"]
+        )
+        == 0
+    )
+
+    # CLI cancel without --subscription-slug auto-matches subscriptions.bean rule.
+    auto_dir = tmp_path / "auto_cancel"
+    auto_dir.mkdir()
+    auto_main = auto_dir / "main.bean"
+    auto_subs = auto_dir / "subscriptions.bean"
+    auto_state = auto_dir / "state.yaml"
+    auto_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-11-10 * "AutoSub" "Monthly"\n'
+        '  spendcomb_id: "AUTO-1"\n'
+        "  Expenses:Media  9.00 USD\n"
+        "  Liabilities:CardA  -9.00 USD\n",
+        encoding="utf-8",
+    )
+    auto_subs.write_text(
+        '2026-10-01 custom "spendcomb-subscription" "autosub" 9.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n',
+        encoding="utf-8",
+    )
+    assert (
+        cli.main(
+            [
+                "verdict",
+                "set",
+                "AUTO-1",
+                "cancel",
+                "--reviewed-at",
+                "2026-11-14",
+                "--target",
+                str(auto_main),
+                "--state",
+                str(auto_state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    auto_subs_txt = auto_subs.read_text(encoding="utf-8")
+    assert 'status: "canceled"' in auto_subs_txt
+    assert "canceled_at: 2026-11-14" in auto_subs_txt
+
+    # Reject empty --merchant-match, escape metacharacter slug, reject non-Beancount --target.
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "bad-match",
+                "--expected-amount",
+                "5.00",
+                "--due-by",
+                "2026-12-20",
+                "--merchant-match",
+                "",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 1
+    )
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "c++",
+                "--expected-amount",
+                "5.00",
+                "--due-by",
+                "2026-12-20",
+                "--account",
+                "Liabilities:CardA",
+                "--target",
+                str(bean),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 0
+    )
+    assert r'merchant_match: "c\\+\\+"' in subs.read_text(encoding="utf-8") or (
+        r'merchant_match: "c\+\+"' in subs.read_text(encoding="utf-8")
+    )
+    csv_target = tmp_path / "ledger.csv"
+    csv_target.write_text("date,amount\n", encoding="utf-8")
+    assert (
+        cli.main(
+            [
+                "refund",
+                "set",
+                "csv-bad",
+                "--expected-amount",
+                "5.00",
+                "--due-by",
+                "2026-12-20",
+                "--target",
+                str(csv_target),
+                "--state",
+                str(state),
+                "--write",
+            ]
+        )
+        == 1
+    )

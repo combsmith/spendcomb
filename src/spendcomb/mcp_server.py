@@ -16,14 +16,20 @@ from pathlib import Path
 from typing import Any, cast
 
 from spendcomb import __version__
-from spendcomb._safe_io import PinnedDir, read_bounded_bytes
-from spendcomb.adapters import BeancountAdapter, load_transactions_bundle
+from spendcomb._safe_io import PinnedDir
+from spendcomb.adapters import load_transactions_bundle
+from spendcomb.beancount_mutations import (
+    is_beancount_target,
+    persist_verdict_mutation,
+    state_file_lock,
+)
 from spendcomb.cli import _sanitize_cli_path
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.detectors.creep import _merchant_matches
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import (
     AmbiguousTransactionError,
+    BeanWriteDisabledError,
     ConfigurationError,
     LedgerRollbackError,
     SpendCombError,
@@ -243,10 +249,32 @@ def _persist_verdict(
             or (fmt_lower == "auto" and target_path.suffix.lower() in (".bean", ".beancount"))
         )
     )
-    with _state_lock(state_path):
-        prior_state_bytes: bytes | None = (
-            read_bounded_bytes(state_path) if will_write_bean and state_path.exists() else None
+    cfg = load_config(config_path)
+    effective_target = None if sandbox else target_path
+    if not sandbox and is_beancount_target(effective_target, fmt):
+        res = persist_verdict_mutation(
+            tx_id=tx_id,
+            verdict=cast(VerdictType, verdict),
+            reviewed_at=reviewed_at,
+            fingerprint=fingerprint.strip(),
+            merchant_key=merchant_key,
+            subscription_slug=subscription_slug,
+            note=note,
+            state_path=state_path,
+            cfg=cfg,
+            target_path=effective_target,
+            fmt=fmt,
+            write_beancount=will_write_bean,
+            resolve_from_ledger=True,
         )
+        return {
+            "ok": True,
+            "tx_id": res.tx_id,
+            "verdict": verdict,
+            "beancount_updated": res.beancount_updated,
+            "disclaimer": DISCLAIMER,
+        }
+    with state_file_lock(state_path):
         txs, store, cfg, _, removed_ids = _load_runtime_data(
             sandbox=sandbox,
             target_path=target_path,
@@ -265,12 +293,11 @@ def _persist_verdict(
             merchant_aliases=cfg.merchant_aliases,
             subscriptions=tuple(store.subscriptions.values()),
         )
-        effective_tx_id = matched_tx.tx_id
         slug = subscription_slug
         if verdict == "cancel" and not slug:
             slug = _match_sub_slug(store, matched_tx, canonical_mkey, cfg.account_aliases)
-        rec = store.record_verdict(
-            tx_id=effective_tx_id,
+        store.record_verdict(
+            tx_id=matched_tx.tx_id,
             fingerprint=fp,
             verdict=cast(VerdictType, verdict),
             reviewed_at=reviewed_at,
@@ -279,29 +306,18 @@ def _persist_verdict(
             note=note,
         )
         store.save(state_path)
-        bean_updated = False
-        if will_write_bean and target_path is not None:
-            adapter = BeancountAdapter(
-                target_path,
-                flag_transactions=cfg.flag_transactions,
-                account_aliases=cfg.account_aliases,
-                merchant_aliases=cfg.merchant_aliases,
-            )
-            try:
-                bean_updated = adapter.apply_verdict(rec, write=True)
-            except BaseException:
-                _restore_mcp_state(state_path, prior_state_bytes)
-                raise
     return {
         "ok": True,
-        "tx_id": effective_tx_id,
+        "tx_id": matched_tx.tx_id,
         "verdict": verdict,
-        "beancount_updated": bean_updated,
+        "beancount_updated": False,
         "disclaimer": DISCLAIMER,
     }
 
 
 def _verdict_error_message(exc: ConfigurationError) -> str:
+    if isinstance(exc, BeanWriteDisabledError):
+        return exc.public_message()
     if isinstance(exc, SubscriptionConflictError):
         return exc.public_message()
     if isinstance(exc, AmbiguousTransactionError):

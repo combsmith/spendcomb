@@ -829,30 +829,57 @@ def test_fava_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) ->
     assert "&lt;img src=x onerror=alert(1)&gt;" in xss_html
     assert "spendcomb-alert" in xss_html
 
-    # Codex PRRT_kwDOWfeIgs7JA8di: writable Fava withholds Clear button on bean-only refunds.
+    # Codex PRRT_kwDOWfeIgs7JA8di + Story #45: Clear button is withheld when write_beancount=False
+    # and enabled (and clears subscriptions.bean) when write_beancount=True.
     wr_dir = tmp_path / "wr_bean_ref"
     wr_dir.mkdir()
     wr_bean = wr_dir / "main.bean"
     wr_subs = wr_dir / "subscriptions.bean"
+    wr_state = wr_dir / "state.yaml"
     wr_bean.write_text(
         'option "title" "wr-ref"\n'
         'option "operating_currency" "USD"\n'
         '2026-01-01 custom "fava-extension" "spendcomb.fava" '
-        "\"{'state_path': 'state.yaml', 'read_only': False}\"\n"
+        "\"{'state_path': 'state.yaml', 'read_only': False, 'write_beancount': False}\"\n"
         'include "subscriptions.bean"\n'
-        "2026-01-01 open Liabilities:CardA USD\n",
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-10 * "BeanRef" "Monthly"\n'
+        '  spendcomb_id: "BR-1"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n",
         encoding="utf-8",
     )
-    wr_subs.write_text(
+    wr_subs_orig = (
         '2026-11-01 custom "spendcomb-subscription" "bean-only-ref" 14.99 USD\n'
         '  account: "Liabilities:CardA"\n'
         '  cadence: "monthly"\n'
-        '  status: "canceled"\n'
-        "  canceled_at: 2026-11-01\n"
+        '  status: "active"\n'
         "  expected_refund: 14.99 USD\n"
-        "  refund_due_by: 2026-12-01\n",
+        "  refund_due_by: 2026-12-01\n"
+        '2026-11-01 custom "spendcomb-subscription" "dual-ref" 10.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n'
+        "  expected_refund: 10.00 USD\n"
+        "  refund_due_by: 2026-12-02\n"
+    )
+    wr_state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: dual-ref\n"
+        "    merchant_match: dual-ref\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '10.00'\n"
+        "    status: active\n"
+        "    expected_refund: '10.00'\n"
+        "    refund_due_by: '2026-12-02'\n"
+        "verdicts: []\n",
         encoding="utf-8",
     )
+    wr_subs.write_text(wr_subs_orig, encoding="utf-8")
     wr_app = create_app([wr_bean], load=True)
     wr_app.config["TESTING"] = True
     wr_client = wr_app.test_client()
@@ -867,3 +894,133 @@ def test_fava_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) ->
     )
     assert "bean-only-ref" in wr_html
     assert 'data-refund-clear="bean-only-ref"' not in wr_html
+    assert 'data-refund-clear="dual-ref"' not in wr_html
+    wr_csrf = _extract_csrf(wr_html)
+    # write_beancount=False refuses clear and cancel on subscriptions.bean rule (AC #8).
+    refused_clr = wr_client.post(
+        f"/{wr_slug}/extension/SpendCombExtension/refund",
+        json={"action": "clear", "slug": "bean-only-ref", "cleared_at": "2026-12-12"},
+        headers={"X-SpendComb-CSRF": wr_csrf},
+    )
+    assert refused_clr.status_code == 400
+    assert "write_beancount" in refused_clr.get_json()["error"]
+    refused_cancel = wr_client.post(
+        f"/{wr_slug}/extension/SpendCombExtension/verdict",
+        json={
+            "tx_id": "BR-1",
+            "verdict": "cancel",
+            "subscription_slug": "bean-only-ref",
+            "reviewed_at": "2026-12-05",
+        },
+        headers={"X-SpendComb-CSRF": wr_csrf},
+    )
+    assert refused_cancel.status_code == 400
+    assert "write_beancount" in refused_cancel.get_json()["error"]
+    assert wr_subs.read_text(encoding="utf-8") == wr_subs_orig
+    assert "refund_cleared_at" not in wr_state.read_text(encoding="utf-8")
+
+
+def test_fava_writes_cancel_and_refund_to_subscriptions_bean(tmp_path: Path) -> None:
+    from fava.application import create_app
+
+    from spendcomb.state import StateStore
+
+    bean = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    state = tmp_path / "state.yaml"
+    bean.write_text(
+        'option "title" "wb-45"\n'
+        'option "operating_currency" "USD"\n'
+        '2026-01-01 custom "fava-extension" "spendcomb.fava" '
+        "\"{'state_path': 'state.yaml', 'read_only': False, 'write_beancount': True}\"\n"
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-10 * "StreamCo" "Monthly"\n'
+        '  spendcomb_id: "SC-1"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n",
+        encoding="utf-8",
+    )
+    subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "streamco" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "active"\n'
+        "  expected_refund: 14.99 USD\n"
+        "  refund_due_by: 2026-12-01\n",
+        encoding="utf-8",
+    )
+    app = create_app([bean], load=True)
+    app.config["TESTING"] = True
+    client = app.test_client()
+    root = client.get("/", follow_redirects=False)
+    slug = root.headers["Location"].strip("/").split("/")[0] if root.status_code == 302 else "wb-45"
+    html = client.get(f"/{slug}/extension/SpendCombExtension/?as_of=2026-12-15").get_data(
+        as_text=True
+    )
+    assert 'data-refund-clear="streamco"' in html
+    csrf = _extract_csrf(html)
+
+    # Cancel matches merged rule (omitting subscription_slug!), keeps refund lines untouched,
+    # and does NOT copy streamco into state.yaml.
+    c_resp = client.post(
+        f"/{slug}/extension/SpendCombExtension/verdict",
+        json={"tx_id": "SC-1", "verdict": "cancel", "reviewed_at": "2026-11-20"},
+        headers={"X-SpendComb-CSRF": csrf},
+    )
+    assert c_resp.status_code == 200
+    subs_after_cancel = subs.read_text(encoding="utf-8")
+    assert 'status: "canceled"' in subs_after_cancel
+    assert "canceled_at: 2026-11-20" in subs_after_cancel
+    assert "expected_refund: 14.99 USD\n" in subs_after_cancel
+    assert "refund_due_by: 2026-12-01\n" in subs_after_cancel
+    assert StateStore.load(state).subscriptions == {}
+
+    # Next scan reports refund_overdue (AC #9) and no conflict.
+    s_resp = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-12-15")
+    assert s_resp.status_code == 200
+    assert any(f["rule_id"] == "refund_overdue" for f in s_resp.get_json()["findings"])
+
+    # Clear button endpoint updates subscriptions.bean directly.
+    clr_resp = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={"action": "clear", "slug": "streamco", "cleared_at": "2026-12-12"},
+        headers={"X-SpendComb-CSRF": csrf},
+    )
+    assert clr_resp.status_code == 200
+    assert "refund_cleared_at: 2026-12-12" in subs.read_text(encoding="utf-8")
+
+    # New refund rule appends to subscriptions.bean when it exists (not state.yaml).
+    new_resp = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "brand-new",
+            "account": "Liabilities:CardA",
+            "currency": "USD",
+            "expected_amount": "9.99",
+            "due_by": "2026-12-25",
+            "requested_at": "2026-12-05",
+        },
+        headers={"X-SpendComb-CSRF": csrf},
+    )
+    assert new_resp.status_code == 200
+    assert 'custom "spendcomb-subscription" "brand-new"' in subs.read_text(encoding="utf-8")
+    assert "brand-new" not in StateStore.load(state).subscriptions
+
+    # Regression (PRRT_kwDOWfeIgs7JBKFm / PRRT_kwDOWfeIgs7JBKzn): updating an existing slug
+    # omits account and currency and succeeds.
+    upd_resp = client.post(
+        f"/{slug}/extension/SpendCombExtension/refund",
+        json={
+            "action": "set",
+            "slug": "streamco",
+            "expected_amount": "7.50",
+            "due_by": "2026-12-29",
+        },
+        headers={"X-SpendComb-CSRF": csrf},
+    )
+    assert upd_resp.status_code == 200
+    assert "expected_refund: 7.50 USD" in subs.read_text(encoding="utf-8")
+    assert "refund_due_by: 2026-12-29" in subs.read_text(encoding="utf-8")
