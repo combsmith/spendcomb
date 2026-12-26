@@ -7,8 +7,10 @@ import fcntl
 import hashlib
 import os
 import re
-from collections.abc import Iterator, Sequence
+import stat
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, cast
@@ -41,8 +43,84 @@ _PAYMENT_PREFIXES = ("Assets:", "Liabilities:")
 _VALID_VERDICTS = frozenset({"legit", "cancel", "fraud", "ignore"})
 _META_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\s|$)")
+_LF_SPLIT_RE = re.compile(r"[^\n]*\n|[^\n]+")
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+
+
+@dataclass(frozen=True)
+class _FileSnapshot:
+    target: Path
+    existed: bool
+    original_text: str
+    mode: int
+    pre_parse_errors: int
+
+
+def _split_lf_keepends(text: str) -> list[str]:
+    """Split strictly on LF so Unicode breaks (e.g. U+2028) never shift Beancount lineno."""
+    return _LF_SPLIT_RE.findall(text)
+
+
+def _included_paths(main_bean: Path, options_map: Mapping[str, Any]) -> set[Path]:
+    out: set[Path] = set()
+    base = main_bean.resolve().parent
+    for inc in options_map.get("include") or ():
+        inc_path = Path(str(inc))
+        if not inc_path.is_absolute():
+            inc_path = base / inc_path
+        out.add(inc_path.resolve())
+    return out
+
+
+def _parse_unincluded_error_count(target: Path) -> int:
+    try:
+        from beancount.parser import parser as bc_parser
+    except ImportError as exc:
+        raise ConfigurationError(
+            "Beancount extra not installed. Install with: pip install 'spendcomb[beancount]'"
+        ) from exc
+    _, errs, _ = bc_parser.parse_file(str(target.resolve()))
+    return len(errs)
+
+
+def _snapshot_target(
+    target: Path,
+    *,
+    ledger_root: Path,
+    main_bean: Path,
+    included_resolved: set[Path],
+) -> _FileSnapshot:
+    confined = _confine_path(target, ledger_root)
+    with PinnedDir(confined.parent) as pdir:
+        try:
+            st = (
+                os.stat(confined.name, dir_fd=pdir.fd, follow_symlinks=False)
+                if pdir.fd is not None
+                else os.lstat(pdir._target(confined.name))
+            )
+        except FileNotFoundError:
+            return _FileSnapshot(confined, False, "", 0o600, 0)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            raise ConfigurationError(
+                f"Refusing symlink or non-regular Beancount target: {confined.name}"
+            )
+        orig_mode = st.st_mode & 0o777
+        try:
+            raw = pdir.open_bytes(confined.name)
+        except (OSError, InputLimitError) as exc:
+            raise ConfigurationError(f"Unable to read Beancount ledger {confined}: {exc}") from exc
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ConfigurationError(f"Non-UTF-8 bytes in Beancount file {confined.name}") from exc
+    resolved = confined.resolve()
+    pre_extra = (
+        _parse_unincluded_error_count(confined)
+        if resolved != main_bean.resolve() and resolved not in included_resolved
+        else 0
+    )
+    return _FileSnapshot(confined, True, text, orig_mode, pre_extra)
 
 
 def _import_beancount() -> tuple[Any, Any]:
@@ -506,6 +584,88 @@ class BeancountAdapter:
         with PinnedDir(target.parent) as pdir:
             pdir.write_atomic(target.name, lambda h: h.write(original), mode=orig_mode)
 
+    @classmethod
+    def _restore_snapshots(cls, snapshots: Sequence[_FileSnapshot]) -> None:
+        for snap in reversed(snapshots):
+            if snap.existed:
+                cls._restore_target(snap.target, snap.original_text, snap.mode)
+            else:
+                with PinnedDir(snap.target.parent) as pdir:
+                    pdir._discard(snap.target.name)
+
+    def _commit_bean_edits(
+        self,
+        edits: Sequence[tuple[Path, str]],
+        *,
+        pre_entries: Sequence[Any],
+        pre_errors: Sequence[Any],
+        pre_options: Mapping[str, Any],
+        expected_entry_count: int | None = None,
+    ) -> None:
+        """Apply multi-file edits atomically under an already-held _ledger_lock."""
+        if not edits:
+            return
+        included_pre = _included_paths(self.main_bean, pre_options)
+        snapshots: list[_FileSnapshot] = [
+            _snapshot_target(
+                target,
+                ledger_root=self.ledger_root,
+                main_bean=self.main_bean,
+                included_resolved=included_pre,
+            )
+            for target, _ in edits
+        ]
+        seen: set[Path] = set()
+        for snap in snapshots:
+            if snap.target in seen:
+                raise ConfigurationError(
+                    f"Duplicate target in multi-file Beancount commit: {snap.target.name}"
+                )
+            seen.add(snap.target)
+
+        changed = [
+            (snap, new_text)
+            for snap, (_, new_text) in zip(snapshots, edits, strict=True)
+            if (not snap.existed) or new_text != snap.original_text
+        ]
+        if not changed:
+            return
+
+        written: list[_FileSnapshot] = []
+        try:
+            for snap, new_text in changed:
+                self._restore_target(snap.target, new_text, snap.mode)
+                written.append(snap)
+        except BaseException:
+            self._restore_snapshots(written)
+            raise
+
+        try:
+            post_entries, post_errors, post_options = _load_beancount_uncached(self.main_bean)
+            included_post = _included_paths(self.main_bean, post_options)
+            pre_extra = sum(snap.pre_parse_errors for snap, _ in changed)
+            post_extra = sum(
+                _parse_unincluded_error_count(snap.target)
+                for snap, _ in changed
+                if snap.target.resolve() != self.main_bean.resolve()
+                and snap.target.resolve() not in included_post
+            )
+        except BaseException:
+            self._restore_snapshots(written)
+            raise
+
+        entry_mismatch = (
+            expected_entry_count is not None and len(post_entries) != expected_entry_count
+        )
+        if len(post_errors) + post_extra > len(pre_errors) + pre_extra or entry_mismatch:
+            self._restore_snapshots(written)
+            names = ", ".join(s.target.name for s in written)
+            raise LedgerRollbackError(
+                f"Beancount reload failed validation "
+                f"(errors {len(pre_errors) + pre_extra}->{len(post_errors) + post_extra}, "
+                f"entries {len(pre_entries)}->{len(post_entries)}); rolled back {names}."
+            )
+
     def _find_tx_location(
         self,
         entries: Sequence[Any],
@@ -563,7 +723,7 @@ class BeancountAdapter:
 
         with _ledger_lock(self.ledger_root):
             _, bc_data = _import_beancount()
-            pre_entries, pre_errors, _ = _load_beancount_uncached(self.main_bean)
+            pre_entries, pre_errors, pre_options = _load_beancount_uncached(self.main_bean)
             fresh_loc = self._find_tx_location(
                 pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
             )
@@ -572,14 +732,7 @@ class BeancountAdapter:
             raw_target, lineno, expected_date, prior_verdict = fresh_loc
             target = _confine_path(raw_target, self.ledger_root)
             original = _read_utf8_strict(target)
-            with PinnedDir(target.parent) as pdir:
-                st = (
-                    os.stat(target.name, dir_fd=pdir.fd, follow_symlinks=False)
-                    if pdir.fd is not None
-                    else os.lstat(pdir._target(target.name))
-                )
-                orig_mode = st.st_mode & 0o777
-            lines = original.splitlines(keepends=True)
+            lines = _split_lf_keepends(original)
             header_idx = lineno - 1
             if header_idx < 0 or header_idx >= len(lines):
                 return False
@@ -603,19 +756,13 @@ class BeancountAdapter:
             updated = "".join(lines)
             if updated == original:
                 return True
-            self._restore_target(target, updated, orig_mode)
-            try:
-                post_entries, post_errors, _ = _load_beancount_uncached(self.main_bean)
-            except BaseException:
-                self._restore_target(target, original, orig_mode)
-                raise
-            if len(post_errors) > len(pre_errors) or len(post_entries) != len(pre_entries):
-                self._restore_target(target, original, orig_mode)
-                raise LedgerRollbackError(
-                    f"Beancount reload failed validation (errors {len(pre_errors)}->"
-                    f"{len(post_errors)}, entries {len(pre_entries)}->{len(post_entries)}); "
-                    f"rolled back {target.name}."
-                )
+            self._commit_bean_edits(
+                [(target, updated)],
+                pre_entries=pre_entries,
+                pre_errors=pre_errors,
+                pre_options=pre_options,
+                expected_entry_count=len(pre_entries),
+            )
         return True
 
     def apply_verdict(self, verdict: VerdictRecord, *, write: bool = False) -> bool:
@@ -673,5 +820,13 @@ class BeancountAdapter:
             lines.append(f"  account: {quote_beancount_string(item.account)}\n")
             lines.append(f'  annualized_run_rate: "{item.annualized_run_rate} {cur}"\n')
         content = "".join(lines)
-        with _ledger_lock(self.ledger_root), PinnedDir(target.parent) as pdir:
-            return pdir.write_atomic(target.name, lambda h: h.write(content), mode=0o600)
+        with _ledger_lock(self.ledger_root):
+            pre_entries, pre_errors, pre_options = _load_beancount_uncached(self.main_bean)
+            self._commit_bean_edits(
+                [(target, content)],
+                pre_entries=pre_entries,
+                pre_errors=pre_errors,
+                pre_options=pre_options,
+                expected_entry_count=None,
+            )
+        return target

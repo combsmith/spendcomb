@@ -531,3 +531,186 @@ def test_beancount_pr62_review_regressions(tmp_path: Path) -> None:
 
     cleaned, _ = _strip_unquoted_tags('2026-12-01 * "A" "B"  #anomaly  foo#anomaly', {"#anomaly"})
     assert cleaned == '2026-12-01 * "A" "B" foo#anomaly'
+
+
+def test_multifile_commit_rollback_midwrite_and_new_file_cleanup(tmp_path: Path) -> None:
+    from spendcomb.adapters.beancount_adapter import _ledger_lock, _load_beancount_uncached
+
+    main = tmp_path / "main.bean"
+    part_a = tmp_path / "part_a.bean"
+    part_b = tmp_path / "part_b.bean"
+    new_c = tmp_path / "new_c.bean"
+    main_orig = (
+        'option "operating_currency" "USD"\n'
+        'include "part_a.bean"\n'
+        'include "part_b.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Misc USD\n"
+    )
+    a_orig = (
+        '2026-12-01 * "Alpha" "One"\n  Liabilities:CardA -10.00 USD\n  Expenses:Misc 10.00 USD\n'
+    )
+    b_orig = (
+        '2026-12-02 * "Beta" "Two"\n  Liabilities:CardA -20.00 USD\n  Expenses:Misc 20.00 USD\n'
+    )
+    main.write_text(main_orig, encoding="utf-8")
+    part_a.write_text(a_orig, encoding="utf-8")
+    part_b.write_text(b_orig, encoding="utf-8")
+    adapter = BeancountAdapter(main)
+
+    # 1. Invalid 2nd file rolls back 1st AND deletes newly created 3rd file
+    with _ledger_lock(adapter.ledger_root):
+        pre_e, pre_err, pre_opts = _load_beancount_uncached(main)
+        with pytest.raises(LedgerRollbackError, match="rolled back"):
+            adapter._commit_bean_edits(
+                [
+                    (part_a, a_orig + "; harmless edit\n"),
+                    (part_b, "2026-12-02 * BROKEN SYNTAX\n"),
+                    (new_c, "; brand new file\n"),
+                ],
+                pre_entries=pre_e,
+                pre_errors=pre_err,
+                pre_options=pre_opts,
+                expected_entry_count=None,
+            )
+    assert part_a.read_text(encoding="utf-8") == a_orig
+    assert part_b.read_text(encoding="utf-8") == b_orig
+    assert not new_c.exists()
+
+    # 2. Failure midway during writing 2nd file restores 1st file to exact bytes
+    real_restore = BeancountAdapter._restore_target
+    write_count = 0
+
+    def _fail_second(target: Path, original: str, orig_mode: int) -> None:
+        nonlocal write_count
+        write_count += 1
+        if target == part_b and write_count == 2:
+            raise OSError("disk full")
+        real_restore(target, original, orig_mode)
+
+    with (
+        patch.object(BeancountAdapter, "_restore_target", side_effect=_fail_second),
+        _ledger_lock(adapter.ledger_root),
+    ):
+        pre_e, pre_err, pre_opts = _load_beancount_uncached(main)
+        with pytest.raises(OSError, match="disk full"):
+            adapter._commit_bean_edits(
+                [
+                    (part_a, a_orig + "; edit 1\n"),
+                    (part_b, b_orig + "; edit 2\n"),
+                ],
+                pre_entries=pre_e,
+                pre_errors=pre_err,
+                pre_options=pre_opts,
+                expected_entry_count=None,
+            )
+    assert part_a.read_text(encoding="utf-8") == a_orig
+    assert part_b.read_text(encoding="utf-8") == b_orig
+
+
+def test_write_subscriptions_bean_rollback_included_and_unincluded(tmp_path: Path) -> None:
+    bad_series = [
+        SubscriptionSeries(
+            merchant_key="streamflix",
+            account="Liabilities:CardA",
+            currency="USD",
+            cadence="monthly",
+            median_amount=Decimal("14.99"),
+            latest_amount=Decimal("14.99"),
+            trailing_12m_total=Decimal("179.88"),
+            annualized_run_rate=Decimal("179.88"),
+            last_date=datetime.date(2026, 12, 5),
+            charge_count=12,
+        )
+    ]
+
+    # Case A: subscriptions.bean IS included in main.bean
+    inc_dir = tmp_path / "inc"
+    inc_dir.mkdir()
+    inc_main = inc_dir / "main.bean"
+    inc_subs = inc_dir / "subscriptions.bean"
+    inc_subs_orig = "; prior valid\n"
+    inc_subs.write_text(inc_subs_orig, encoding="utf-8")
+    inc_main.write_text(
+        'option "operating_currency" "USD"\ninclude "subscriptions.bean"\n',
+        encoding="utf-8",
+    )
+    inc_adapter = BeancountAdapter(inc_main)
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter.validate_iso_date",
+            return_value="BAD-DATE",
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        inc_adapter.write_subscriptions_bean(bad_series)
+    assert inc_subs.read_text(encoding="utf-8") == inc_subs_orig
+
+    # Case B: subscriptions.bean is NOT included in main.bean (pre-existing + newly created)
+    uninc_dir = tmp_path / "uninc"
+    uninc_dir.mkdir()
+    uninc_main = uninc_dir / "main.bean"
+    uninc_main.write_text('option "operating_currency" "USD"\n', encoding="utf-8")
+    uninc_subs = uninc_dir / "subscriptions.bean"
+    uninc_adapter = BeancountAdapter(uninc_main)
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter.validate_iso_date",
+            return_value="BAD-DATE",
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        uninc_adapter.write_subscriptions_bean(bad_series)
+    assert not uninc_subs.exists()
+
+    uninc_subs.write_text(inc_subs_orig, encoding="utf-8")
+    with (
+        patch(
+            "spendcomb.adapters.beancount_adapter.validate_iso_date",
+            return_value="BAD-DATE",
+        ),
+        pytest.raises(LedgerRollbackError, match="rolled back"),
+    ):
+        uninc_adapter.write_subscriptions_bean(bad_series)
+    assert uninc_subs.read_text(encoding="utf-8") == inc_subs_orig
+
+
+def test_u2028_comment_line_shift_crlf_and_two_load_invariant(tmp_path: Path) -> None:
+    from spendcomb.adapters.beancount_adapter import _load_beancount_uncached as real_load
+
+    # Four U+2028 chars in comment above two same-day transactions (live v0.1.0 bug)
+    main = tmp_path / "u2028.bean"
+    src = (
+        'option "operating_currency" "USD"\r\n'
+        "2026-01-01 open Liabilities:CardA USD\r\n"
+        "2026-01-01 open Expenses:Misc USD\r\n"
+        "; note \u2028a \u2028b \u2028c \u2028d\r\n"
+        '2026-12-01 * "First" "Keep clean"\r\n'
+        '  spendcomb_id: "FIRST-1"\r\n'
+        "  Liabilities:CardA -10.00 USD\r\n"
+        "  Expenses:Misc 10.00 USD\r\n"
+        '2026-12-01 * "Second" "Tag me"\r\n'
+        '  spendcomb_id: "SECOND-2"\r\n'
+        "  Liabilities:CardA -20.00 USD\r\n"
+        "  Expenses:Misc 20.00 USD\r\n"
+    )
+    main.write_bytes(src.encode("utf-8"))
+    adapter = BeancountAdapter(main)
+    calls = 0
+
+    def _counting_load(path: Path) -> tuple[list[object], list[object], dict[str, object]]:
+        nonlocal calls
+        calls += 1
+        return real_load(path)
+
+    with patch(
+        "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
+        side_effect=_counting_load,
+    ):
+        assert adapter.apply_verdict(_verdict("SECOND-2", "fraud", "dup"), write=True) is True
+    assert calls == 2
+    out_bytes = main.read_bytes()
+    out_text = out_bytes.decode("utf-8")
+    assert b"\r\n" in out_bytes
+    assert '"First" "Keep clean"\r\n' in out_text
+    assert '"Second" "Tag me" #anomaly\r\n' in out_text
