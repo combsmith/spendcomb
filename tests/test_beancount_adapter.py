@@ -159,10 +159,25 @@ def test_confine_path_blocks_escape_and_write_subscriptions_bean(tmp_path: Path)
             )
         ]
     )
+    assert subs_file.name == "spendcomb-detected.bean"
     assert subs_file.parent == root.resolve()
-    assert 'custom "spendcomb-subscription" "streamflix" 14.99 USD' in subs_file.read_text(
-        encoding="utf-8"
-    )
+    text = subs_file.read_text(encoding="utf-8")
+    first_line = text.splitlines()[0]
+    assert "generated" in first_line.lower() and "overwritten" in first_line.lower()
+    assert 'custom "spendcomb-subscription" "streamflix" 14.99 USD' in text
+
+    user_subs = root / "subscriptions.bean"
+    user_orig = "; user-owned subscriptions\n"
+    user_subs.write_text(user_orig, encoding="utf-8")
+    from spendcomb.exceptions import ConfigurationError
+
+    for forbidden in ("subscriptions.bean", "SUBSCRIPTIONS.BEAN"):
+        with pytest.raises(ConfigurationError, match="user-owned"):
+            adapter.write_subscriptions_bean([], output_name=forbidden)
+    for bad_name in ("./subscriptions.bean", "", "."):
+        with pytest.raises(UnsafeEndpointError):
+            adapter.write_subscriptions_bean([], output_name=bad_name)
+    assert user_subs.read_text(encoding="utf-8") == user_orig
 
 
 def test_excludes_cost_lots_pure_income_and_collapses_split_legs(tmp_path: Path) -> None:
@@ -624,15 +639,15 @@ def test_write_subscriptions_bean_rollback_included_and_unincluded(tmp_path: Pat
         )
     ]
 
-    # Case A: subscriptions.bean IS included in main.bean
+    # Case A: spendcomb-detected.bean IS included in main.bean
     inc_dir = tmp_path / "inc"
     inc_dir.mkdir()
     inc_main = inc_dir / "main.bean"
-    inc_subs = inc_dir / "subscriptions.bean"
+    inc_subs = inc_dir / "spendcomb-detected.bean"
     inc_subs_orig = "; prior valid\n"
     inc_subs.write_text(inc_subs_orig, encoding="utf-8")
     inc_main.write_text(
-        'option "operating_currency" "USD"\ninclude "subscriptions.bean"\n',
+        'option "operating_currency" "USD"\ninclude "spendcomb-detected.bean"\n',
         encoding="utf-8",
     )
     inc_adapter = BeancountAdapter(inc_main)
@@ -646,12 +661,12 @@ def test_write_subscriptions_bean_rollback_included_and_unincluded(tmp_path: Pat
         inc_adapter.write_subscriptions_bean(bad_series)
     assert inc_subs.read_text(encoding="utf-8") == inc_subs_orig
 
-    # Case B: subscriptions.bean is NOT included in main.bean (pre-existing + newly created)
+    # Case B: spendcomb-detected.bean is NOT included in main.bean (pre-existing + newly created)
     uninc_dir = tmp_path / "uninc"
     uninc_dir.mkdir()
     uninc_main = uninc_dir / "main.bean"
     uninc_main.write_text('option "operating_currency" "USD"\n', encoding="utf-8")
-    uninc_subs = uninc_dir / "subscriptions.bean"
+    uninc_subs = uninc_dir / "spendcomb-detected.bean"
     uninc_adapter = BeancountAdapter(uninc_main)
     with (
         patch(
@@ -734,7 +749,7 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
     main = root / "main.bean"
     main_orig = 'option "operating_currency" "USD"\n2026-01-01 open Liabilities:CardA USD\n'
     main.write_text(main_orig, encoding="utf-8")
-    (root / "subscriptions.bean").symlink_to(main)
+    (root / "spendcomb-detected.bean").symlink_to(main)
     (root / "broken.bean").symlink_to(root / "missing.bean")
     sym_adapter = BeancountAdapter(main, ledger_root=root)
     with pytest.raises(UnsafeEndpointError, match="symlink"):
@@ -837,7 +852,7 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
     assert 'include "part.bean"' not in fl_main.read_text(encoding="utf-8")
 
     # P3: BaseException cleanup of newly created file, 0o600 mode, and U+0085 / \x0c splitting
-    fresh_subs = inc_flip / "subscriptions.bean"
+    fresh_subs = inc_flip / "spendcomb-detected.bean"
     with (
         patch(
             "spendcomb.adapters.beancount_adapter._load_beancount_uncached",
@@ -856,13 +871,13 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
     assert _split_lf_keepends("a\u0085b\x0cc\nd\n") == ["a\u0085b\x0cc\n", "d\n"]
     assert _split_lf_keepends("") == []
 
-    # Codex PRRT_kwDOWfeIgs7JAXKI: create missing subscriptions.bean already included by main.bean
+    # Codex PRRT_kwDOWfeIgs7JAXKI: create missing spendcomb-detected.bean already included
     init_dir = tmp_path / "init_subs"
     init_dir.mkdir()
     init_main = init_dir / "main.bean"
-    init_subs = init_dir / "subscriptions.bean"
+    init_subs = init_dir / "spendcomb-detected.bean"
     init_main.write_text(
-        'option "operating_currency" "USD"\ninclude "subscriptions.bean"\n',
+        'option "operating_currency" "USD"\ninclude "spendcomb-detected.bean"\n',
         encoding="utf-8",
     )
     init_adapter = BeancountAdapter(init_main, ledger_root=init_dir)
@@ -871,7 +886,7 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
     # Unrelated missing include still fails closed
     init_main.write_text(
         'option "operating_currency" "USD"\n'
-        'include "subscriptions.bean"\n'
+        'include "spendcomb-detected.bean"\n'
         'include "other_missing.bean"\n',
         encoding="utf-8",
     )
