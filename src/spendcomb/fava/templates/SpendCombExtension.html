@@ -62,6 +62,10 @@
 
   <div class="spendcomb-status" id="spendcomb-status" aria-live="polite"></div>
 
+  {% if ctx.conflict_error %}
+    <div class="spendcomb-badge spendcomb-sev-high" role="alert">{{ ctx.conflict_error }}</div>
+  {% endif %}
+
   <h2>Anomalies &amp; Lifecycle Alerts</h2>
   <table>
     <thead>

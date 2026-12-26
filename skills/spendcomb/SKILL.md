@@ -14,7 +14,7 @@ Use SpendComb to audit recurring subscriptions, detect price hikes and duplicate
 1. **Deterministic math only.** Never calculate run-rates, medians, percentages, or anomaly thresholds mentally. Always read figures directly from `spendcomb` CLI JSON, the Fava extension, or `spendcomb-mcp` tool responses.
 2. **Read-only by default.** Never pass `--write` or `--allow-write` unless the user explicitly asks to persist a verdict, refund expectation, or Beancount annotation.
 3. **Never leak secrets or raw ledgers.** Keep `state.yaml`, config files, ledger paths, tokens, and API credentials outside Git and public outputs.
-4. **Preserve refund tracking on cancellation.** When recording a `cancel` verdict for a tracked subscription, pass `--subscription-slug` when known (or let Fava/MCP resolve it) so `expected_refund` and `refund_due_by` remain intact for overdue-refund checks.
+4. **Preserve refund tracking on cancellation.** When recording a `cancel` verdict for a tracked subscription, pass `--subscription-slug` when known (or let Fava/MCP resolve it) so `expected_refund` and `refund_due_by` remain intact for overdue-refund checks. On Beancount scans, SpendComb merges user-owned `subscriptions.bean` rules with `state.yaml` read-only in memory and fails fast on conflicting fields naming both locations.
 
 ## CLI Workflows
 

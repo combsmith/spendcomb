@@ -29,3 +29,7 @@ class TransactionNotFoundError(ConfigurationError):
 
 class AmbiguousTransactionError(ConfigurationError):
     """Multiple transactions matched a fallback fingerprint without an exact tx_id."""
+
+
+class SubscriptionConflictError(ConfigurationError):
+    """Conflicting subscription rule fields between state.yaml and subscriptions.bean."""

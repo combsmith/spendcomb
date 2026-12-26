@@ -727,3 +727,76 @@ def test_fava_verdict_flag_transactions_default_and_true(tmp_path: Path) -> None
         else:
             assert '2026-11-05 * "AlertCo" "Charge" #anomaly' in text
             assert "spendcomb_flagged" not in text
+
+
+def test_fava_merges_subscriptions_bean_and_surfaces_conflict(tmp_path: Path) -> None:
+    from fava.application import create_app
+
+    bean = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    state = tmp_path / "state.yaml"
+    bean.write_text(
+        'option "title" "merge-test"\n'
+        'option "operating_currency" "USD"\n'
+        '2026-01-01 custom "fava-extension" "spendcomb.fava" '
+        "\"{'state_path': 'state.yaml', 'read_only': True}\"\n"
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-10 * "StreamCo" "Monthly"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n",
+        encoding="utf-8",
+    )
+    subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "streamco" 14.99 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n'
+        "  canceled_at: 2026-11-15\n",
+        encoding="utf-8",
+    )
+    app = create_app([bean], load=True)
+    app.config["TESTING"] = True
+    client = app.test_client()
+    root = client.get("/", follow_redirects=False)
+    slug = (
+        root.headers["Location"].strip("/").split("/")[0]
+        if root.status_code == 302
+        else "merge-test"
+    )
+    scan_ok = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-12-15")
+    assert scan_ok.status_code == 200
+    assert any(f["rule_id"] == "zombie_renewal" for f in scan_ok.get_json()["findings"])
+    assert not state.exists()
+
+    # Conflicting state.yaml surfaces safely in both dashboard HTML and scan JSON endpoint.
+    state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    status: active\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    html = client.get(f"/{slug}/extension/SpendCombExtension/?as_of=2026-12-15").get_data(
+        as_text=True
+    )
+    import re as _re
+
+    alert_match = _re.search(r'role="alert">(.*?)</div>', html, _re.DOTALL)
+    assert alert_match is not None
+    alert_text = alert_match.group(1)
+    assert "streamco" in alert_text and "status" in alert_text
+    assert "state.yaml" in alert_text and "subscriptions.bean:1" in alert_text
+    assert str(tmp_path) not in alert_text
+    scan_err = client.get(f"/{slug}/extension/SpendCombExtension/scan?as_of=2026-12-15")
+    assert scan_err.status_code == 400
+    err_msg = scan_err.get_json()["error"]
+    assert "streamco" in err_msg and "subscriptions.bean:1" in err_msg
+    assert str(tmp_path) not in err_msg

@@ -31,12 +31,13 @@ from spendcomb.exceptions import (
     ConfigurationError,
     LedgerRollbackError,
     SpendCombError,
+    SubscriptionConflictError,
     TransactionNotFoundError,
     UnsafeEndpointError,
 )
 from spendcomb.models import CadenceType, ScanResult, SubscriptionRule, Transaction, VerdictType
 from spendcomb.sanitizers import validate_currency, validate_iso_date
-from spendcomb.state import StateStore, resolve_target_transaction
+from spendcomb.state import StateStore, merge_subscription_rules, resolve_target_transaction
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict
 
 logger = logging.getLogger(__name__)
@@ -359,6 +360,12 @@ class SpendCombExtension(FavaExtensionBase):
             return bool(current_app.config.get("READ_ONLY", False))
         return False
 
+    def _state_label(self) -> str:
+        try:
+            return str(self.state_path.resolve().relative_to(self.ledger_root.resolve()))
+        except ValueError:
+            return self.state_path.name
+
     def _run_scan(
         self,
         *,
@@ -366,6 +373,8 @@ class SpendCombExtension(FavaExtensionBase):
         active_only: bool | None = None,
         as_of: datetime.date | None = None,
     ) -> tuple[ScanResult, StateStore, SpendCombConfig]:
+        from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+
         _, bc_data = _import_beancount()
         cfg = _build_scan_config(
             load_config(self.config_path),
@@ -373,11 +382,15 @@ class SpendCombExtension(FavaExtensionBase):
             active_only=self.default_active_only if active_only is None else active_only,
         )
         store = StateStore.load(self.state_path)
+        bean_directives = load_user_subscription_directives(self.ledger_root)
+        scan_store = merge_subscription_rules(
+            store, bean_directives, state_label=self._state_label()
+        )
         txs = []
         for entry in self.ledger.all_entries:
             txs.extend(_entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data))
-        result = run_scan(txs, config=cfg, state=store, as_of_date=as_of)
-        return result, store, cfg
+        result = run_scan(txs, config=cfg, state=scan_store, as_of_date=as_of)
+        return result, scan_store, cfg
 
     def _safe_as_of_arg(self) -> datetime.date | None:
         raw = request.args.get("as_of")
@@ -394,22 +407,29 @@ class SpendCombExtension(FavaExtensionBase):
         active_param = request.args.get("active_only")
         active_only = None if active_param is None else active_param.lower() in ("1", "true", "yes")
         as_of = self._safe_as_of_arg()
-        result, store, _ = self._run_scan(
-            lookback_days=lookback,
-            active_only=active_only,
-            as_of=as_of,
-        )
-        pending_refunds = [
-            sub
-            for sub in store.subscriptions.values()
-            if sub.expected_refund is not None and sub.refund_cleared_at is None
-        ]
+        conflict_error = ""
+        try:
+            result, store, _ = self._run_scan(
+                lookback_days=lookback,
+                active_only=active_only,
+                as_of=as_of,
+            )
+            pending_refunds = [
+                sub
+                for sub in store.subscriptions.values()
+                if sub.expected_refund is not None and sub.refund_cleared_at is None
+            ]
+        except SubscriptionConflictError as exc:
+            conflict_error = str(exc)
+            result = ScanResult(as_of_date=as_of or datetime.date.today(), transactions_scanned=0)
+            pending_refunds = []
         high_count = sum(1 for f in result.findings if f.severity == "high")
         read_only = self.is_read_only()
         return {
             "result": result,
             "pending_refunds": pending_refunds,
             "high_count": high_count,
+            "conflict_error": conflict_error,
             "disclaimer": DISCLAIMER,
             "read_only": read_only,
             "csrf_token": "" if read_only else self.csrf_token,
@@ -430,6 +450,9 @@ class SpendCombExtension(FavaExtensionBase):
                 active_only=active_only,
                 as_of=as_of,
             )
+        except SubscriptionConflictError as exc:
+            logger.warning("SpendComb Fava subscription conflict")
+            return jsonify({"ok": False, "error": str(exc)}), 400
         except SpendCombError as exc:
             logger.warning("SpendComb Fava scan error: %s", type(exc).__name__)
             return jsonify({"ok": False, "error": "Invalid scan parameters or configuration"}), 400

@@ -32,7 +32,7 @@ from spendcomb.models import CadenceType, Finding, ScanResult, SubscriptionRule,
 from spendcomb.normalize import normalize_account, normalize_merchant
 from spendcomb.sandbox import sandbox_dataset
 from spendcomb.sanitizers import markdown_safe_text, terminal_safe_text, validate_iso_date
-from spendcomb.state import StateStore, tx_fingerprint
+from spendcomb.state import StateStore, merge_subscription_rules, tx_fingerprint
 from spendcomb.ui.html_report import DISCLAIMER, scan_result_to_dict, write_html_report
 
 _SEVERITY_RANK = {"low": 1, "medium": 2, "high": 3}
@@ -267,6 +267,8 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
         raise SpendCombError("Provide a target path/URL or pass --sandbox")
     raw_target = str(args.target)
     removed_ids: frozenset[str] = frozenset()
+    resolved_fmt = ""
+    sanitized_target: Path | None = None
     if raw_target.lower().startswith(("https://", "http://")):
         if cfg.csv_preset is not None:
             raise ConfigurationError("--csv-preset is only valid for CSV inputs")
@@ -276,14 +278,25 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
             raise ConfigurationError("URL targets are only supported for --format simplefin")
         txs = load_simplefin_transactions(raw_target, allow_local_targets=cfg.allow_local_targets)
     else:
+        sanitized_target = _sanitize_cli_path(raw_target)
         resolved_fmt, txs, removed_ids = load_transactions_bundle(
-            _sanitize_cli_path(raw_target), fmt=args.fmt, config=cfg
+            sanitized_target, fmt=args.fmt, config=cfg
         )
         if resolved_fmt == "csv":
             warning = check_csv_sign_inversion(txs)
             if warning:
                 sys.stderr.write(warning + "\n")
     store = StateStore.load(state_path) if state_path is not None else StateStore()
+    if resolved_fmt == "beancount" and sanitized_target is not None:
+        from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+
+        ledger_root = sanitized_target.resolve().parent
+        bean_directives = load_user_subscription_directives(ledger_root)
+        store = merge_subscription_rules(
+            store,
+            bean_directives,
+            state_label=_relative_state_label(state_path, ledger_root),
+        )
     return run_scan(
         txs,
         config=cfg,
@@ -291,6 +304,15 @@ def _load_scan_result(args: argparse.Namespace) -> ScanResult:
         as_of_date=_parse_optional_iso(args.as_of),
         removed_ids=removed_ids,
     )
+
+
+def _relative_state_label(state_path: Path | None, ledger_root: Path) -> str:
+    if state_path is None:
+        return "state.yaml"
+    try:
+        return str(state_path.resolve().relative_to(ledger_root.resolve()))
+    except ValueError:
+        return state_path.name
 
 
 def _format_findings_text(findings: Sequence[Finding]) -> str:

@@ -721,3 +721,118 @@ def test_cli_verdict_set_honors_config_flag_transactions(tmp_path: Path) -> None
         else:
             assert '2026-11-01 * "Shop" "Charge" #anomaly' in txt
             assert "spendcomb_flagged" not in txt
+
+
+def test_cli_merges_subscriptions_bean_hand_edit_and_conflict(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import os
+
+    from spendcomb.adapters import BeancountAdapter
+    from spendcomb.models import SubscriptionSeries
+
+    bean = tmp_path / "main.bean"
+    subs = tmp_path / "subscriptions.bean"
+    state = tmp_path / "state.yaml"
+    bean.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        "2026-01-01 open Liabilities:CardA USD\n"
+        "2026-01-01 open Expenses:Media USD\n"
+        '2026-12-10 * "StreamCo" "Monthly"\n'
+        '  spendcomb_id: "STR-1"\n'
+        "  Expenses:Media  14.99 USD\n"
+        "  Liabilities:CardA  -14.99 USD\n",
+        encoding="utf-8",
+    )
+    subs.write_text(
+        '2026-11-01 custom "spendcomb-subscription" "streamco" 14.990 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  status: "canceled"\n'
+        "  canceled_at: 2026-11-15\n",
+        encoding="utf-8",
+    )
+    state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    expected_refund: '5.00'\n"
+        "    refund_due_by: '2026-12-01'\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    subs_bytes = subs.read_bytes()
+    state_bytes = state.read_bytes()
+    subs_mtime = os.stat(subs).st_mtime_ns
+    state_mtime = os.stat(state).st_mtime_ns
+
+    # Hand-edit regression: regenerate spendcomb-detected.bean, scan twice -> zombie + overdue.
+    BeancountAdapter(bean).write_subscriptions_bean(
+        [
+            SubscriptionSeries(
+                merchant_key="streamco",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                median_amount=Decimal("14.99"),
+                latest_amount=Decimal("14.99"),
+                trailing_12m_total=Decimal("179.88"),
+                annualized_run_rate=Decimal("179.88"),
+                last_date=datetime.date(2026, 12, 10),
+                charge_count=12,
+            )
+        ]
+    )
+    for _ in range(2):
+        assert (
+            cli.main(
+                [
+                    "scan",
+                    str(bean),
+                    "--state",
+                    str(state),
+                    "--as-of",
+                    "2026-12-15",
+                    "--json",
+                ]
+            )
+            == 0
+        )
+        out = json.loads(capsys.readouterr().out)
+        rules = {f["rule_id"] for f in out["findings"]}
+        assert "zombie_renewal" in rules
+        assert "refund_overdue" in rules
+
+    # Scanning writes nothing (bytes & mtime unchanged).
+    assert subs.read_bytes() == subs_bytes
+    assert state.read_bytes() == state_bytes
+    assert os.stat(subs).st_mtime_ns == subs_mtime
+    assert os.stat(state).st_mtime_ns == state_mtime
+
+    # Conflict exits 1 naming slug, field, state.yaml, and subscriptions.bean:1.
+    state.write_text(
+        "version: 1\n"
+        "subscriptions:\n"
+        "  - slug: streamco\n"
+        "    merchant_match: streamco\n"
+        "    account: Liabilities:CardA\n"
+        "    currency: USD\n"
+        "    cadence: monthly\n"
+        "    expected_amount: '14.99'\n"
+        "    expected_refund: '5.00'\n"
+        "    refund_due_by: '2026-12-01'\n"
+        "    status: active\n"
+        "verdicts: []\n",
+        encoding="utf-8",
+    )
+    rc = cli.main(["scan", str(bean), "--state", str(state), "--as-of", "2026-12-15", "--json"])
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "streamco" in err and "status" in err
+    assert "state.yaml" in err and "subscriptions.bean:1" in err
