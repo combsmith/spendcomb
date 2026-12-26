@@ -23,7 +23,7 @@ merchant_aliases:
 dormant_accounts:
   - "Liabilities:DormantCard"
 
-# Optional custom CSV profiles referenced with: spendcomb scan file.csv --csv-preset my-bank
+# Optional custom CSV profiles referenced with: spendcomb scan file.csv --csv-preset euro-checking
 csv_profiles:
   euro-checking:
     delimiter: ";"
