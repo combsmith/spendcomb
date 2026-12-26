@@ -209,8 +209,12 @@ def test_cross_source_tx_id_collision_distinct_charges_both_kept(tmp_path: Path)
 
 def test_removed_row_never_wins_overlap() -> None:
     d = datetime.date(2026, 12, 1)
-    rem_row = Transaction("rem-1", d, "CardA", "Bookshop", "b", Decimal("18.00"), "USD")
-    keep_row = Transaction("csv-1", d, "CardA", "Bookshop", "b", Decimal("18.00"), "USD")
+    rem_row = Transaction(
+        "rem-1", d, "CardA", "Bookshop", "b", Decimal("18.00"), "USD", adapter="plaid"
+    )
+    keep_row = Transaction(
+        "csv-1", d, "CardA", "Bookshop", "b", Decimal("18.00"), "USD", adapter="csv"
+    )
     merged, rep = collapse_cross_source_overlaps(
         [("plaid", [rem_row]), ("csv", [keep_row])],
         removed_ids=frozenset({"rem-1"}),
@@ -389,3 +393,174 @@ def test_intra_source_pending_link_survives_tx_id_disambiguation(tmp_path: Path)
     warnings: list[str] = []
     load_sources([(bean, "beancount"), (inv_csv, "csv")], csv_warnings_out=warnings)
     assert len(warnings) == 1
+
+
+def test_cross_source_review_regressions_removed_donated_verdict_and_urls(
+    tmp_path: Path,
+) -> None:
+    d = datetime.date(2026, 12, 1)
+
+    # P1: non-Plaid row sharing a Plaid removed_id is disambiguated and NOT dropped.
+    csv_row = Transaction(
+        "row-1", d, "CardA", "RentCo", "rent", Decimal("1200.00"), "USD", adapter="csv"
+    )
+    plaid_rem = Transaction(
+        "row-1",
+        d,
+        "CardA",
+        "Cafe",
+        "latte",
+        Decimal("5.00"),
+        "USD",
+        status="pending",
+        adapter="plaid",
+    )
+    merged, _ = collapse_cross_source_overlaps(
+        [("csv", [csv_row]), ("plaid", [plaid_rem])],
+        removed_ids=frozenset({"row-1"}),
+    )
+    res_p1 = run_scan(merged, removed_ids=frozenset({"row-1"}), as_of_date=d)
+    assert res_p1.transactions_scanned == 1
+    assert res_p1.metadata["dropped_removed"] == "1"
+
+    # P2 + CodeAnt PRRT_kwDOWfeIgs7JBzZX: donated_links from src2 referencing prior_ids p-1
+    # must NOT be rewritten to src2's unrelated CoffeeShop p-1#src2.
+    s0 = [
+        Transaction(
+            "p-1",
+            d,
+            "CardA",
+            "Diner",
+            "d",
+            Decimal("40.00"),
+            "USD",
+            status="pending",
+            adapter="plaid",
+        )
+    ]
+    s1 = [
+        Transaction(
+            "b-1",
+            d,
+            "CardA",
+            "Diner",
+            "d",
+            Decimal("40.00"),
+            "USD",
+            status="posted",
+            adapter="beancount",
+        )
+    ]
+    s2 = [
+        Transaction(
+            "p-1",
+            d,
+            "CardA",
+            "CoffeeShop",
+            "c",
+            Decimal("5.00"),
+            "USD",
+            status="pending",
+            adapter="csv",
+        ),
+        Transaction(
+            "c-1",
+            d,
+            "CardA",
+            "Diner",
+            "d",
+            Decimal("40.00"),
+            "USD",
+            status="posted",
+            pending_tx_id="p-1",
+            adapter="csv",
+        ),
+    ]
+    m_don, _ = collapse_cross_source_overlaps([("plaid", s0), ("bean", s1), ("csv", s2)])
+    res_don = run_scan(m_don, as_of_date=d)
+    assert res_don.transactions_scanned == 2
+    assert res_don.metadata["linked_pairs"] == "1"
+
+    # CodeAnt PRRT_kwDOWfeIgs7JBzZZ: two kept p-1 rows in src1 preserve first rename in src_renamed.
+    t0 = [
+        Transaction(
+            "p-1",
+            d,
+            "CardA",
+            "Prior",
+            "x",
+            Decimal("1.00"),
+            "USD",
+            status="pending",
+            adapter="plaid",
+        )
+    ]
+    t1 = [
+        Transaction(
+            "p-1",
+            d,
+            "CardA",
+            "Hotel",
+            "h",
+            Decimal("200.00"),
+            "USD",
+            status="pending",
+            adapter="csv",
+        ),
+        Transaction(
+            "p-1", d, "CardA", "Cafe", "c", Decimal("8.00"), "USD", status="pending", adapter="csv"
+        ),
+        Transaction(
+            "q-1",
+            d,
+            "CardA",
+            "Hotel",
+            "h",
+            Decimal("200.00"),
+            "USD",
+            status="posted",
+            pending_tx_id="p-1",
+            adapter="csv",
+        ),
+    ]
+    m_dup, _ = collapse_cross_source_overlaps([("s0", t0), ("s1", t1)])
+    q_row = next(t for t in m_dup if t.tx_id == "q-1")
+    h_row = next(t for t in m_dup if t.payee == "Hotel" and t.status == "pending")
+    assert q_row.pending_tx_id == h_row.tx_id
+
+    # P3: intra-source duplicate tx_id in src0 must NOT rewire q-1 to the second p-1 row.
+    m_intra, _ = collapse_cross_source_overlaps([("s0", t1), ("s1", t0)])
+    q_intra = next(t for t in m_intra if t.tx_id == "q-1")
+    h_intra = next(t for t in m_intra if t.payee == "Hotel" and t.status == "pending")
+    assert q_intra.pending_tx_id == h_intra.tx_id
+
+    # P2: inline verdict from later Beancount source propagates when CSV precedes it.
+    v_csv = [Transaction("csv-1", d, "CardA", "ShopX", "x", Decimal("25.00"), "USD", adapter="csv")]
+    v_bean = [
+        Transaction(
+            "b-1",
+            d,
+            "CardA",
+            "ShopX",
+            "x",
+            Decimal("25.00"),
+            "USD",
+            adapter="beancount",
+            verdict="legit",
+        )
+    ]
+    v_merged, _ = collapse_cross_source_overlaps([("csv", v_csv), ("bean", v_bean)])
+    assert v_merged[0].verdict == "legit"
+
+    # P3: whitespace-prefixed & non-HTTP URLs redact credentials in ConfigurationError.
+    for bad_url in (
+        " https://user:secretpass@example.com/simplefin",
+        "ftp://user:secretpass@example.com/export.csv",
+    ):
+        with pytest.raises(ConfigurationError) as exc_info:
+            load_sources([(bad_url, "csv")])
+        assert "secretpass" not in str(exc_info.value)
+    with pytest.raises(ConfigurationError) as exc_ftp:
+        load_sources([("ftp://user:secretpass@example.com/export", "auto")])
+    assert "secretpass" not in str(exc_ftp.value)
+    assert tmp_path.exists()

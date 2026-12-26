@@ -559,12 +559,12 @@ def _collect_cli_sources(args: argparse.Namespace) -> list[tuple[Path | str, str
 
     specs: list[tuple[Path | str, str]] = []
     for raw in pos_targets:
-        item: Path | str = (
-            raw if raw.lower().startswith(("https://", "http://")) else _sanitize_cli_path(raw)
-        )
+        stripped = raw.strip()
+        item: Path | str = stripped if "://" in stripped else _sanitize_cli_path(raw)
         specs.append((item, args.fmt))
     for idx, raw in enumerate(extra_sources):
-        item = raw if raw.lower().startswith(("https://", "http://")) else _sanitize_cli_path(raw)
+        stripped = raw.strip()
+        item = stripped if "://" in stripped else _sanitize_cli_path(raw)
         fmt_val = extra_formats[idx] if extra_formats else args.fmt
         specs.append((item, fmt_val))
     return specs
@@ -582,22 +582,30 @@ def _unique_beancount_targets(source_specs: Sequence[tuple[Path | str, str]]) ->
     return bean_targets
 
 
+def _load_sandbox_result(
+    args: argparse.Namespace,
+    cfg: SpendCombConfig,
+    state_path: Path | None,
+) -> ScanResult:
+    if getattr(args, "targets", ()) or getattr(args, "sources", ()):
+        raise ConfigurationError("--sandbox cannot be combined with targets or --source")
+    if getattr(args, "source_formats", ()):
+        raise ConfigurationError("--source-format cannot be used with --sandbox")
+    if cfg.csv_preset is not None:
+        raise ConfigurationError("--csv-preset cannot be used with --sandbox")
+    if cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-rules cannot be used with --sandbox")
+    txs, store, default_as_of = sandbox_dataset()
+    if state_path is not None:
+        store = StateStore.load(state_path)
+    as_of = _parse_iso_or_today(args.as_of) if args.as_of else default_as_of
+    return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
+
+
 def _load_scan_result(args: argparse.Namespace) -> ScanResult:
     cfg, state_path = _resolve_scan_config(args)
     if args.sandbox:
-        if getattr(args, "targets", ()) or getattr(args, "sources", ()):
-            raise ConfigurationError("--sandbox cannot be combined with targets or --source")
-        if getattr(args, "source_formats", ()):
-            raise ConfigurationError("--source-format cannot be used with --sandbox")
-        if cfg.csv_preset is not None:
-            raise ConfigurationError("--csv-preset cannot be used with --sandbox")
-        if cfg.csv_rules is not None:
-            raise ConfigurationError("--csv-rules cannot be used with --sandbox")
-        txs, store, default_as_of = sandbox_dataset()
-        if state_path is not None:
-            store = StateStore.load(state_path)
-        as_of = _parse_iso_or_today(args.as_of) if args.as_of else default_as_of
-        return run_scan(txs, config=cfg, state=store, as_of_date=as_of)
+        return _load_sandbox_result(args, cfg, state_path)
     source_specs = _collect_cli_sources(args)
     if not source_specs:
         raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")

@@ -54,10 +54,14 @@ def _sniff_json_format(payload: Any) -> str:
 
 def detect_format(target: Path | str) -> str:
     """Infer ledger/export adapter format from URL scheme, extension, or JSON keys."""
-    raw = str(target)
+    raw = str(target).strip()
     if raw.lower().startswith(("https://", "http://")):
         return "simplefin"
-    path = Path(target)
+    if "://" in raw:
+        raise ConfigurationError(
+            f"URL targets are only supported for --format simplefin: {redact_url(raw)}"
+        )
+    path = Path(raw)
     if path.is_dir():
         if (path / "db.sqlite").is_file():
             return "actual"
@@ -187,44 +191,44 @@ def load_transactions_auto(
 
 
 def _source_label(target: Path | str) -> str:
-    raw = str(target)
-    if raw.lower().startswith(("https://", "http://")):
+    raw = str(target).strip()
+    if raw.lower().startswith(("https://", "http://")) or "://" in raw:
         return redact_url(raw)
     return raw
 
 
 def _is_url_source(target: Path | str) -> bool:
-    return str(target).lower().startswith(("https://", "http://"))
+    return str(target).strip().lower().startswith(("https://", "http://"))
 
 
-def load_sources(
+def _resolve_source_specs(
     sources: Sequence[tuple[Path | str, str]],
-    *,
-    config: SpendCombConfig | None = None,
-    csv_warnings_out: list[str] | None = None,
-) -> tuple[list[Transaction], frozenset[str], OverlapReport]:
-    """Load one or more sources, union removed_ids, and collapse cross-source overlaps."""
-    from spendcomb.csv_profiles import check_csv_sign_inversion
-
-    if not sources:
-        raise ConfigurationError("Provide at least one input source")
-    cfg = config or SpendCombConfig()
-    if cfg.csv_preset is not None and cfg.csv_rules is not None:
-        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
-
-    resolved_specs: list[tuple[Path | str, str, str]] = []
+) -> list[tuple[Path | str, str, str]]:
+    resolved: list[tuple[Path | str, str, str]] = []
     for target, raw_fmt in sources:
+        stripped = str(target).strip()
+        is_http = _is_url_source(target)
+        if "://" in stripped and not is_http:
+            raise ConfigurationError(
+                f"URL targets are only supported for --format simplefin: {redact_url(stripped)}"
+            )
+        norm_target: Path | str = stripped if is_http else target
         fmt_lower = raw_fmt.lower()
-        if _is_url_source(target) and fmt_lower not in ("auto", "simplefin"):
+        if is_http and fmt_lower not in ("auto", "simplefin"):
             raise ConfigurationError("URL targets are only supported for --format simplefin")
-        resolved_fmt = detect_format(target) if fmt_lower == "auto" else fmt_lower
-        if _is_url_source(target) and resolved_fmt != "simplefin":
+        resolved_fmt = detect_format(norm_target) if fmt_lower == "auto" else fmt_lower
+        if is_http and resolved_fmt != "simplefin":
             raise ConfigurationError("URL targets are only supported for --format simplefin")
-        resolved_specs.append((target, resolved_fmt, _source_label(target)))
+        resolved.append((norm_target, resolved_fmt, _source_label(norm_target)))
+    return resolved
 
-    csv_count = sum(1 for _, resolved_fmt, _ in resolved_specs if resolved_fmt == "csv")
-    if csv_count == 0 and (cfg.csv_preset is not None or cfg.csv_rules is not None):
-        _validate_csv_options(resolved_specs[0][1], cfg)
+
+def _load_source_batches(
+    resolved_specs: Sequence[tuple[Path | str, str, str]],
+    cfg: SpendCombConfig,
+    csv_warnings_out: list[str] | None,
+) -> tuple[list[tuple[str, Sequence[Transaction]]], frozenset[str]]:
+    from spendcomb.csv_profiles import check_csv_sign_inversion
 
     non_csv_cfg = (
         replace(cfg, csv_preset=None, csv_rules=None)
@@ -242,7 +246,26 @@ def load_sources(
                 csv_warnings_out.append(warning)
         batches.append((label, txs))
         all_removed.update(removed)
-    merged_removed = frozenset(all_removed)
+    return batches, frozenset(all_removed)
+
+
+def load_sources(
+    sources: Sequence[tuple[Path | str, str]],
+    *,
+    config: SpendCombConfig | None = None,
+    csv_warnings_out: list[str] | None = None,
+) -> tuple[list[Transaction], frozenset[str], OverlapReport]:
+    """Load one or more sources, union removed_ids, and collapse cross-source overlaps."""
+    if not sources:
+        raise ConfigurationError("Provide at least one input source")
+    cfg = config or SpendCombConfig()
+    if cfg.csv_preset is not None and cfg.csv_rules is not None:
+        raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
+    resolved_specs = _resolve_source_specs(sources)
+    csv_count = sum(1 for _, resolved_fmt, _ in resolved_specs if resolved_fmt == "csv")
+    if csv_count == 0 and (cfg.csv_preset is not None or cfg.csv_rules is not None):
+        _validate_csv_options(resolved_specs[0][1], cfg)
+    batches, merged_removed = _load_source_batches(resolved_specs, cfg, csv_warnings_out)
     merged_txs, overlap_report = collapse_cross_source_overlaps(
         batches,
         removed_ids=merged_removed,
