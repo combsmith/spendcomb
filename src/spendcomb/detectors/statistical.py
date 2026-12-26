@@ -38,7 +38,7 @@ def _evaluate_merchant_mad_outliers(
     epsilon: Decimal,
     min_history: int,
 ) -> list[Finding]:
-    tx_list.sort(key=lambda t: (t.posted_date, t.tx_id))
+    tx_list.sort(key=lambda t: t.posted_date)  # stable: ties keep ledger order, not ID order
     history: list[Decimal] = []
     findings: list[Finding] = []
     for tx in tx_list:
@@ -139,7 +139,7 @@ def detect_duplicate_charges(
 
     findings: list[Finding] = []
     for (account, currency, mkey, amount), tx_list in sorted(by_key.items()):
-        tx_list.sort(key=lambda t: (t.posted_date, t.tx_id))
+        tx_list.sort(key=lambda t: t.posted_date)  # stable: ties keep ledger order, not ID order
         for prev, curr in zip(tx_list, tx_list[1:], strict=False):
             gap = _duplicate_gap_days(
                 prev,
@@ -219,7 +219,7 @@ def _evaluate_account_dormancy(
     is_configured_dormant: bool,
     dormant_days: int,
 ) -> list[Finding]:
-    tx_list.sort(key=lambda t: (t.posted_date, t.tx_id))
+    tx_list.sort(key=lambda t: t.posted_date)  # stable: ties keep ledger order, not ID order
     last_date: datetime.date | None = None
     findings: list[Finding] = []
     for tx in tx_list:
