@@ -18,12 +18,12 @@ import yaml
 from spendcomb import __version__
 from spendcomb._safe_io import reject_symlink_ancestors
 from spendcomb.adapters import (
-    BeancountAdapter,
     detect_format,
     load_simplefin_transactions,
     load_transactions_auto,
     load_transactions_bundle,
 )
+from spendcomb.beancount_mutations import persist_refund_mutation, persist_verdict_mutation
 from spendcomb.config import SpendCombConfig, load_config
 from spendcomb.csv_profiles import check_csv_sign_inversion
 from spendcomb.engine import run_scan
@@ -196,13 +196,17 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("weekly", "biweekly", "monthly", "quarterly", "semiannual", "annual"),
     )
     rset.add_argument("--state", type=Path, default=Path("state.yaml"))
-    rset.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
+    rset.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
+    rset.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
+    rset.add_argument("--write", action="store_true", help="Required to mutate state.")
 
     rclear = refund_sub.add_parser("clear", help="Mark an expected refund as cleared.")
     rclear.add_argument("slug")
     rclear.add_argument("--cleared-at", default=None)
     rclear.add_argument("--state", type=Path, default=Path("state.yaml"))
-    rclear.add_argument("--write", action="store_true", help="Required to mutate state.yaml.")
+    rclear.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
+    rclear.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
+    rclear.add_argument("--write", action="store_true", help="Required to mutate state.")
     return parser
 
 
@@ -566,49 +570,46 @@ def _handle_verdict(args: argparse.Namespace) -> int:
             raise ConfigurationError(
                 f"--csv-preset/--csv-rules are only valid for CSV targets, got {target_fmt!r}"
             )
-    store = StateStore.load(state_path)
     reviewed_at = _parse_iso_or_today(args.reviewed_at)
     canceled_at = _parse_optional_iso(args.canceled_at) or reviewed_at
     fp = args.fingerprint or tx_fingerprint("unknown", "USD", reviewed_at, Decimal("0"), args.tx_id)
     slug = args.subscription_slug
-    if args.verdict == "cancel" and slug is not None:
+
+    def _ensure_cb(target_store: StateStore, s: str, eff_canceled: datetime.date) -> None:
         _ensure_canceled_rule(
-            store,
+            target_store,
             args,
-            slug=slug,
-            canceled_at=canceled_at,
+            slug=s,
+            canceled_at=eff_canceled,
             safe_target=safe_target,
             cfg=cfg,
         )
-    rec = store.record_verdict(
+
+    res = persist_verdict_mutation(
         tx_id=args.tx_id,
-        fingerprint=fp,
         verdict=cast(VerdictType, args.verdict),
         reviewed_at=reviewed_at,
+        canceled_at=canceled_at if args.verdict == "cancel" else None,
+        fingerprint=fp,
         merchant_key=args.merchant_key,
         subscription_slug=slug,
-        canceled_at=canceled_at if args.verdict == "cancel" else None,
         note=args.note,
+        state_path=state_path,
+        cfg=cfg,
+        target_path=safe_target,
+        fmt=args.fmt,
+        write_beancount=safe_target is not None,
+        resolve_from_ledger=False,
+        ensure_new_rule=_ensure_cb if (args.verdict == "cancel" and slug is not None) else None,
     )
-    # Stage and fsync state.yaml before mutating the Beancount ledger so an
-    # unwritable state directory cannot leave the ledger updated without state.
-    with store.staged_save(state_path) as commit_state:
-        bean_note = ""
-        if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
-            annotated = BeancountAdapter(
-                safe_target,
-                flag_transactions=cfg.flag_transactions,
-                account_aliases=cfg.account_aliases,
-                merchant_aliases=cfg.merchant_aliases,
-            ).apply_verdict(rec, write=True)
-            bean_note = (
-                " (beancount updated)"
-                if annotated
-                else " (beancount unchanged; stored in state.yaml only)"
-            )
-        commit_state()
+    bean_note = ""
+    if safe_target is not None and safe_target.suffix.lower() in (".bean", ".beancount"):
+        if res.beancount_updated or res.subs_bean_updated:
+            bean_note = " (beancount updated)"
+        else:
+            bean_note = " (beancount unchanged; stored in state.yaml only)"
     sys.stdout.write(
-        f"Recorded verdict {args.verdict} for {args.tx_id} in {args.state}{bean_note}.\n"
+        f"Recorded verdict {args.verdict} for {res.tx_id} in {args.state}{bean_note}.\n"
     )
     return 0
 
@@ -620,36 +621,48 @@ def _handle_refund(args: argparse.Namespace) -> int:
         )
         return 1
     state_path = _sanitize_cli_path(args.state)
-    store = StateStore.load(state_path)
+    safe_target = (
+        _sanitize_cli_path(args.target) if getattr(args, "target", None) is not None else None
+    )
+    cfg_arg = getattr(args, "config", None)
+    cfg = load_config(_sanitize_cli_path(cfg_arg) if cfg_arg is not None else None)
     if args.refund_cmd == "set":
         expected = _parse_positive_finite_decimal(args.expected_amount, "--expected-amount")
         due_by = datetime.date.fromisoformat(validate_iso_date(args.due_by))
-        if args.slug not in store.subscriptions:
-            store.subscriptions[args.slug] = SubscriptionRule(
-                slug=args.slug,
-                merchant_match=args.merchant_match or args.slug,
-                account=args.account,
-                currency=args.currency.upper(),
-                cadence=cast(CadenceType, args.cadence),
-                expected_amount=expected,
-                status="cancel_pending",
-            )
-        updated = store.set_refund(
-            args.slug,
+        res = persist_refund_mutation(
+            action="set",
+            slug=args.slug,
+            state_path=state_path,
+            cfg=cfg,
+            target_path=safe_target,
+            write_beancount=safe_target is not None,
             expected_refund=expected,
             refund_due_by=due_by,
             requested_at=_parse_optional_iso(args.requested_at),
+            account=args.account,
+            currency=args.currency,
+            cadence=cast(CadenceType, args.cadence),
+            merchant_match=args.merchant_match,
+            merchant_match_explicit=args.merchant_match is not None,
         )
-        if args.merchant_match:
-            store.subscriptions[args.slug] = replace(updated, merchant_match=args.merchant_match)
-        store.save(state_path)
-        sys.stdout.write(f"Set expected refund {expected} due {due_by} for {args.slug}.\n")
+        sys.stdout.write(
+            f"Set expected refund {expected} due {due_by} for {args.slug} ({res.destination}).\n"
+        )
         return 0
 
     cleared_at = _parse_iso_or_today(args.cleared_at)
-    store.clear_refund(args.slug, cleared_at=cleared_at)
-    store.save(state_path)
-    sys.stdout.write(f"Cleared expected refund for {args.slug} as of {cleared_at}.\n")
+    res = persist_refund_mutation(
+        action="clear",
+        slug=args.slug,
+        state_path=state_path,
+        cfg=cfg,
+        target_path=safe_target,
+        write_beancount=safe_target is not None,
+        cleared_at=cleared_at,
+    )
+    sys.stdout.write(
+        f"Cleared expected refund for {args.slug} as of {cleared_at} ({res.destination}).\n"
+    )
     return 0
 
 
