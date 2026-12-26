@@ -17,6 +17,7 @@ from spendcomb.csv_profiles import (
     BUILTIN_CSV_PRESETS,
     CsvProfile,
     check_csv_sign_inversion,
+    detect_csv_preset,
     parse_csv_profile,
     resolve_csv_profile,
 )
@@ -429,6 +430,15 @@ def test_pr65_review_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[s
     )
     with pytest.raises(ConfigurationError, match=r"25 non-empty rows"):
         load_csv_transactions(ing_25, profile=BUILTIN_CSV_PRESETS["ing-de"], preset_name="ing-de")
+
+    # Auto-detect bounds by CSV records, not physical lines (quoted multiline preamble)
+    ing_ml = tmp_path / "ing-multiline.csv"
+    ing_ml.write_bytes(
+        ("\n".join([f"Meta {i}" for i in range(23)] + ['"Meta a', 'b"'] + ing_hdr) + "\n").encode(
+            "latin-1"
+        )
+    )
+    assert detect_csv_preset(ing_ml.read_bytes())[0] == "ing-de"
 
     # P2 #3: empty --csv-preset "" fails closed (exit 1) on sandbox, URL, and CSV
     assert main(["scan", "--sandbox", "--csv-preset", ""]) == 1

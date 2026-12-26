@@ -547,13 +547,22 @@ def _bounded_sample_bytes(raw_bytes: bytes, encoding: str, delimiter: str = ",")
     kept: list[bytes] = []
     non_empty = 0
     ignorable = delimiter.encode("ascii", "ignore") + b" \t\r\n\x0b\x0c"
+    in_quote = False  # inside a quoted field: physical lines continue one CSV record
+    record_has_content = False
     for match in _RAW_LINE_RE.finditer(raw_bytes):
         line = match.group(0)
         kept.append(line)
         if line.translate(None, ignorable):
+            record_has_content = True
+        if line.count(b'"') % 2:
+            in_quote = not in_quote
+        if in_quote:
+            continue
+        if record_has_content:
             non_empty += 1
             if non_empty >= MAX_PREAMBLE_ROWS:
                 break
+        record_has_content = False
     return b"".join(kept)
 
 
