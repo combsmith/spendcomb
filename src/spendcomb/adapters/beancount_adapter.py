@@ -44,6 +44,7 @@ _PAYMENT_PREFIXES = ("Assets:", "Liabilities:")
 _VALID_VERDICTS = frozenset({"legit", "cancel", "fraud", "ignore"})
 _META_KEY_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\s|$)")
+_MISSING_INCLUDE_RE = re.compile(r'^File glob "([^"]+)" does not match any files$')
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 
@@ -150,7 +151,26 @@ def _read_utf8_strict(path: Path) -> str:
         raise ConfigurationError(f"Non-UTF-8 bytes in Beancount file {path.name}") from exc
 
 
-def _load_beancount_uncached(main_path: Path) -> tuple[list[Any], list[Any], dict[str, Any]]:
+def _is_allowed_missing_include(err: Any, main_path: Path, allowed: set[Path]) -> bool:
+    if not allowed:
+        return False
+    msg = str(getattr(err, "message", ""))
+    match = _MISSING_INCLUDE_RE.fullmatch(msg)
+    if match is None:
+        return False
+    raw_pat = match.group(1)
+    candidate = Path(raw_pat)
+    if not candidate.is_absolute():
+        candidate = main_path.resolve().parent / candidate
+    resolved = candidate.resolve()
+    return resolved in allowed and not os.path.lexists(candidate)
+
+
+def _load_beancount_uncached(
+    main_path: Path,
+    *,
+    allow_missing_includes: Sequence[Path] = (),
+) -> tuple[list[Any], list[Any], dict[str, Any]]:
     """Bypass Beancount's 1-second mtime pickle cache via internal _load."""
     bc_loader, _ = _import_beancount()
     _read_utf8_strict(main_path)
@@ -163,11 +183,15 @@ def _load_beancount_uncached(main_path: Path) -> tuple[list[Any], list[Any], dic
             inc_path = main_path.resolve().parent / inc_path
         if inc_path.is_file():
             _read_utf8_strict(inc_path)
-    err_list = list(errors)
-    for err in err_list:
+    allowed = {p.resolve() for p in allow_missing_includes}
+    err_list: list[Any] = []
+    for err in errors:
         if type(err).__name__ == "LoadError":
+            if _is_allowed_missing_include(err, main_path, allowed):
+                continue
             msg = str(getattr(err, "message", err))
             raise ConfigurationError(f"Beancount load error: {msg}")
+        err_list.append(err)
     return list(entries), err_list, opts
 
 
@@ -878,7 +902,10 @@ class BeancountAdapter:
             lines.append(f'  annualized_run_rate: "{item.annualized_run_rate} {cur}"\n')
         content = "".join(lines)
         with _ledger_lock(self.ledger_root):
-            pre_entries, pre_errors, pre_options = _load_beancount_uncached(self.main_bean)
+            pre_entries, pre_errors, pre_options = _load_beancount_uncached(
+                self.main_bean,
+                allow_missing_includes=(target,),
+            )
             self._commit_bean_edits(
                 [(target, content)],
                 pre_entries=pre_entries,

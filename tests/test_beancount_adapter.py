@@ -855,3 +855,27 @@ def test_pr67_review_regressions(tmp_path: Path) -> None:
 
     assert _split_lf_keepends("a\u0085b\x0cc\nd\n") == ["a\u0085b\x0cc\n", "d\n"]
     assert _split_lf_keepends("") == []
+
+    # Codex PRRT_kwDOWfeIgs7JAXKI: create missing subscriptions.bean already included by main.bean
+    init_dir = tmp_path / "init_subs"
+    init_dir.mkdir()
+    init_main = init_dir / "main.bean"
+    init_subs = init_dir / "subscriptions.bean"
+    init_main.write_text(
+        'option "operating_currency" "USD"\ninclude "subscriptions.bean"\n',
+        encoding="utf-8",
+    )
+    init_adapter = BeancountAdapter(init_main, ledger_root=init_dir)
+    created = init_adapter.write_subscriptions_bean([])
+    assert created == init_subs.resolve() and init_subs.exists()
+    # Unrelated missing include still fails closed
+    init_main.write_text(
+        'option "operating_currency" "USD"\n'
+        'include "subscriptions.bean"\n'
+        'include "other_missing.bean"\n',
+        encoding="utf-8",
+    )
+    init_subs.unlink()
+    with pytest.raises(ConfigurationError, match="other_missing"):
+        init_adapter.write_subscriptions_bean([])
+    assert not init_subs.exists()
