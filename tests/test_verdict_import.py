@@ -1042,6 +1042,245 @@ def test_beancount_import_two_loads_parity_remap_multiline_and_rollback(
     )
 
 
+def test_pr100_adversarial_regressions(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    pytest.importorskip("beancount")
+    from spendcomb.adapters import beancount_adapter as ba
+
+    # 1. P1: --allow-stale --write with stale row colliding on live tx_id leaves .bean untouched.
+    stale_dir = tmp_path / "stale_bean"
+    stale_dir.mkdir()
+    s_main = stale_dir / "main.bean"
+    s_src = (
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Misc USD\n"
+        '2026-10-01 * "RealShop" "Coffee"\n'
+        '  spendcomb_id: "REUSED-1"\n'
+        "  Expenses:Misc  5.00 USD\n"
+        "  Liabilities:CardA  -5.00 USD\n"
+    )
+    s_main.write_text(s_src, encoding="utf-8")
+    stale_patch = _write_patch(
+        tmp_path / "stale_p.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "REUSED-1",
+                    "fingerprint": _fp("2025-01-01", "oldshop", "99.00"),
+                    "verdict": "fraud",
+                    "reviewed_at": "2026-10-10",
+                }
+            ],
+        },
+    )
+    s_state = tmp_path / "stale_state.yaml"
+    rc_s = cli.main(
+        [
+            "verdict",
+            "import",
+            str(stale_patch),
+            "--target",
+            str(s_main),
+            "--state",
+            str(s_state),
+            "--allow-stale",
+            "--write",
+        ]
+    )
+    assert rc_s == 0
+    assert s_main.read_text(encoding="utf-8") == s_src
+    assert StateStore.load(s_state).verdicts["REUSED-1"].verdict == "fraud"
+
+    # 2. P2: Standalone refund append when --target is subscriptions.bean itself succeeds.
+    self_dir = tmp_path / "self_subs"
+    self_dir.mkdir()
+    self_subs = self_dir / "subscriptions.bean"
+    self_subs.write_text(
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Misc USD\n"
+        '2026-10-01 * "SoloClub" "Charge"\n'
+        '  spendcomb_id: "SOLO-1"\n'
+        "  Expenses:Misc  18.00 USD\n"
+        "  Liabilities:CardA  -18.00 USD\n",
+        encoding="utf-8",
+    )
+    solo_patch = _write_patch(
+        tmp_path / "solo.yaml",
+        {
+            "schema_version": 1,
+            "refunds": [
+                {
+                    "tx_id": "SOLO-1",
+                    "fingerprint": _fp("2026-10-01", "soloclub", "18.00"),
+                    "subscription_slug": "soloclub",
+                    "expected_refund": "18.00",
+                    "refund_due_by": "2026-10-20",
+                }
+            ],
+        },
+    )
+    rc_solo = cli.main(
+        [
+            "verdict",
+            "import",
+            str(solo_patch),
+            "--target",
+            str(self_subs),
+            "--state",
+            str(tmp_path / "solo_state.yaml"),
+            "--write",
+        ]
+    )
+    assert rc_solo == 0
+    assert 'custom "spendcomb-subscription" "soloclub"' in self_subs.read_text(encoding="utf-8")
+
+    # 3. P2: Asymmetric dual-file refund writes refund_requested_at from state.canceled_at
+    #    and clears refund_cleared_at in state.yaml even when bean already matches amount/due_by.
+    asym_dir = tmp_path / "asym"
+    asym_dir.mkdir()
+    a_main = asym_dir / "main.bean"
+    a_subs = asym_dir / "subscriptions.bean"
+    a_state = tmp_path / "asym_state.yaml"
+    a_subs.write_text(
+        '2026-09-01 custom "spendcomb-subscription" "asym" 20.00 USD\n'
+        '  account: "Liabilities:CardA"\n'
+        '  cadence: "monthly"\n'
+        '  merchant_match: "^asym$"\n'
+        '  status: "canceled"\n'
+        "  expected_refund: 20.00 USD\n"
+        "  refund_due_by: 2026-10-25\n",
+        encoding="utf-8",
+    )
+    a_main.write_text(
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Misc USD\n"
+        'include "subscriptions.bean"\n'
+        '2026-10-01 * "Asym" "Charge"\n'
+        '  spendcomb_id: "ASYM-1"\n'
+        "  Expenses:Misc  20.00 USD\n"
+        "  Liabilities:CardA  -20.00 USD\n",
+        encoding="utf-8",
+    )
+    StateStore(
+        subscriptions={
+            "asym": SubscriptionRule(
+                slug="asym",
+                merchant_match="^asym$",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("20.00"),
+                status="canceled",
+                canceled_at=datetime.date(2026, 10, 5),
+                expected_refund=Decimal("20.00"),
+                refund_due_by=datetime.date(2026, 10, 25),
+                refund_cleared_at=datetime.date(2026, 10, 12),
+            )
+        }
+    ).save(a_state)
+    asym_patch = _write_patch(
+        tmp_path / "asym.yaml",
+        {
+            "schema_version": 1,
+            "refunds": [
+                {
+                    "tx_id": "ASYM-1",
+                    "fingerprint": _fp("2026-10-01", "asym", "20.00"),
+                    "subscription_slug": "asym",
+                    "expected_refund": "20.00",
+                    "refund_due_by": "2026-10-25",
+                }
+            ],
+        },
+    )
+    rc_asym = cli.main(
+        [
+            "verdict",
+            "import",
+            str(asym_patch),
+            "--target",
+            str(a_main),
+            "--state",
+            str(a_state),
+            "--write",
+        ]
+    )
+    asym_out = capsys.readouterr().out
+    assert rc_asym == 0
+    assert "(changed)" in asym_out
+    assert "refund_requested_at: 2026-10-05" in a_subs.read_text(encoding="utf-8")
+    assert StateStore.load(a_state).subscriptions["asym"].refund_cleared_at is None
+
+    # 4. P2: Duplicate explicit spendcomb_id across two directives annotates exact matched one.
+    dup_dir = tmp_path / "dup_id"
+    dup_dir.mkdir()
+    d_main = dup_dir / "main.bean"
+    d_main.write_text(
+        'option "operating_currency" "USD"\n'
+        "2020-01-01 open Liabilities:CardA USD\n"
+        "2020-01-01 open Expenses:Misc USD\n"
+        '2026-10-01 * "FirstShop" "One"\n'
+        '  spendcomb_id: "DUP-1"\n'
+        "  Expenses:Misc  10.00 USD\n"
+        "  Liabilities:CardA  -10.00 USD\n"
+        '2026-10-02 * "SecondShop" "Two"\n'
+        '  spendcomb_id: "DUP-1"\n'
+        "  Expenses:Misc  22.00 USD\n"
+        "  Liabilities:CardA  -22.00 USD\n",
+        encoding="utf-8",
+    )
+    dup_patch = _write_patch(
+        tmp_path / "dup_id.yaml",
+        {
+            "schema_version": 1,
+            "verdicts": [
+                {
+                    "tx_id": "DUP-1",
+                    "fingerprint": _fp("2026-10-02", "secondshop", "22.00"),
+                    "verdict": "legit",
+                    "reviewed_at": "2026-10-10",
+                }
+            ],
+        },
+    )
+    rc_dup = cli.main(
+        [
+            "verdict",
+            "import",
+            str(dup_patch),
+            "--target",
+            str(d_main),
+            "--state",
+            str(tmp_path / "dup_state.yaml"),
+            "--write",
+        ]
+    )
+    assert rc_dup == 0
+    d_txs = {t.payee: t for t in ba.load_beancount_transactions(d_main)}
+    assert d_txs["FirstShop"].verdict is None
+    assert d_txs["SecondShop"].verdict == "legit"
+
+    # 5. P3: --csv-preset rejected for Beancount-only verdict import.
+    rc_csv_opt = cli.main(
+        [
+            "verdict",
+            "import",
+            str(dup_patch),
+            "--target",
+            str(d_main),
+            "--csv-preset",
+            "chase",
+            "--state",
+            str(tmp_path / "csv_opt_state.yaml"),
+        ]
+    )
+    assert rc_csv_opt == 1
+    assert "--csv-preset" in capsys.readouterr().err
+
+
 def test_validation_rejects_bad_limits_and_duplicates(tmp_path: Path) -> None:
     # Oversize file
     huge = tmp_path / "huge.yaml"

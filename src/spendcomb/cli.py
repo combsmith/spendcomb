@@ -1193,6 +1193,24 @@ def _ensure_canceled_rule(
     )
 
 
+def _format_ledger_summary_part(res: PatchImportResult) -> str | None:
+    bean_parts: list[str] = []
+    if res.bean_annotated:
+        verb = "annotated" if res.written else "would annotate"
+        bean_parts.append(f"{verb} {res.bean_annotated} transaction(s)")
+    if res.subs_bean_edits:
+        verb = "edited" if res.written else "would edit"
+        bean_parts.append(f"{verb} {res.subs_bean_edits} subscriptions.bean rule(s)")
+    if res.subs_bean_appends:
+        verb = "appended" if res.written else "would append"
+        bean_parts.append(f"{verb} {res.subs_bean_appends} subscriptions.bean rule(s)")
+    if res.bean_skipped_multiline:
+        bean_parts.append(f"{res.bean_skipped_multiline} skipped (multiline header)")
+    if res.remapped_verdict_ids:
+        bean_parts.append(f"{res.remapped_verdict_ids} verdict ID(s) remapped")
+    return ("  ledger: " + ", ".join(bean_parts)) if bean_parts else None
+
+
 def _format_verdict_import_summary(res: PatchImportResult) -> str:
     header = (
         f"Applied verdict patch ({len(res.verdict_summaries)} verdict(s), "
@@ -1231,22 +1249,9 @@ def _format_verdict_import_summary(res: PatchImportResult) -> str:
             f"  - refund {terminal_safe_text(item.identifier)} -> "
             f"{terminal_safe_text(item.detail)} ({item.status}){stale_tag}"
         )
-    bean_parts: list[str] = []
-    if res.bean_annotated:
-        verb = "annotated" if res.written else "would annotate"
-        bean_parts.append(f"{verb} {res.bean_annotated} transaction(s)")
-    if res.subs_bean_edits:
-        verb = "edited" if res.written else "would edit"
-        bean_parts.append(f"{verb} {res.subs_bean_edits} subscriptions.bean rule(s)")
-    if res.subs_bean_appends:
-        verb = "appended" if res.written else "would append"
-        bean_parts.append(f"{verb} {res.subs_bean_appends} subscriptions.bean rule(s)")
-    if res.bean_skipped_multiline:
-        bean_parts.append(f"{res.bean_skipped_multiline} skipped (multiline header)")
-    if res.remapped_verdict_ids:
-        bean_parts.append(f"{res.remapped_verdict_ids} verdict ID(s) remapped")
-    if bean_parts:
-        lines.append("  ledger: " + ", ".join(bean_parts))
+    ledger_line = _format_ledger_summary_part(res)
+    if ledger_line is not None:
+        lines.append(ledger_line)
     return "\n".join(lines) + "\n"
 
 
@@ -1384,7 +1389,11 @@ def _handle_verdict_import(args: argparse.Namespace) -> int:
         )
     patch = parse_verdict_patch(patch_path)
     if bean_target is not None:
+        from spendcomb.adapters import _validate_csv_options
+
         extra_specs = source_specs[1:]
+        if not extra_specs:
+            _validate_csv_options("beancount", cfg)
         extra_batches, extra_removed = _load_extra_source_batches(extra_specs, cfg)
         res = apply_beancount_verdict_patch(
             patch,

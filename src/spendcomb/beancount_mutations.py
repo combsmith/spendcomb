@@ -1186,7 +1186,7 @@ def _apply_patch_cancel_rule(
     return slug, True
 
 
-def _apply_patch_verdict_row(
+def _apply_patch_verdict_row_with_slug(
     row: VerdictPatchRow,
     match: MatchedTransaction | None,
     *,
@@ -1196,7 +1196,7 @@ def _apply_patch_verdict_row(
     seen_resolved_tx_ids: set[str],
     default_reviewed_at: datetime.date,
     account_aliases: Mapping[str, str] | None,
-) -> PatchRowSummary:
+) -> tuple[PatchRowSummary, str | None]:
     eff_tx_id = match.tx.tx_id if match is not None else row.tx_id
     if eff_tx_id in seen_resolved_tx_ids:
         raise ConfigurationError(f"resolves to duplicate transaction tx_id {eff_tx_id!r}")
@@ -1207,10 +1207,11 @@ def _apply_patch_verdict_row(
     eff_canceled = row.canceled_at or eff_reviewed
 
     existing_verdict = working.verdicts.get(eff_tx_id)
+    resolved_slug: str | None = None
     state_slug_arg: str | None = None
     rule_changed = False
     if row.verdict == "cancel":
-        slug = _resolve_cancel_slug(
+        resolved_slug = _resolve_cancel_slug(
             row,
             match,
             working=working,
@@ -1218,11 +1219,11 @@ def _apply_patch_verdict_row(
             reserved_slugs=reserved_slugs,
             account_aliases=account_aliases,
         )
-        if slug is not None:
+        if resolved_slug is not None:
             state_slug_arg, rule_changed = _apply_patch_cancel_rule(
                 row,
                 match,
-                slug=slug,
+                slug=resolved_slug,
                 eff_canceled=eff_canceled,
                 working=working,
                 bean_rules=bean_rules,
@@ -1259,13 +1260,40 @@ def _apply_patch_verdict_row(
         if (match is not None and eff_tx_id != row.tx_id)
         else eff_tx_id
     )
-    return PatchRowSummary(
-        kind="verdict",
-        identifier=display_id,
-        detail=row.verdict,
-        status=status,
-        stale=match is None,
+    return (
+        PatchRowSummary(
+            kind="verdict",
+            identifier=display_id,
+            detail=row.verdict,
+            status=status,
+            stale=match is None,
+        ),
+        resolved_slug,
     )
+
+
+def _apply_patch_verdict_row(
+    row: VerdictPatchRow,
+    match: MatchedTransaction | None,
+    *,
+    working: StateStore,
+    bean_rules: Mapping[str, SubscriptionRule],
+    reserved_slugs: set[str],
+    seen_resolved_tx_ids: set[str],
+    default_reviewed_at: datetime.date,
+    account_aliases: Mapping[str, str] | None,
+) -> PatchRowSummary:
+    summary, _ = _apply_patch_verdict_row_with_slug(
+        row,
+        match,
+        working=working,
+        bean_rules=bean_rules,
+        reserved_slugs=reserved_slugs,
+        seen_resolved_tx_ids=seen_resolved_tx_ids,
+        default_reviewed_at=default_reviewed_at,
+        account_aliases=account_aliases,
+    )
+    return summary
 
 
 def _classify_existing_refund(target_rule: SubscriptionRule, row: RefundPatchRow) -> str:
@@ -1508,6 +1536,8 @@ def _plan_bean_verdict_and_refund_ops(
 ) -> tuple[
     StateStore,
     list[VerdictRecord],
+    dict[str, tuple[str, int]],
+    int,
     list[_SubsBeanOp],
     tuple[PatchRowSummary, ...],
     tuple[PatchRowSummary, ...],
@@ -1519,7 +1549,9 @@ def _plan_bean_verdict_and_refund_ops(
     errors: list[str] = []
     verdict_summaries: list[PatchRowSummary] = []
     refund_summaries: list[PatchRowSummary] = []
-    new_verdicts: list[VerdictRecord] = []
+    matched_verdicts: list[VerdictRecord] = []
+    targets_by_tx_id: dict[str, tuple[str, int]] = {}
+    stale_skipped = 0
     subs_ops: list[_SubsBeanOp] = []
 
     for idx, (vrow, vmatch) in enumerate(zip(patch.verdicts, matched.verdict_matches, strict=True)):
@@ -1535,7 +1567,15 @@ def _plan_bean_verdict_and_refund_ops(
                 account_aliases=account_aliases,
             )
             verdict_summaries.append(vsum)
-            new_verdicts.append(rec)
+            if vmatch is not None:
+                matched_verdicts.append(rec)
+                refs = dict(vmatch.tx.external_refs)
+                rel_file = refs.get("source_file", "")
+                lineno = int(refs.get("source_line", "0"))
+                if rel_file and lineno > 0:
+                    targets_by_tx_id[rec.tx_id] = (rel_file, lineno)
+            else:
+                stale_skipped += 1
             if op is not None:
                 subs_ops.append(op)
         except ConfigurationError as exc:
@@ -1561,7 +1601,15 @@ def _plan_bean_verdict_and_refund_ops(
 
     if errors:
         raise ConfigurationError("Verdict import rejected:\n- " + "\n- ".join(errors))
-    return working, new_verdicts, subs_ops, tuple(verdict_summaries), tuple(refund_summaries)
+    return (
+        working,
+        matched_verdicts,
+        targets_by_tx_id,
+        stale_skipped,
+        subs_ops,
+        tuple(verdict_summaries),
+        tuple(refund_summaries),
+    )
 
 
 def _plan_single_bean_verdict(
@@ -1575,9 +1623,7 @@ def _plan_single_bean_verdict(
     default_reviewed_at: datetime.date,
     account_aliases: Mapping[str, str] | None,
 ) -> tuple[PatchRowSummary, VerdictRecord, _SubsBeanOp | None]:
-    before_subs = dict(working.subscriptions)
-    before_bean = dict(bean_eff)
-    vsum = _apply_patch_verdict_row(
+    vsum, resolved_slug = _apply_patch_verdict_row_with_slug(
         row,
         match,
         working=working,
@@ -1590,26 +1636,45 @@ def _plan_single_bean_verdict(
     eff_tx_id = match.tx.tx_id if match is not None else row.tx_id
     rec = working.verdicts[eff_tx_id]
     op: _SubsBeanOp | None = None
-    if row.verdict == "cancel":
-        slug = _resolve_cancel_slug(
-            row,
-            match,
-            working=StateStore(subscriptions=before_subs),
-            bean_rules=before_bean,
-            reserved_slugs=set(reserved_slugs),
-            account_aliases=account_aliases,
-        )
-        if slug is not None and slug in bean_eff:
-            eff_canceled = row.canceled_at or row.reviewed_at or default_reviewed_at
-            cur = bean_eff[slug]
-            bean_eff[slug] = replace(cur, status="canceled", canceled_at=eff_canceled)
-            if cur.status != "canceled" or cur.canceled_at != eff_canceled:
-                op = _SubsBeanOp(
-                    kind="edit",
-                    slug=slug,
-                    set_fields={"status": "canceled", "canceled_at": eff_canceled},
-                )
+    if row.verdict == "cancel" and resolved_slug is not None and resolved_slug in bean_eff:
+        eff_canceled = row.canceled_at or row.reviewed_at or default_reviewed_at
+        cur = bean_eff[resolved_slug]
+        bean_eff[resolved_slug] = replace(cur, status="canceled", canceled_at=eff_canceled)
+        if cur.status != "canceled" or cur.canceled_at != eff_canceled:
+            op = _SubsBeanOp(
+                kind="edit",
+                slug=resolved_slug,
+                set_fields={"status": "canceled", "canceled_at": eff_canceled},
+            )
     return vsum, rec, op
+
+
+def _merge_bean_and_state_rule(
+    bean_rule: SubscriptionRule,
+    state_rule: SubscriptionRule | None,
+) -> SubscriptionRule:
+    if state_rule is None:
+        return bean_rule
+    return replace(
+        bean_rule,
+        canceled_at=bean_rule.canceled_at or state_rule.canceled_at,
+        expected_refund=bean_rule.expected_refund
+        if bean_rule.expected_refund is not None
+        else state_rule.expected_refund,
+        refund_due_by=bean_rule.refund_due_by or state_rule.refund_due_by,
+        refund_cleared_at=bean_rule.refund_cleared_at or state_rule.refund_cleared_at,
+        refund_requested_at=bean_rule.refund_requested_at or state_rule.refund_requested_at,
+    )
+
+
+def _combine_refund_status(bean_status: str, state_status: str | None) -> str:
+    if state_status is None:
+        return bean_status
+    if "changed" in (bean_status, state_status):
+        return "changed"
+    if "new" in (bean_status, state_status):
+        return "new"
+    return "unchanged"
 
 
 def _plan_single_bean_refund(
@@ -1636,10 +1701,14 @@ def _plan_single_bean_refund(
             row_currency=row.currency,
             account_aliases=account_aliases,
         )
-        status = _classify_existing_refund(existing_bean, row)
+        merged_rule = _merge_bean_and_state_rule(existing_bean, existing_state)
+        bean_status = _classify_existing_refund(existing_bean, row)
+        state_status = (
+            _classify_existing_refund(existing_state, row) if existing_state is not None else None
+        )
         set_fields, clear_fields, eff_req = _build_refund_bean_fields(
             action="set",
-            merged_rule=existing_bean,
+            merged_rule=merged_rule,
             expected_refund=row.expected_refund,
             refund_due_by=row.refund_due_by,
             requested_at=None,
@@ -1654,8 +1723,15 @@ def _plan_single_bean_refund(
                 refund_due_by=row.refund_due_by,
                 requested_at=eff_req,
             )
+        needs_bean_edit = bean_status != "unchanged" or (
+            eff_req is not None and existing_bean.refund_requested_at != eff_req
+        )
+        status = _combine_refund_status(
+            "changed" if (bean_status == "unchanged" and needs_bean_edit) else bean_status,
+            state_status,
+        )
         op: _SubsBeanOp | None = None
-        if status != "unchanged":
+        if needs_bean_edit:
             op = _SubsBeanOp(
                 kind="edit",
                 slug=row.subscription_slug,
@@ -1801,6 +1877,141 @@ def _compose_batch_bean_edits(
     return final, edit_count, append_count, append_count, subs_path, existed
 
 
+def _load_and_match_beancount_patch(
+    patch: ParsedPatch,
+    *,
+    adapter: Any,
+    resolved_target: Path,
+    state_path: Path,
+    cfg: SpendCombConfig,
+    extra_batches: Sequence[tuple[str, Sequence[Transaction]]],
+    extra_removed: frozenset[str],
+    allow_stale: bool,
+    bc_data: Any,
+) -> tuple[
+    StateStore,
+    dict[str, SubscriptionRule],
+    list[Any],
+    list[Any],
+    dict[str, Any],
+    list[Transaction],
+    MatchedPatch,
+]:
+    from spendcomb.adapters.beancount_adapter import (
+        _entry_to_transactions,
+        _load_beancount_uncached,
+    )
+    from spendcomb.adapters.beancount_subscriptions import load_user_subscription_directives
+    from spendcomb.normalize import collapse_cross_source_overlaps, reconcile_transactions
+    from spendcomb.verdict_patch import match_patch_rows
+
+    ledger_root = resolved_target.parent
+    raw_store = StateStore.load(state_path)
+    bean_directives = load_user_subscription_directives(ledger_root)
+    bean_rules = {d.rule.slug: d.rule for d in bean_directives}
+    scan_store = merge_subscription_rules(
+        raw_store,
+        bean_directives,
+        state_label=relative_state_label(state_path, ledger_root),
+    )
+    pre_entries, pre_errors, pre_options = _load_beancount_uncached(adapter.main_bean)
+    if not pre_entries and pre_errors:
+        raise ConfigurationError(
+            f"Beancount file {resolved_target.name} contains parser errors and no entries"
+        )
+    bean_txs: list[Transaction] = []
+    for entry in pre_entries:
+        bean_txs.extend(_entry_to_transactions(entry, ledger_root=ledger_root, bc_data=bc_data))
+    merged_txs, _ = collapse_cross_source_overlaps(
+        [(str(resolved_target), bean_txs), *extra_batches],
+        removed_ids=extra_removed,
+        account_aliases=cfg.account_aliases or None,
+        merchant_aliases=cfg.merchant_aliases or None,
+    )
+    reconciled = reconcile_transactions(
+        merged_txs,
+        removed_ids=extra_removed,
+        pending_window_days=cfg.pending_match_window_days,
+        account_aliases=cfg.account_aliases,
+        merchant_aliases=cfg.merchant_aliases,
+    )
+    # account_aliases=None: reconciled.transactions already applied account_aliases once.
+    matched = match_patch_rows(
+        patch,
+        reconciled.transactions,
+        account_aliases=None,
+        merchant_aliases=cfg.merchant_aliases,
+        subscriptions=tuple(scan_store.subscriptions.values()),
+    )
+    problems = [f"Ambiguous: {m}" for m in matched.ambiguous]
+    if matched.stale and not allow_stale:
+        problems.extend(f"Stale: {m}" for m in matched.stale)
+    if problems:
+        raise ConfigurationError(
+            "Patch rows failed transaction verification:\n- " + "\n- ".join(problems)
+        )
+    return raw_store, bean_rules, pre_entries, pre_errors, pre_options, bean_txs, matched
+
+
+def _commit_beancount_verdict_patch(
+    *,
+    adapter: Any,
+    working: StateStore,
+    state_path: Path,
+    bean_txs: Sequence[Transaction],
+    final_edits: Sequence[tuple[Path, str]],
+    subs_path: Path | None,
+    subs_existed: bool,
+    append_delta: int,
+    has_state_changes: bool,
+    pre_entries: Sequence[Any],
+    pre_errors: Sequence[Any],
+    pre_options: Mapping[str, Any],
+    bc_data: Any,
+) -> tuple[bool, int, tuple[Path, ...]]:
+    from spendcomb.adapters.beancount_adapter import _entry_to_transactions, _included_paths
+
+    if not final_edits:
+        if has_state_changes or not state_path.exists():
+            working.save(state_path)
+            return True, 0, ()
+        return False, 0, ()
+
+    included = _included_paths(adapter.main_bean, pre_options)
+    subs_included = (
+        subs_path is not None
+        and subs_existed
+        and (subs_path.resolve() == adapter.main_bean.resolve() or subs_path.resolve() in included)
+    )
+    expected_count = len(pre_entries) + (append_delta if subs_included else 0)
+    remapped_count = 0
+    state_saved = False
+
+    def _after_bean_commit(post_entries: list[Any]) -> None:
+        nonlocal remapped_count, state_saved
+        post_txs: list[Transaction] = []
+        for entry in post_entries:
+            post_txs.extend(
+                _entry_to_transactions(entry, ledger_root=adapter.ledger_root, bc_data=bc_data)
+            )
+        remap = build_bc_id_remap(bean_txs, post_txs)
+        remapped_count = remap_saved_verdicts(working, remap)
+        if has_state_changes or remapped_count > 0 or not state_path.exists():
+            working.save(state_path)
+            state_saved = True
+
+    post_entries = adapter._commit_bean_edits(
+        final_edits,
+        pre_entries=pre_entries,
+        pre_errors=pre_errors,
+        pre_options=pre_options,
+        expected_entry_count=expected_count,
+        post_commit=_after_bean_commit,
+    )
+    files_written = tuple(p for p, _ in final_edits) if post_entries is not None else ()
+    return state_saved, remapped_count, files_written
+
+
 def apply_beancount_verdict_patch(
     patch: ParsedPatch,
     *,
@@ -1816,22 +2027,13 @@ def apply_beancount_verdict_patch(
     """Apply a verdict patch atomically to Beancount and state.yaml in 2 ledger loads."""
     from spendcomb.adapters.beancount_adapter import (
         BeancountAdapter,
-        _entry_to_transactions,
         _import_beancount,
-        _included_paths,
         _ledger_lock,
-        _load_beancount_uncached,
     )
-    from spendcomb.adapters.beancount_subscriptions import (
-        USER_SUBSCRIPTIONS_FILENAME,
-        load_user_subscription_directives,
-    )
-    from spendcomb.normalize import collapse_cross_source_overlaps, reconcile_transactions
-    from spendcomb.verdict_patch import match_patch_rows
+    from spendcomb.adapters.beancount_subscriptions import USER_SUBSCRIPTIONS_FILENAME
 
     eff_date = default_reviewed_at or datetime.date.today()
-    safe_target = reject_symlink_ancestors(target_path)
-    resolved_target = safe_target.resolve()
+    resolved_target = reject_symlink_ancestors(target_path).resolve()
     ledger_root = resolved_target.parent
     adapter = BeancountAdapter(
         resolved_target,
@@ -1840,65 +2042,34 @@ def apply_beancount_verdict_patch(
         account_aliases=cfg.account_aliases,
         merchant_aliases=cfg.merchant_aliases,
     )
-
     with ExitStack() as stack:
         if write:
             stack.enter_context(state_file_lock(state_path))
             stack.enter_context(_ledger_lock(adapter.ledger_root))
-        raw_store = StateStore.load(state_path)
-        bean_directives = load_user_subscription_directives(ledger_root)
-        bean_rules = {d.rule.slug: d.rule for d in bean_directives}
-        scan_store = merge_subscription_rules(
-            raw_store,
-            bean_directives,
-            state_label=relative_state_label(state_path, ledger_root),
-        )
         _, bc_data = _import_beancount()
-        pre_entries, pre_errors, pre_options = _load_beancount_uncached(adapter.main_bean)
-        if not pre_entries and pre_errors:
-            raise ConfigurationError(
-                f"Beancount file {resolved_target.name} contains parser errors and no entries"
+        raw_store, bean_rules, pre_entries, pre_errors, pre_options, bean_txs, matched = (
+            _load_and_match_beancount_patch(
+                patch,
+                adapter=adapter,
+                resolved_target=resolved_target,
+                state_path=state_path,
+                cfg=cfg,
+                extra_batches=extra_batches,
+                extra_removed=extra_removed,
+                allow_stale=allow_stale,
+                bc_data=bc_data,
             )
-        bean_txs: list[Transaction] = []
-        for entry in pre_entries:
-            bean_txs.extend(_entry_to_transactions(entry, ledger_root=ledger_root, bc_data=bc_data))
-        batches: list[tuple[str, Sequence[Transaction]]] = [
-            (str(resolved_target), bean_txs),
-            *extra_batches,
-        ]
-        merged_txs, _ = collapse_cross_source_overlaps(
-            batches,
-            removed_ids=extra_removed,
-            account_aliases=cfg.account_aliases or None,
-            merchant_aliases=cfg.merchant_aliases or None,
         )
-        reconciled = reconcile_transactions(
-            merged_txs,
-            removed_ids=extra_removed,
-            pending_window_days=cfg.pending_match_window_days,
-            account_aliases=cfg.account_aliases,
-            merchant_aliases=cfg.merchant_aliases,
-        )
-        # account_aliases=None: reconciled.transactions already applied account_aliases once.
-        matched = match_patch_rows(
-            patch,
-            reconciled.transactions,
-            account_aliases=None,
-            merchant_aliases=cfg.merchant_aliases,
-            subscriptions=tuple(scan_store.subscriptions.values()),
-        )
-        problems: list[str] = []
-        if matched.ambiguous:
-            problems.extend(f"Ambiguous: {m}" for m in matched.ambiguous)
-        if matched.stale and not allow_stale:
-            problems.extend(f"Stale: {m}" for m in matched.stale)
-        if problems:
-            raise ConfigurationError(
-                "Patch rows failed transaction verification:\n- " + "\n- ".join(problems)
-            )
-
         subs_exists = os.path.lexists(ledger_root / USER_SUBSCRIPTIONS_FILENAME)
-        working, new_verdicts, subs_ops, v_sums, r_sums = _plan_bean_verdict_and_refund_ops(
+        (
+            working,
+            matched_verdicts,
+            targets_by_tx_id,
+            stale_skipped,
+            subs_ops,
+            v_sums,
+            r_sums,
+        ) = _plan_bean_verdict_and_refund_ops(
             patch,
             matched,
             raw_store=raw_store,
@@ -1908,51 +2079,34 @@ def apply_beancount_verdict_patch(
             account_aliases=cfg.account_aliases,
         )
         tx_plan = adapter.prepare_verdict_batch_edits(
-            new_verdicts, pre_entries=pre_entries, bc_data=bc_data
+            matched_verdicts,
+            pre_entries=pre_entries,
+            bc_data=bc_data,
+            targets_by_tx_id=targets_by_tx_id,
         )
         final_edits, subs_edits, subs_appends, append_delta, subs_path, subs_existed = (
             _compose_batch_bean_edits(tx_plan.edits_by_path, subs_ops, ledger_root=ledger_root)
         )
         has_state_changes = any(s.status != "unchanged" for s in (*v_sums, *r_sums))
-        state_saved = False
-        remapped_count = 0
-        files_written: tuple[Path, ...] = ()
-
-        if write:
-            if final_edits:
-                included = _included_paths(adapter.main_bean, pre_options)
-                subs_included = (
-                    subs_path is not None and subs_existed and subs_path.resolve() in included
-                )
-                expected_count = len(pre_entries) + (append_delta if subs_included else 0)
-
-                def _after_bean_commit(post_entries: list[Any]) -> None:
-                    nonlocal remapped_count, state_saved
-                    post_txs: list[Transaction] = []
-                    for entry in post_entries:
-                        post_txs.extend(
-                            _entry_to_transactions(entry, ledger_root=ledger_root, bc_data=bc_data)
-                        )
-                    remap = build_bc_id_remap(bean_txs, post_txs)
-                    remapped_count = remap_saved_verdicts(working, remap)
-                    if has_state_changes or remapped_count > 0 or not state_path.exists():
-                        working.save(state_path)
-                        state_saved = True
-
-                post_entries = adapter._commit_bean_edits(
-                    final_edits,
-                    pre_entries=pre_entries,
-                    pre_errors=pre_errors,
-                    pre_options=pre_options,
-                    expected_entry_count=expected_count,
-                    post_commit=_after_bean_commit,
-                )
-                if post_entries is not None:
-                    files_written = tuple(p for p, _ in final_edits)
-            elif has_state_changes or not state_path.exists():
-                working.save(state_path)
-                state_saved = True
-
+        state_saved, remapped_count, files_written = (
+            _commit_beancount_verdict_patch(
+                adapter=adapter,
+                working=working,
+                state_path=state_path,
+                bean_txs=bean_txs,
+                final_edits=final_edits,
+                subs_path=subs_path,
+                subs_existed=subs_existed,
+                append_delta=append_delta,
+                has_state_changes=has_state_changes,
+                pre_entries=pre_entries,
+                pre_errors=pre_errors,
+                pre_options=pre_options,
+                bc_data=bc_data,
+            )
+            if write
+            else (False, 0, ())
+        )
     return PatchImportResult(
         verdict_summaries=v_sums,
         refund_summaries=r_sums,
@@ -1961,7 +2115,7 @@ def apply_beancount_verdict_patch(
         bean_annotated=tx_plan.annotated,
         bean_unchanged=tx_plan.unchanged,
         bean_skipped_multiline=tx_plan.skipped_multiline,
-        bean_skipped_no_tx=tx_plan.skipped_no_tx,
+        bean_skipped_no_tx=tx_plan.skipped_no_tx + stale_skipped,
         subs_bean_edits=subs_edits,
         subs_bean_appends=subs_appends,
         remapped_verdict_ids=remapped_count,

@@ -986,14 +986,10 @@ class BeancountAdapter:
         track_verdict_provenance: bool = False,
         is_fraud_verdict: bool = False,
     ) -> str:
-        use_flag = (
-            False
-            if (unflag and flag is None)
-            else (self.flag_transactions if flag is None else flag)
-        )
         header_idx = loc.lineno - 1
         if header_idx < 0 or header_idx >= len(lines):
             return "multiline"
+        use_flag = self._resolve_annotation_flag(flag=flag, unflag=unflag)
         orig_header = lines[header_idx]
         owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = _resolve_header_actions(
             loc,
@@ -1014,6 +1010,45 @@ class BeancountAdapter:
         if delta is None:
             return "multiline"
         rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
+        eff_meta, eff_remove = self._finalize_annotation_meta(
+            metadata=metadata,
+            keys_to_remove=keys_to_remove,
+            track_verdict_provenance=track_verdict_provenance,
+            is_fraud_verdict=is_fraud_verdict,
+            added_anomaly=added_anomaly,
+            owned_anomaly=owned_anomaly,
+            flipped_star_to_bang=flipped_star_to_bang,
+            header_has_bang=header_has_bang,
+            header_has_anomaly=header_has_anomaly,
+            effective_unflag=effective_unflag,
+            owned_bang=owned_bang,
+        )
+        lines[header_idx] = rewritten
+        meta_changed = _update_metadata_block(
+            lines, header_idx, eff_meta, keys_to_remove=eff_remove
+        )
+        return "annotated" if (rewritten != orig_header or meta_changed) else "unchanged"
+
+    def _resolve_annotation_flag(self, *, flag: bool | None, unflag: bool) -> bool:
+        if flag is not None:
+            return flag
+        return False if unflag else self.flag_transactions
+
+    @staticmethod
+    def _finalize_annotation_meta(
+        *,
+        metadata: dict[str, str] | None,
+        keys_to_remove: Sequence[str],
+        track_verdict_provenance: bool,
+        is_fraud_verdict: bool,
+        added_anomaly: bool,
+        owned_anomaly: bool,
+        flipped_star_to_bang: bool,
+        header_has_bang: bool,
+        header_has_anomaly: bool,
+        effective_unflag: bool,
+        owned_bang: bool,
+    ) -> tuple[dict[str, str], list[str]]:
         eff_meta = dict(metadata or {})
         eff_remove = list(keys_to_remove)
         if track_verdict_provenance:
@@ -1029,16 +1064,12 @@ class BeancountAdapter:
                 effective_unflag=effective_unflag,
                 owned_bang=owned_bang,
             )
-        else:
-            if effective_unflag or not header_has_bang:
-                eff_remove.append("spendcomb_flagged")
-            if not header_has_anomaly:
-                eff_remove.append("spendcomb_tagged")
-        lines[header_idx] = rewritten
-        meta_changed = _update_metadata_block(
-            lines, header_idx, eff_meta, keys_to_remove=eff_remove
-        )
-        return "annotated" if (rewritten != orig_header or meta_changed) else "unchanged"
+            return eff_meta, eff_remove
+        if effective_unflag or not header_has_bang:
+            eff_remove.append("spendcomb_flagged")
+        if not header_has_anomaly:
+            eff_remove.append("spendcomb_tagged")
+        return eff_meta, eff_remove
 
     def _prepare_annotation_edit(
         self,
@@ -1085,8 +1116,11 @@ class BeancountAdapter:
             return None
         return target, original, "".join(lines)
 
-    def _index_tx_locations(self, entries: Sequence[Any], bc_data: Any) -> dict[str, _TxLocation]:
-        locs: dict[str, _TxLocation] = {}
+    def _index_tx_locations(
+        self, entries: Sequence[Any], bc_data: Any
+    ) -> tuple[dict[str, _TxLocation], dict[tuple[str, int], _TxLocation]]:
+        by_id: dict[str, _TxLocation] = {}
+        by_coord: dict[tuple[str, int], _TxLocation] = {}
         for entry in entries:
             prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
             for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
@@ -1095,30 +1129,33 @@ class BeancountAdapter:
                 lineno = int(refs.get("source_line", "0"))
                 if not rel_file or lineno <= 0:
                     continue
-                locs.setdefault(
-                    tx.tx_id,
-                    _TxLocation(
-                        target=_confine_path(self.ledger_root / rel_file, self.ledger_root),
-                        lineno=lineno,
-                        expected_date=tx.posted_date,
-                        prior_verdict=tx.verdict,
-                        prior_status=prior_status,
-                        prior_tagged=prior_tagged,
-                        prior_flagged=prior_flagged,
-                    ),
+                loc = _TxLocation(
+                    target=_confine_path(self.ledger_root / rel_file, self.ledger_root),
+                    lineno=lineno,
+                    expected_date=tx.posted_date,
+                    prior_verdict=tx.verdict,
+                    prior_status=prior_status,
+                    prior_tagged=prior_tagged,
+                    prior_flagged=prior_flagged,
                 )
-        return locs
+                by_id.setdefault(tx.tx_id, loc)
+                by_coord.setdefault((rel_file, lineno), loc)
+        return by_id, by_coord
 
     def _group_verdict_batch(
         self,
         verdicts: Sequence[VerdictRecord],
-        tx_locs: Mapping[str, _TxLocation],
+        by_id: Mapping[str, _TxLocation],
+        by_coord: Mapping[tuple[str, int], _TxLocation],
+        *,
+        targets_by_tx_id: Mapping[str, tuple[str, int]] | None = None,
     ) -> tuple[dict[Path, list[tuple[VerdictRecord, _TxLocation]]], int]:
         grouped: dict[Path, list[tuple[VerdictRecord, _TxLocation]]] = {}
         seen_directives: dict[tuple[Path, int], VerdictRecord] = {}
         skipped_no_tx = 0
         for rec in verdicts:
-            loc = tx_locs.get(rec.tx_id)
+            coord = targets_by_tx_id.get(rec.tx_id) if targets_by_tx_id else None
+            loc = by_coord.get(coord) if coord is not None else by_id.get(rec.tx_id)
             if loc is None:
                 skipped_no_tx += 1
                 continue
@@ -1145,10 +1182,13 @@ class BeancountAdapter:
         *,
         pre_entries: Sequence[Any],
         bc_data: Any,
+        targets_by_tx_id: Mapping[str, tuple[str, int]] | None = None,
     ) -> VerdictBatchPlan:
         """Prepare bottom-up multi-file verdict annotations from one pre-loaded ledger."""
-        tx_locs = self._index_tx_locations(pre_entries, bc_data)
-        grouped, skipped_no_tx = self._group_verdict_batch(verdicts, tx_locs)
+        by_id, by_coord = self._index_tx_locations(pre_entries, bc_data)
+        grouped, skipped_no_tx = self._group_verdict_batch(
+            verdicts, by_id, by_coord, targets_by_tx_id=targets_by_tx_id
+        )
         edits_by_path: dict[Path, tuple[str, str]] = {}
         annotated = 0
         unchanged = 0
