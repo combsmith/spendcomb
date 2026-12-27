@@ -12,7 +12,7 @@ This guide configures SpendComb's outbound Home Assistant actionable notificatio
 
 ## 2. Import the Blueprint
 
-1. Copy [`spendcomb_verdict_inbox.yaml`](spendcomb_verdict_inbox.yaml) into your Home Assistant `config/blueprints/automation/spendcomb/` directory (or import its contents via **Settings → Automations & Scenes → Blueprints**). Requires Home Assistant **2024.10+** (plural `triggers:`/`conditions:`/`actions:` syntax; `local_todo` requires **2023.11+**).
+1. Copy [`spendcomb_verdict_inbox.yaml`](spendcomb_verdict_inbox.yaml) into your Home Assistant `config/blueprints/automation/spendcomb/` directory and reload automations or restart Home Assistant (the **Import Blueprint** dialog only accepts a URL, not pasted YAML). Requires Home Assistant **2024.10+** (plural `triggers:`/`conditions:`/`actions:` syntax; `local_todo` requires **2023.11+**).
 2. Create an automation from **SpendComb Verdict Inbox** and select `todo.spendcomb_inbox` as the **SpendComb Inbox To-do List**.
 3. The blueprint runs with `mode: queued` (`max: 25`) to queue rapid taps up to 25 pending automation runs; additional taps received while the queue is full are dropped by Home Assistant (not queued). It accepts only `SPENDCOMB_(LEGIT|FRAUD|CANCEL)_[A-Z2-7]{26}` action IDs without newlines, and contains no secrets, URLs, or outbound calls.
 
@@ -111,7 +111,7 @@ By default (`allow_local_targets: false`), SpendComb blocks private/loopback IPs
 - **Next-sync latency:** Taps are not applied instantly; they take effect on the next `spendcomb ha-sync --write` run.
 - **Lost taps when offline:** If the Home Assistant Companion app is not running or cannot reach Home Assistant when a button is tapped, the event can be dropped.
 - **Queue overflow:** If Home Assistant's automation queue already has 25 running or pending runs, additional matching taps are dropped by Home Assistant and do not reach the inbox.
-- **Backlog management:** If `todo.spendcomb_inbox` accumulates more items than fit in a 1 MiB `todo.get_items` response, `ha-sync` rejects the entire response without processing or removing any items. Clear the inbox in Home Assistant (or run a preview `ha-sync` without `--write` to see which items are affecting the response size) before resuming unattended syncs. While a backlog drains, action tokens continue expiring; verify that all pending verdicts are applied before they expire (14 days after issuance).
+- **Backlog management:** If `todo.spendcomb_inbox` accumulates more items than fit in a 1 MiB `todo.get_items` response, `ha-sync` rejects the entire response without processing or removing any items. Reduce the inbox in Home Assistant directly (a preview `ha-sync` cannot help, because the oversized response is rejected before any item is read) before resuming unattended syncs. While a backlog drains, action tokens continue expiring; verify that all pending verdicts are applied before they expire (14 days after issuance).
 - **14-day expiry:** Action tokens expire 14 days (UTC) after issuance and cannot be reused once consumed.
 - **Secret rotation:** Changing `SPENDCOMB_HA_ACTION_SECRET` immediately invalidates every previously sent button that has not yet been synced; those taps classify as `unknown` and are left in `todo.spendcomb_inbox` by `ha-sync --write` until manually deleted.
 - **Button eligibility & inbox cap:** Action buttons are sent only to `mobile_app_*` targets (`Cancel sub` only on `price_hike`, `price_creep`, and `trial_to_paid`, never `zombie_renewal`; other `high`-severity alerts get `Legit` and `Fraud`).
