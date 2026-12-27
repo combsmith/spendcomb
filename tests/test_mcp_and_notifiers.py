@@ -242,7 +242,9 @@ def test_home_assistant_notifier_guards_and_send() -> None:
         )
         body0 = json.loads(pn_opener.requests[0].data.decode("utf-8"))
         body1 = json.loads(pn_opener.requests[1].data.decode("utf-8"))
-        assert body0["notification_id"] == "spendcomb_alerts"
+        assert body0["notification_id"].startswith("spendcomb_alerts_")
+        assert body1["notification_id"].startswith("spendcomb_alerts_")
+        assert body0["notification_id"] != body1["notification_id"]
         assert "Alert 4" in body0["message"]
         assert "Alert 5" in body1["message"]
 

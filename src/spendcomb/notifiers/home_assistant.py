@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
+import logging
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -24,6 +26,7 @@ from spendcomb.sanitizers import terminal_safe_text
 from spendcomb.ui.html_report import DISCLAIMER
 
 _SHARED_ALERT_RULES = frozenset({"refund_overdue", "duplicate_subscription"})
+_LOGGER = logging.getLogger(__name__)
 
 
 def _validate_ha_service(service: Any, *, context: str = "service") -> None:
@@ -157,7 +160,10 @@ class HomeAssistantNotifier:
             "message": "\n".join(lines),
         }
         if target_service == "persistent_notification":
-            payload["notification_id"] = "spendcomb_alerts"
+            chunk_digest = hashlib.sha256(
+                "\n".join(sorted(k for k, _ in chunk)).encode("utf-8")
+            ).hexdigest()[:12]
+            payload["notification_id"] = f"spendcomb_alerts_{chunk_digest}"
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         endpoint = self._service_url(target_service)
         try:
@@ -177,7 +183,12 @@ class HomeAssistantNotifier:
                 pinned_address=pinned,
             )
             status = send_pinned_request(opener, req, timeout=self.timeout)
-        except (UnsafeEndpointError, OSError):
+        except (UnsafeEndpointError, OSError, ValueError) as exc:
+            _LOGGER.warning(
+                "Home Assistant delivery failed for service=%s (%s)",
+                terminal_safe_text(target_service),
+                type(exc).__name__,
+            )
             return False
         return status is not None and 200 <= status < 300
 

@@ -2024,7 +2024,7 @@ def test_ha_routing_mixed_notification_id_multichunk_and_midloop_dns_error() -> 
     by_url = {url: body for url, body in payloads}
     pn_url = "https://ha.example.com/api/services/persistent_notification/create"
     ma_url = "https://ha.example.com/api/services/notify/mobile_app_card_a_phone"
-    assert by_url[pn_url].get("notification_id") == "spendcomb_alerts"
+    assert str(by_url[pn_url].get("notification_id", "")).startswith("spendcomb_alerts_")
     assert "notification_id" not in by_url[ma_url]
 
     # Multi-chunk: 6 CardA alerts (2nd fails) + 1 CardB alert (succeeds); check total_count.
@@ -2084,3 +2084,31 @@ def test_ha_routing_mixed_notification_id_multichunk_and_midloop_dns_error() -> 
         delivered3, ok3 = notifier.deliver(dns_batch)
     assert ok3 is False
     assert delivered3 == [f"price_hike:{30:024x}"]
+
+    # Malformed redirect Location raises ValueError in urllib; catch it and preserve earlier 2xx.
+    redir_calls = {"n": 0}
+
+    def _malformed_redirect(*_args: object, **_kwargs: object) -> int | None:
+        redir_calls["n"] += 1
+        if redir_calls["n"] == 2:
+            raise ValueError("Invalid IPv6 URL")
+        return 200
+
+    redir_batch = [_f("Liabilities:CardA", 40), _f("Liabilities:CardB", 41)]
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="192.0.2.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_RecordingOpener(status=200),
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.send_pinned_request",
+            side_effect=_malformed_redirect,
+        ),
+    ):
+        delivered4, ok4 = notifier.deliver(redir_batch)
+    assert ok4 is False
+    assert delivered4 == [f"price_hike:{40:024x}"]
