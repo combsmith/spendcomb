@@ -9,7 +9,7 @@ Users who scan non-Fava sources (CSV, OFX, Plaid, SimpleFIN, hledger, Firefly II
 ## Decision
 Add in-memory verdict and refund staging plus a `<textarea readonly>` schema v1 YAML patch exporter directly inside the standalone `--html` report (`src/spendcomb/ui/html_report.py`):
 - Keep the Content-Security-Policy locked verbatim to `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`, with zero `innerHTML`/`outerHTML`/`insertAdjacentHTML`, zero external URLs, and zero network requests.
-- Keep **no direct write path** from the browser: the user reviews and copies the YAML patch and applies it explicitly via `spendcomb verdict import <patch.yaml> --write`.
+- Keep **no direct write path** from the browser: the user reviews and copies the YAML patch and applies it explicitly using the command shown in the export drawer (`spendcomb verdict import --write --state <state.yaml> --target <source> -- <patch.yaml>`, re-applying any scan options such as `--csv-amount-sign`, `--csv-preset`, `--csv-rules`, `--source`, or `--config`).
 - Key staged decisions by `tx_id` in a single in-memory `Map` so multi-finding transactions stay synchronized and survive search/severity filtering.
 - Compute `scan_fingerprint` in Python as a SHA-256 hex digest over sorted `(tx_id, fingerprint)` pairs (excluding `as_of_date`) for informational tracking; never embed file paths inside the patch.
 - Escape every exported YAML string via a strict Unicode double-quoted scalar emitter (`\uXXXX` outside printable ASCII `0x20–0x7E`, `\UXXXXXXXX` for supplementary plane characters) so PyYAML decodes line breaks, control characters, `U+2028`, and emoji without broken UTF-16 surrogates.
@@ -21,5 +21,5 @@ Add in-memory verdict and refund staging plus a `<textarea readonly>` schema v1 
 - **Loosening CSP:** Unnecessary for copy-paste export and weakens XSS containment.
 
 ## Consequences
-- Non-Fava and offline users can triage an entire report and commit all verdicts and expected refunds atomically in one `spendcomb verdict import --write` command.
+- Non-Fava and offline users can triage an entire report and commit all verdicts and expected refunds atomically in one `spendcomb verdict import --write --state <state.yaml> --target <source> -- <patch.yaml>` command.
 - The HTML report remains strictly read-only with respect to disk and network; it produces a reviewable patch artifact instead of mutating state directly.

@@ -601,6 +601,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
     });
   }
 
+  const maxPatchRows = 5000;
+  const maxPatchBytes = 4 * 1024 * 1024;
+
   function updateExportDrawer() {
     const refundEval = evaluateRefunds();
     let verdictCount = 0;
@@ -611,25 +614,53 @@ _HTML_TEMPLATE = r"""<!doctype html>
     refundEval.statusByTx.forEach(function (st) {
       if (st.state === "incomplete") incompleteCount += 1;
     });
+    const ta = document.getElementById("patch-export-textarea");
+    const yamlText = buildPatchYaml(refundEval);
+    ta.value = yamlText;
+    const totalRows = verdictCount + refundEval.completeRefunds.length;
+    const yamlBytes =
+      typeof TextEncoder === "function"
+        ? new TextEncoder().encode(yamlText).length
+        : yamlText.length;
+    const exceedsLimits = totalRows > maxPatchRows || yamlBytes > maxPatchBytes;
     const summaryEl = document.getElementById("stage-summary");
     summaryEl.textContent =
       " — " +
       verdictCount +
       " verdict(s), " +
       refundEval.completeRefunds.length +
-      " refund(s) ready";
-    const warnEl = document.getElementById("drawer-warning");
+      " refund(s)" +
+      (exceedsLimits ? " (exceeds import limits)" : " ready");
+    const warnings = [];
     if (incompleteCount > 0) {
-      warnEl.textContent =
-        incompleteCount +
-        " incomplete or conflicting refund(s) omitted from YAML export.";
+      warnings.push(
+        incompleteCount + " incomplete or conflicting refund(s) omitted from YAML export."
+      );
+    }
+    if (totalRows > maxPatchRows) {
+      warnings.push(
+        "Patch has " +
+          totalRows +
+          " rows, exceeding the 5000-row verdict import limit; " +
+          "split into smaller batches before importing."
+      );
+    }
+    if (yamlBytes > maxPatchBytes) {
+      warnings.push(
+        "Patch size (" +
+          yamlBytes +
+          " bytes) exceeds the 4 MiB verdict import limit; " +
+          "shorten notes or split into smaller batches."
+      );
+    }
+    const warnEl = document.getElementById("drawer-warning");
+    if (warnings.length > 0) {
+      warnEl.textContent = warnings.join(" ");
       warnEl.hidden = false;
     } else {
       warnEl.textContent = "";
       warnEl.hidden = true;
     }
-    const ta = document.getElementById("patch-export-textarea");
-    ta.value = buildPatchYaml(refundEval);
     const imp = buildVerdictImportCmd();
     document.getElementById("verdict-import-cmd").textContent = imp.cmd;
     document.getElementById("verdict-import-note").textContent = imp.note;

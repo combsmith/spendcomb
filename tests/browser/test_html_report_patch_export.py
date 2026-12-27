@@ -97,8 +97,15 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
             .get_attribute("aria-pressed")
             == "true"
         )
+    fill_note = "- lead: #tag 'q' \"dq\"\nline2 end \u2028\u2029 😀"
+    tx4_rows.nth(0).locator(".stage-note").fill(fill_note)
+    assert tx4_rows.nth(1).locator(".stage-note").input_value() == fill_note
+    # Playwright fill() strips C0 control chars in Firefox; set via DOM property + input event.
     tricky_note = "- lead: #tag 'q' \"dq\"\nline2 \x07\x08\x0b\x0c\x1b\x7f\x85 end \u2028\u2029 😀"
-    tx4_rows.nth(0).locator(".stage-note").fill(tricky_note)
+    tx4_rows.nth(0).locator(".stage-note").evaluate(
+        "(el, v) => { el.value = v; el.dispatchEvent(new Event('input')); }",
+        tricky_note,
+    )
     assert tx4_rows.nth(1).locator(".stage-note").input_value() == tricky_note
 
     # Valid refund (4 decimals) on TX-004.
@@ -433,4 +440,16 @@ def test_html_staging_multi_rule_tx_and_hostile_tx_id(
     assert by_id["TX-MULTI"].cadence == "annual"
     assert by_id[hostile_tx].verdict == "fraud"
     assert (by_id[hostile_tx].note or "") == staged_note
+
+    # Verify the 4 MiB import-size warning triggers without dropping decisions, then clears.
+    hostile_row.locator(".stage-note").evaluate(
+        "el => { el.value = '\\u0007'.repeat(750000); el.dispatchEvent(new Event('input')); }"
+    )
+    assert page.locator("#drawer-warning").is_visible()
+    assert "4 MiB" in (page.locator("#drawer-warning").text_content() or "")
+    assert "exceeds import limits" in (page.locator("#stage-summary").text_content() or "")
+    hostile_row.locator(".stage-note").evaluate(
+        "el => { el.value = 'nul\\u0000end'; el.dispatchEvent(new Event('input')); }"
+    )
+    assert page.locator("#drawer-warning").is_hidden()
     session.assert_clean()
