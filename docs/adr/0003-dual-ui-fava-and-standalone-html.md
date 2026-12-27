@@ -1,4 +1,4 @@
-# ADR 0003: Dual UI — Standalone Read-Only HTML and Native Fava Extension
+# ADR 0003: Dual UI — Standalone HTML (No Direct Write Path) and Native Fava Extension
 
 ## Status
 Accepted

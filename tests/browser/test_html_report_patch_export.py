@@ -18,12 +18,14 @@ from spendcomb.adapters.csv_adapter import load_csv_transactions  # noqa: E402
 from spendcomb.config import SpendCombConfig  # noqa: E402
 from spendcomb.engine import run_scan  # noqa: E402
 from spendcomb.models import Finding, ScanResult  # noqa: E402
+from spendcomb.normalize import merchant_pattern_matches  # noqa: E402
 from spendcomb.state import StateStore  # noqa: E402
 from spendcomb.ui.html_report import (  # noqa: E402
     DISCLAIMER,
     compute_scan_fingerprint,
     write_html_report,
 )
+from spendcomb.verdict_patch import parse_verdict_patch  # noqa: E402
 
 
 def _write_synthetic_csv(csv_path: Path) -> None:
@@ -56,12 +58,11 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     tmp_path: Path, open_report: Callable[..., Any]
 ) -> None:
     csv_path = tmp_path / "synthetic-ledger.csv"
-    state_path = tmp_path / "private-dir" / "state.yaml"
+    state_path = tmp_path / "private dir 'q'" / "state.yaml"
     _write_synthetic_csv(csv_path)
 
     txs = load_csv_transactions(csv_path)
     result = run_scan(txs, config=SpendCombConfig(), as_of_date=datetime.date(2026, 11, 20))
-    # Verify TX-004 produces >= 2 findings so cross-row sync is exercised on real engine output.
     tx4_findings = [f for f in result.findings if f.tx_id == "TX-004"]
     assert len(tx4_findings) >= 2
     by_tx = {f.tx_id: f for f in result.findings if f.tx_id}
@@ -96,7 +97,9 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
             .get_attribute("aria-pressed")
             == "true"
         )
-    tricky_note = "- lead: #tag 'q' \"dq\"\nline2 \x07 end \u2028 😀"
+    tricky_note = (
+        "- lead: #tag 'q' \"dq\"\nline2 \x00\x07\x08\x0b\x0c\x1b\x7f\x85 end \u2028\u2029 😀"
+    )
     tx4_rows.nth(0).locator(".stage-note").fill(tricky_note)
     assert tx4_rows.nth(1).locator(".stage-note").input_value() == tricky_note
 
@@ -106,42 +109,71 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     assert tx4_rows.nth(1).locator(".stage-refund-amt").input_value() == "14.9925"
     assert tx4_rows.nth(1).locator(".stage-refund-due").input_value() == "2026-12-31"
 
-    # Stage remaining verdicts + verify incomplete refund is flagged and omitted.
+    # Stage remaining verdicts + verify boundary/leap-year refund validation.
     _select_verdict(page.locator('#findings-body tr[data-tx-id="TX-006"]').first, "Legit")
     _select_verdict(page.locator('#findings-body tr[data-tx-id="TX-007"]').first, "Fraud")
     _select_verdict(page.locator('#findings-body tr[data-tx-id="TX-008"]').first, "Ignore")
 
     row9 = page.locator('#findings-body tr[data-tx-id="TX-009"]').first
-    row9.locator(".stage-refund-amt").fill("12.34567")
-    row9.locator(".stage-refund-due").fill("2026-12-15")
-    assert row9.locator(".stage-warn").is_visible()
-    assert page.locator("#drawer-warning").is_visible()
-    assert "TX-009" not in page.locator("#patch-export-textarea").input_value()
+    for bad_amt, bad_due in (
+        ("12.34567", "2026-12-15"),
+        ("0", "2026-12-15"),
+        ("0.0000", "2026-12-15"),
+        ("-5.00", "2026-12-15"),
+        ("1e2", "2026-12-15"),
+        ("10.", "2026-12-15"),
+        (".5", "2026-12-15"),
+        ("+5.00", "2026-12-15"),
+        ("15.00", ""),
+        ("", "2026-12-15"),
+        ("15.00", "2026-02-29"),
+        ("15.00", "2026-02-30"),
+        ("15.00", "0000-01-01"),
+    ):
+        row9.locator(".stage-refund-amt").fill(bad_amt)
+        row9.locator(".stage-refund-due").fill(bad_due)
+        assert row9.locator(".stage-warn").is_visible(), (
+            f"expected warn for {bad_amt!r}/{bad_due!r}"
+        )
+        assert page.locator("#drawer-warning").is_visible()
+        assert "TX-009" not in page.locator("#patch-export-textarea").input_value()
 
-    row9.locator(".stage-refund-amt").fill("0")
-    assert row9.locator(".stage-warn").is_visible()
-    row9.locator(".stage-refund-amt").fill("-5.00")
-    assert row9.locator(".stage-warn").is_visible()
-    row9.locator(".stage-refund-amt").fill("15.00")
-    row9.locator(".stage-refund-due").fill("2026-02-30")
-    assert row9.locator(".stage-warn").is_visible()
-    # Stage a valid standalone refund (no verdict) on TX-009.
-    row9.locator(".stage-refund-amt").fill("22.50")
-    row9.locator(".stage-refund-due").fill("2026-12-28")
+    # Whitespace-only clears warning and omits refund.
+    row9.locator(".stage-refund-amt").fill("   ")
+    row9.locator(".stage-refund-due").fill("   ")
     assert row9.locator(".stage-warn").is_hidden()
 
-    # Staged state survives search and severity filtering.
+    # Leap-day 2024-02-29 is valid.
+    row9.locator(".stage-refund-amt").fill("22.50")
+    row9.locator(".stage-refund-due").fill("2024-02-29")
+    assert row9.locator(".stage-warn").is_hidden()
+    assert page.locator("#drawer-warning").is_hidden()
+
+    # Staged state for hidden rows stays in YAML & summary while filtered.
     page.select_option("#severity-filter", "high")
     page.fill("#search-input", "TX-004")
     assert page.locator('#findings-body tr[data-tx-id="TX-004"]').count() == 1
+    filtered_yaml = page.locator("#patch-export-textarea").input_value()
+    for hidden_tx in ("TX-006", "TX-007", "TX-008", "TX-009"):
+        assert hidden_tx in filtered_yaml
+    assert "4 verdict(s), 2 refund(s) ready" in (
+        page.locator("#stage-summary").text_content() or ""
+    )
+
     page.fill("#search-input", "")
     page.select_option("#severity-filter", "")
-    tx4_after = page.locator('#findings-body tr[data-tx-id="TX-004"]').first
-    assert (
-        tx4_after.locator('button.stage-btn[data-verdict="cancel"]').get_attribute("aria-pressed")
-        == "true"
-    )
-    assert tx4_after.locator(".stage-note").input_value() == tricky_note
+    tx4_after = page.locator('#findings-body tr[data-tx-id="TX-004"]')
+    assert tx4_after.count() == 2
+    for idx in range(2):
+        assert (
+            tx4_after.nth(idx)
+            .locator('button.stage-btn[data-verdict="cancel"]')
+            .get_attribute("aria-pressed")
+            == "true"
+        )
+        assert tx4_after.nth(idx).locator(".stage-note").input_value() == tricky_note
+        assert tx4_after.nth(idx).locator(".stage-refund-amt").input_value() == "14.9925"
+        assert tx4_after.nth(idx).locator(".stage-refund-due").input_value() == "2026-12-31"
 
     # Select-all selects the full textarea value.
     page.locator("#select-patch-btn").click()
@@ -152,7 +184,7 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     )
     assert sel_len == len(yaml_text)
 
-    # Patch carries scan_fingerprint and zero file paths.
+    # Patch carries scan_fingerprint, astral escape, and zero file paths.
     assert compute_scan_fingerprint(result) in yaml_text
     assert str(state_path) not in yaml_text
     assert str(csv_path) not in yaml_text
@@ -173,11 +205,10 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     assert ns.target == "<SOURCE>"
     assert ns.patch == Path("verdicts-patch.yaml")
 
-    # Disclaimer remains visible and zero requests / CSP violations / errors occurred.
     assert DISCLAIMER in (page.locator("#disclaimer-footer").text_content() or "")
     session.assert_clean()
 
-    # Round-trip the exported YAML directly through spendcomb verdict import --write.
+    # Round-trip exported YAML directly through spendcomb verdict import --write.
     patch_file = tmp_path / "verdicts-patch.yaml"
     patch_file.write_text(yaml_text, encoding="utf-8")
     rc = cli.main(
@@ -197,6 +228,7 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     store = StateStore.load(state_path)
     assert store.verdicts["TX-004"].verdict == "cancel"
     assert store.verdicts["TX-004"].note == tricky_note
+    assert store.verdicts["TX-004"].merchant_key == "streamone"
     assert store.verdicts["TX-006"].verdict == "legit"
     assert store.verdicts["TX-007"].verdict == "fraud"
     assert store.verdicts["TX-008"].verdict == "ignore"
@@ -207,12 +239,16 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     assert rule.status == "canceled"
     assert rule.expected_refund == Decimal("14.9925")
     assert rule.refund_due_by == datetime.date(2026, 12, 31)
+    assert rule.merchant_match == "^streamone$"
+    assert merchant_pattern_matches(rule.merchant_match, "streamone") is True
 
     slug9 = by_tx["TX-009"].subscription_slug or by_tx["TX-009"].merchant_key or "first_time_high"
     rule9 = store.subscriptions[slug9]
     assert rule9.status == "cancel_pending"
     assert rule9.expected_refund == Decimal("22.50")
-    assert rule9.refund_due_by == datetime.date(2026, 12, 28)
+    assert rule9.refund_due_by == datetime.date(2024, 2, 29)
+    assert rule9.merchant_match == "^bigshopfive$"
+    assert merchant_pattern_matches(rule9.merchant_match, "bigshopfive") is True
 
     # Single Beancount target report embeds --target safely into #verdict-import-cmd.
     bean_target = tmp_path / "ledger 'q'.bean"
@@ -226,15 +262,14 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
     )
     bean_session = open_report(bean_report)
     bean_cmd = bean_session.page.locator("#verdict-import-cmd").text_content() or ""
-    bean_tokens = shlex.split(bean_cmd)
-    bean_ns = parser.parse_args(bean_tokens[1:])
+    bean_ns = parser.parse_args(shlex.split(bean_cmd)[1:])
     assert bean_ns.write is True
     assert bean_ns.state == state_path
     assert bean_ns.target == str(bean_target)
     bean_session.assert_clean()
 
 
-def test_html_staging_duplicate_refund_slug_conflict_and_ambiguous_beancount_note(
+def test_html_staging_duplicate_refund_slug_conflict_and_ambiguous_target_note(
     tmp_path: Path, open_report: Callable[..., Any]
 ) -> None:
     findings = (
@@ -291,10 +326,104 @@ def test_html_staging_duplicate_refund_slug_conflict_and_ambiguous_beancount_not
     assert row1.locator(".stage-warn").is_hidden()
     assert row2.locator(".stage-warn").is_visible()
     assert "TX-DUP-1" in (row2.locator(".stage-warn").text_content() or "")
+    assert page.locator("#drawer-warning").is_visible()
     yaml_text = page.locator("#patch-export-textarea").input_value()
     assert "TX-DUP-1" in yaml_text
     assert "TX-DUP-2" not in yaml_text
-    assert "Multiple Beancount ledgers" in (
+
+    # Clearing TX-DUP-1 recovers TX-DUP-2 cleanly.
+    row1.locator(".stage-refund-amt").fill("")
+    row1.locator(".stage-refund-due").fill("")
+    assert row2.locator(".stage-warn").is_hidden()
+    assert page.locator("#drawer-warning").is_hidden()
+    assert "TX-DUP-2" in page.locator("#patch-export-textarea").input_value()
+
+    assert "Ambiguous or non-.bean target" in (
         page.locator("#verdict-import-note").text_content() or ""
     )
+    session.assert_clean()
+
+
+def test_html_staging_multi_rule_tx_and_hostile_tx_id(
+    tmp_path: Path, open_report: Callable[..., Any]
+) -> None:
+    hostile_tx = 'tx"quote\\] </script>'
+    findings = (
+        Finding(
+            rule_id="dormant_account",
+            severity="medium",
+            title="Dormant",
+            detail="Account inactive",
+            account="Liabilities:CardA",
+            currency="USD",
+            amount=Decimal("250.00"),
+            event_date=datetime.date(2026, 11, 15),
+            tx_id="TX-MULTI",
+            fingerprint="a" * 24,
+            merchant_key=None,
+            cadence="monthly",
+        ),
+        Finding(
+            rule_id="first_time_high",
+            severity="high",
+            title="First time",
+            detail="High charge",
+            account="Liabilities:CardA",
+            currency="USD",
+            amount=Decimal("250.00"),
+            event_date=datetime.date(2026, 11, 15),
+            tx_id="TX-MULTI",
+            fingerprint="b" * 24,
+            merchant_key="bigshop",
+            subscription_slug="bigshop-carda",
+            merchant_pattern="^bigshop$",
+            cadence="annual",
+        ),
+        Finding(
+            rule_id="mad_outlier",
+            severity="high",
+            title="Hostile tx id",
+            detail="Special chars",
+            account="Liabilities:CardB",
+            currency="USD",
+            amount=Decimal("42.00"),
+            event_date=datetime.date(2026, 11, 16),
+            tx_id=hostile_tx,
+            fingerprint="c" * 24,
+            merchant_key="merchantx",
+            subscription_slug="merchantx-cardb",
+            merchant_pattern="^merchantx$",
+            cadence="monthly",
+        ),
+    )
+    res = ScanResult(
+        as_of_date=datetime.date(2026, 11, 20),
+        transactions_scanned=2,
+        findings=findings,
+    )
+    report = tmp_path / "multi_hostile.html"
+    write_html_report(res, report, state_path=tmp_path / "state.yaml")
+    session = open_report(report)
+    page = session.page
+
+    multi_rows = page.locator('#findings-body tr[data-tx-id="TX-MULTI"]')
+    assert multi_rows.count() == 2
+    _select_verdict(multi_rows.nth(0), "Cancel")
+    assert (
+        multi_rows.nth(1)
+        .locator('button.stage-btn[data-verdict="cancel"]')
+        .get_attribute("aria-pressed")
+        == "true"
+    )
+
+    hostile_row = page.locator("#findings-body tr").filter(has_text="Hostile tx id").first
+    _select_verdict(hostile_row, "Fraud")
+    yaml_text = page.locator("#patch-export-textarea").input_value()
+    parsed = parse_verdict_patch(yaml_text)
+    by_id = {v.tx_id: v for v in parsed.verdicts}
+    # Prefers non-synthetic rule fingerprint, canonical merchant_key, and non-default cadence.
+    assert by_id["TX-MULTI"].fingerprint == "b" * 24
+    assert by_id["TX-MULTI"].merchant_key == "bigshop"
+    assert by_id["TX-MULTI"].cadence == "annual"
+    assert by_id[hostile_tx].verdict == "fraud"
     session.assert_clean()

@@ -143,7 +143,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 <section class="kpis" id="kpi-grid"></section>
 <h2>Anomalies &amp; Lifecycle Alerts</h2>
 <div class="controls">
-  <input type="search" id="search-input" placeholder="Filter by merchant, rule, account...">
+  <input type="search" id="search-input" placeholder="Filter by tx_id, merchant, rule, account...">
   <select id="severity-filter">
     <option value="">All severities</option>
     <option value="high">High</option>
@@ -243,40 +243,61 @@ _HTML_TEMPLATE = r"""<!doctype html>
     data.target_path && controlCharRe.test(String(data.target_path))
   );
 
+  const syntheticRules = new Set(["dormant_account", "zombie_renewal", "refund_overdue"]);
   const stagedByTxId = new Map();
   const txMetaById = new Map();
   (data.findings || []).forEach(function (f) {
     if (!f.tx_id || !f.fingerprint) return;
+    const isSynthetic = syntheticRules.has(f.rule_id);
+    const amtStr = String(f.amount || "");
+    const evDate = String(f.event_date || "");
     const prev = txMetaById.get(f.tx_id);
     if (!prev) {
       txMetaById.set(f.tx_id, {
         tx_id: f.tx_id,
         fingerprint: f.fingerprint,
-        fingerprintConflict: false,
+        hasCanonicalFp: !isSynthetic,
+        txConflict: false,
         subscription_slug: f.subscription_slug || "",
         merchant_key: f.merchant_key || "",
         merchant_pattern: f.merchant_pattern || "",
         rule_id: f.rule_id || "",
         account: f.account || "",
         currency: f.currency || "",
-        amount: String(f.amount || ""),
-        cadence: f.cadence || "monthly"
+        amount: amtStr,
+        event_date: evDate,
+        cadence: f.cadence || ""
       });
     } else {
-      if (prev.fingerprint !== f.fingerprint) {
-        prev.fingerprintConflict = true;
+      if (
+        (prev.account && f.account && prev.account !== f.account) ||
+        (prev.currency && f.currency && prev.currency !== f.currency) ||
+        (prev.amount && amtStr && prev.amount !== amtStr) ||
+        (prev.event_date && evDate && prev.event_date !== evDate)
+      ) {
+        prev.txConflict = true;
+      }
+      if (!prev.hasCanonicalFp && !isSynthetic) {
+        prev.fingerprint = f.fingerprint;
+        prev.hasCanonicalFp = true;
+        if (f.cadence) prev.cadence = f.cadence;
       }
       if (!prev.subscription_slug && f.subscription_slug) {
         prev.subscription_slug = f.subscription_slug;
       }
       if (!prev.merchant_pattern && f.merchant_pattern) {
         prev.merchant_pattern = f.merchant_pattern;
-      }
-      if (!prev.merchant_key && f.merchant_key) {
+        if (f.merchant_key) prev.merchant_key = f.merchant_key;
+      } else if (!prev.merchant_key && f.merchant_key) {
         prev.merchant_key = f.merchant_key;
       }
-      if (!positiveDecRe.test(prev.amount) && positiveDecRe.test(String(f.amount || ""))) {
-        prev.amount = String(f.amount || "");
+      if (!prev.cadence && f.cadence) {
+        prev.cadence = f.cadence;
+      }
+      if (!prev.account && f.account) prev.account = f.account;
+      if (!prev.currency && f.currency) prev.currency = f.currency;
+      if (!refundAmountRe.test(prev.amount) && refundAmountRe.test(amtStr)) {
+        prev.amount = amtStr;
       }
     }
   });
@@ -330,13 +351,28 @@ _HTML_TEMPLATE = r"""<!doctype html>
     return out + '"';
   }
 
+  function patchSlug(meta) {
+    return meta.subscription_slug || meta.merchant_key || meta.rule_id;
+  }
+
   function rowHasUnsafeIdentForPatch(meta) {
-    const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
-    const vals = [
-      meta.tx_id, meta.fingerprint, meta.account, meta.currency,
-      slug, meta.merchant_pattern || "", meta.cadence || ""
-    ];
-    return vals.some(function (v) { return v && identForbiddenRe.test(String(v)); });
+    const slug = patchSlug(meta);
+    const reqVals = [meta.tx_id, meta.fingerprint, slug];
+    if (reqVals.some(function (v) { return !v || !String(v).trim(); })) {
+      return true;
+    }
+    const allVals = reqVals.concat([
+      meta.account || "",
+      meta.currency || "",
+      meta.merchant_key || "",
+      meta.merchant_pattern || "",
+      meta.cadence || ""
+    ]);
+    return allVals.some(function (v) {
+      if (!v) return false;
+      const s = String(v);
+      return !s.trim() || identForbiddenRe.test(s);
+    });
   }
 
   function getOrCreateEntry(txId) {
@@ -354,8 +390,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
     if (
       !entry.verdict &&
       entry.note === "" &&
-      entry.refundAmount === "" &&
-      entry.refundDueBy === ""
+      entry.refundAmount.trim() === "" &&
+      entry.refundDueBy.trim() === ""
     ) {
       stagedByTxId.delete(txId);
     }
@@ -365,7 +401,21 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const statusByTx = new Map();
     const completeRefunds = [];
     const slugOwner = new Map();
+    const cancelOwner = new Map();
     const sortedIds = Array.from(stagedByTxId.keys()).sort();
+    sortedIds.forEach(function (txId) {
+      const entry = stagedByTxId.get(txId);
+      const meta = txMetaById.get(txId);
+      if (!entry || !meta || entry.verdict !== "cancel") return;
+      const slugKey = patchSlug(meta).toLowerCase();
+      if (!cancelOwner.has(slugKey)) {
+        cancelOwner.set(slugKey, {
+          txId: txId,
+          account: meta.account || "",
+          currency: meta.currency || ""
+        });
+      }
+    });
     sortedIds.forEach(function (txId) {
       const entry = stagedByTxId.get(txId);
       const meta = txMetaById.get(txId);
@@ -390,8 +440,20 @@ _HTML_TEMPLATE = r"""<!doctype html>
         });
         return;
       }
-      const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
+      const slug = patchSlug(meta);
       const slugKey = slug.toLowerCase();
+      const cOwner = cancelOwner.get(slugKey);
+      if (
+        cOwner &&
+        cOwner.txId !== txId &&
+        (cOwner.account !== (meta.account || "") || cOwner.currency !== (meta.currency || ""))
+      ) {
+        statusByTx.set(txId, {
+          state: "incomplete",
+          message: "Incomplete refund: slug conflicts with cancel on " + cOwner.txId + "."
+        });
+        return;
+      }
       if (slugOwner.has(slugKey)) {
         statusByTx.set(txId, {
           state: "incomplete",
@@ -404,6 +466,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
       completeRefunds.push({ txId: txId, meta: meta, slug: slug, amount: amt, dueBy: due });
     });
     return { statusByTx: statusByTx, completeRefunds: completeRefunds };
+  }
+
+  function appendRuleFields(lines, meta) {
+    if (meta.account && meta.account.trim()) {
+      lines.push("    account: " + yamlQuote(meta.account));
+    }
+    if (meta.currency && meta.currency.trim()) {
+      lines.push("    currency: " + yamlQuote(meta.currency));
+    }
+    lines.push("    cadence: " + yamlQuote(meta.cadence || "monthly"));
+    if (meta.merchant_pattern && meta.merchant_key && meta.merchant_key.trim()) {
+      lines.push("    merchant_key: " + yamlQuote(meta.merchant_key));
+    }
   }
 
   function buildPatchYaml(refundEval) {
@@ -426,21 +501,11 @@ _HTML_TEMPLATE = r"""<!doctype html>
         verdictRows.push("    note: " + yamlQuote(entry.note));
       }
       if (entry.verdict === "cancel") {
-        const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
-        verdictRows.push("    subscription_slug: " + yamlQuote(slug));
-        if (meta.account) {
-          verdictRows.push("    account: " + yamlQuote(meta.account));
-        }
-        if (meta.currency) {
-          verdictRows.push("    currency: " + yamlQuote(meta.currency));
-        }
+        verdictRows.push("    subscription_slug: " + yamlQuote(patchSlug(meta)));
         if (refundAmountRe.test(meta.amount)) {
           verdictRows.push("    expected_amount: " + yamlQuote(meta.amount));
         }
-        verdictRows.push("    cadence: " + yamlQuote(meta.cadence || "monthly"));
-        if (meta.merchant_key) {
-          verdictRows.push("    merchant_key: " + yamlQuote(meta.merchant_key));
-        }
+        appendRuleFields(verdictRows, meta);
       }
     });
     if (verdictRows.length > 0) {
@@ -457,16 +522,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
         lines.push("    subscription_slug: " + yamlQuote(r.slug));
         lines.push("    expected_refund: " + yamlQuote(r.amount));
         lines.push("    refund_due_by: " + yamlQuote(r.dueBy));
-        if (r.meta.account) {
-          lines.push("    account: " + yamlQuote(r.meta.account));
-        }
-        if (r.meta.currency) {
-          lines.push("    currency: " + yamlQuote(r.meta.currency));
-        }
-        lines.push("    cadence: " + yamlQuote(r.meta.cadence || "monthly"));
-        if (r.meta.merchant_key) {
-          lines.push("    merchant_key: " + yamlQuote(r.meta.merchant_key));
-        }
+        appendRuleFields(lines, r.meta);
       });
     } else {
       lines.push("refunds: []");
@@ -493,7 +549,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     let note = "";
     if (data.beancount_target_ambiguous) {
       note =
-        "Multiple Beancount ledgers were scanned; " +
+        "Ambiguous or non-.bean target; " +
         "replace <SOURCE> with your primary .bean file.";
     } else if (!data.target_path) {
       note = "Replace <SOURCE> with the scanned source file (or add --allow-stale).";
@@ -577,14 +633,25 @@ _HTML_TEMPLATE = r"""<!doctype html>
     syncRowIndicators(refundEval);
   }
 
+  function bindStageInput(node, txId, field, entry) {
+    node.value = entry ? entry[field] : "";
+    node.addEventListener("input", function () {
+      const cur = getOrCreateEntry(txId);
+      cur[field] = node.value;
+      cleanupEntryIfEmpty(txId);
+      syncSiblingInputs(txId, field, node.value, node);
+      updateExportDrawer();
+    });
+  }
+
   function renderStageCell(tdStage, f) {
     if (!f.tx_id || !f.fingerprint) {
       tdStage.appendChild(el("span", "muted", "—"));
       return;
     }
     const meta = txMetaById.get(f.tx_id);
-    if (!meta || meta.fingerprintConflict) {
-      tdStage.appendChild(el("span", "muted", "— (conflicting fingerprints on row id)"));
+    if (!meta || meta.txConflict) {
+      tdStage.appendChild(el("span", "muted", "— (conflicting transaction fields on row id)"));
       return;
     }
     if (rowHasUnsafeIdentForPatch(meta)) {
@@ -594,7 +661,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const entry = stagedByTxId.get(f.tx_id);
     const wrap = el("div", "stage-cell");
     const btns = el("div", "stage-btns");
-    const canCancel = positiveDecRe.test(meta.amount) && refundAmountRe.test(meta.amount);
+    const canCancel = refundAmountRe.test(meta.amount);
     [
       ["legit", "Legit"],
       ["cancel", "Cancel"],
@@ -630,14 +697,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
     noteEl.rows = 1;
     noteEl.placeholder = "Note (optional)";
     noteEl.setAttribute("aria-label", "Note for " + f.tx_id);
-    noteEl.value = entry ? entry.note : "";
-    noteEl.addEventListener("input", function () {
-      const cur = getOrCreateEntry(f.tx_id);
-      cur.note = noteEl.value;
-      cleanupEntryIfEmpty(f.tx_id);
-      syncSiblingInputs(f.tx_id, "note", noteEl.value, noteEl);
-      updateExportDrawer();
-    });
+    bindStageInput(noteEl, f.tx_id, "note", entry);
     wrap.appendChild(noteEl);
 
     const refundRow = el("div", "stage-refund");
@@ -646,26 +706,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
     amtEl.inputMode = "decimal";
     amtEl.placeholder = "Refund amt";
     amtEl.setAttribute("aria-label", "Expected refund amount for " + f.tx_id);
-    amtEl.value = entry ? entry.refundAmount : "";
-    amtEl.addEventListener("input", function () {
-      const cur = getOrCreateEntry(f.tx_id);
-      cur.refundAmount = amtEl.value;
-      cleanupEntryIfEmpty(f.tx_id);
-      syncSiblingInputs(f.tx_id, "refundAmount", amtEl.value, amtEl);
-      updateExportDrawer();
-    });
+    bindStageInput(amtEl, f.tx_id, "refundAmount", entry);
     const dueEl = el("input", "stage-refund-due");
     dueEl.type = "text";
     dueEl.placeholder = "YYYY-MM-DD";
     dueEl.setAttribute("aria-label", "Refund due date for " + f.tx_id);
-    dueEl.value = entry ? entry.refundDueBy : "";
-    dueEl.addEventListener("input", function () {
-      const cur = getOrCreateEntry(f.tx_id);
-      cur.refundDueBy = dueEl.value;
-      cleanupEntryIfEmpty(f.tx_id);
-      syncSiblingInputs(f.tx_id, "refundDueBy", dueEl.value, dueEl);
-      updateExportDrawer();
-    });
+    bindStageInput(dueEl, f.tx_id, "refundDueBy", entry);
     refundRow.appendChild(amtEl);
     refundRow.appendChild(dueEl);
     wrap.appendChild(refundRow);
@@ -974,7 +1020,7 @@ def render_html_report(
     target_path: Path | None = None,
     beancount_target_ambiguous: bool = False,
 ) -> str:
-    """Render a standalone read-only HTML report string for result."""
+    """Render a standalone HTML report string (no direct write path) for result."""
     validate_html_command_paths(state_path=state_path, target_path=target_path)
     payload = scan_result_to_dict(result, state_path=state_path)
     if target_path is not None and not beancount_target_ambiguous:
@@ -993,7 +1039,7 @@ def write_html_report(
     target_path: Path | None = None,
     beancount_target_ambiguous: bool = False,
 ) -> Path:
-    """Write a standalone read-only HTML report atomically via PinnedDir."""
+    """Write a standalone HTML report (no direct write path) atomically via PinnedDir."""
     html = render_html_report(
         result,
         state_path=state_path,

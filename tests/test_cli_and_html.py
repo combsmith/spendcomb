@@ -2684,4 +2684,8 @@ def test_compute_scan_fingerprint_is_stable_across_as_of_date() -> None:
     assert "parseFloat" not in html
     assert "parseInt" not in html
     assert "Number(" not in html
+    assert "Number.parseFloat" not in html
+    assert "Number.parseInt" not in html
     assert "localStorage" not in html
+    assert "sessionStorage" not in html
+    assert "indexedDB" not in html
