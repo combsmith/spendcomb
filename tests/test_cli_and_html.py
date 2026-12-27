@@ -2626,3 +2626,62 @@ def test_verdict_import_source_without_source_format_autodetects(tmp_path: Path)
     ns = argparse.Namespace(target=str(tgt), sources=[str(src)], source_formats=[], fmt="csv")
     specs, _ = cli._resolve_import_sources(ns)
     assert [fmt for _, fmt in specs] == ["csv", "auto"]
+
+
+def test_compute_scan_fingerprint_is_stable_across_as_of_date() -> None:
+    from spendcomb.ui.html_report import compute_scan_fingerprint
+
+    f1 = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="t1",
+        detail="d1",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("50.00"),
+        event_date=datetime.date(2026, 12, 1),
+        tx_id="TX-A",
+        fingerprint="a" * 24,
+    )
+    f2 = Finding(
+        rule_id="duplicate_charge",
+        severity="medium",
+        title="t2",
+        detail="d2",
+        account="Liabilities:CardB",
+        currency="USD",
+        amount=Decimal("10.00"),
+        event_date=datetime.date(2026, 12, 2),
+        tx_id="TX-B",
+        fingerprint="b" * 24,
+    )
+    r1 = ScanResult(
+        as_of_date=datetime.date(2026, 12, 10),
+        transactions_scanned=2,
+        findings=(f1, f2),
+    )
+    r2 = ScanResult(
+        as_of_date=datetime.date(2026, 12, 25),
+        transactions_scanned=2,
+        findings=(f2, f1),
+    )
+    fp1 = compute_scan_fingerprint(r1)
+    assert len(fp1) == 64
+    assert fp1 == compute_scan_fingerprint(r2)
+
+    html = render_html_report(r1, state_path=Path("state.yaml"))
+    assert f'"scan_fingerprint":"{fp1}"' in html
+    assert "patch-export-textarea" in html
+    assert "select-patch-btn" in html
+    assert "verdict-import-cmd" in html
+    assert (
+        "content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\""
+        in html
+    )
+    assert "innerHTML" not in html
+    assert "outerHTML" not in html
+    assert "insertAdjacentHTML" not in html
+    assert "parseFloat" not in html
+    assert "parseInt" not in html
+    assert "Number(" not in html
+    assert "localStorage" not in html

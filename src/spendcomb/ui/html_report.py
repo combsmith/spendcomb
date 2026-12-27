@@ -1,7 +1,8 @@
-"""Strictly read-only single-file HTML report (zero innerHTML, zero network calls)."""
+"""Standalone HTML report with no direct write path (zero innerHTML, zero network calls)."""
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -88,6 +89,41 @@ _HTML_TEMPLATE = r"""<!doctype html>
   .cmd-item { display: flex; flex-direction: column; gap: 2px; }
   .cmd-label { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; }
   .cmd-item code { word-break: break-all; }
+  .stage-cell { display: flex; flex-direction: column; gap: 6px; min-width: 220px; }
+  .stage-btns { display: flex; flex-wrap: wrap; gap: 4px; }
+  .stage-btn {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 3px 7px; font-size: 0.75rem; cursor: pointer;
+  }
+  .stage-btn.active {
+    background: var(--accent); color: #0f172a; border-color: var(--accent); font-weight: 700;
+  }
+  .stage-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .stage-note {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 5px; padding: 4px 6px; font-size: 0.78rem; resize: vertical;
+  }
+  .stage-refund { display: flex; gap: 4px; flex-wrap: wrap; }
+  .stage-refund input { width: 106px; padding: 3px 6px; font-size: 0.76rem; }
+  .stage-warn { color: var(--medium); font-size: 0.74rem; }
+  .drawer {
+    margin-top: 16px; background: var(--card); border: 1px solid var(--border);
+    border-radius: 10px; padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .drawer-head {
+    display: flex; flex-wrap: wrap; justify-content: space-between;
+    align-items: center; gap: 8px;
+  }
+  .drawer-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+  .drawer-btn {
+    background: var(--accent); color: #0f172a; border: none; border-radius: 6px;
+    padding: 6px 12px; font-size: 0.82rem; font-weight: 700; cursor: pointer;
+  }
+  .patch-textarea {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 6px; padding: 10px; font-family: ui-monospace, SFMono-Regular, monospace;
+    font-size: 0.8rem; resize: vertical;
+  }
   footer {
     margin-top: 28px; padding-top: 14px; border-top: 1px solid var(--border);
     color: var(--muted); font-size: 0.82rem;
@@ -100,7 +136,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
     <h1>SpendComb Audit Report</h1>
     <div class="muted" id="meta-line"></div>
   </div>
-  <div class="muted">Read-only snapshot — copy CLI commands to record verdicts</div>
+  <div class="muted">
+    No direct write path — stage decisions to export a YAML patch or copy CLI commands
+  </div>
 </header>
 <section class="kpis" id="kpi-grid"></section>
 <h2>Anomalies &amp; Lifecycle Alerts</h2>
@@ -118,12 +156,31 @@ _HTML_TEMPLATE = r"""<!doctype html>
     <thead>
       <tr>
         <th>Severity</th><th>Rule</th><th>Date</th><th>Account</th>
-        <th>Amount</th><th>Detail</th><th>CLI Verdict</th>
+        <th>Amount</th><th>Detail</th><th>Stage Patch</th><th>CLI Verdict</th>
       </tr>
     </thead>
     <tbody id="findings-body"></tbody>
   </table>
 </div>
+<section class="drawer" id="export-drawer">
+  <div class="drawer-head">
+    <div>
+      <strong>Patch Export Drawer</strong>
+      <span class="muted" id="stage-summary"> — 0 staged</span>
+    </div>
+    <div class="drawer-actions">
+      <button type="button" class="drawer-btn" id="select-patch-btn">Select all YAML</button>
+    </div>
+  </div>
+  <div class="stage-warn" id="drawer-warning" hidden></div>
+  <textarea id="patch-export-textarea" class="patch-textarea" readonly rows="10"
+    aria-label="Exported YAML verdict patch"></textarea>
+  <div>
+    <span class="cmd-label">Apply Patch Command</span>
+    <div><code id="verdict-import-cmd"></code></div>
+    <div class="muted" id="verdict-import-note"></div>
+  </div>
+</section>
 <h2>Recurring Subscriptions</h2>
 <div class="table-wrap">
   <table>
@@ -176,10 +233,440 @@ _HTML_TEMPLATE = r"""<!doctype html>
   });
 
   const controlCharRe = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
+  const identForbiddenRe =
+    /[\u0000-\u001f\u007f-\u009f\ud800-\udfff\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u061c]/;
+  const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?([eE][+-]?\d+)?$/;
+  const refundAmountRe = /^(?=.*[1-9])\d+(\.\d{1,4})?$/;
+  const isoDateRe = /^(\d{4})-(\d{2})-(\d{2})$/;
   const unsafeStatePath = Boolean(data.state_path && controlCharRe.test(String(data.state_path)));
   const unsafeTargetPath = Boolean(
     data.target_path && controlCharRe.test(String(data.target_path))
   );
+
+  const stagedByTxId = new Map();
+  const txMetaById = new Map();
+  (data.findings || []).forEach(function (f) {
+    if (!f.tx_id || !f.fingerprint) return;
+    const prev = txMetaById.get(f.tx_id);
+    if (!prev) {
+      txMetaById.set(f.tx_id, {
+        tx_id: f.tx_id,
+        fingerprint: f.fingerprint,
+        fingerprintConflict: false,
+        subscription_slug: f.subscription_slug || "",
+        merchant_key: f.merchant_key || "",
+        merchant_pattern: f.merchant_pattern || "",
+        rule_id: f.rule_id || "",
+        account: f.account || "",
+        currency: f.currency || "",
+        amount: String(f.amount || ""),
+        cadence: f.cadence || "monthly"
+      });
+    } else {
+      if (prev.fingerprint !== f.fingerprint) {
+        prev.fingerprintConflict = true;
+      }
+      if (!prev.subscription_slug && f.subscription_slug) {
+        prev.subscription_slug = f.subscription_slug;
+      }
+      if (!prev.merchant_pattern && f.merchant_pattern) {
+        prev.merchant_pattern = f.merchant_pattern;
+      }
+      if (!prev.merchant_key && f.merchant_key) {
+        prev.merchant_key = f.merchant_key;
+      }
+      if (!positiveDecRe.test(prev.amount) && positiveDecRe.test(String(f.amount || ""))) {
+        prev.amount = String(f.amount || "");
+      }
+    }
+  });
+
+  function digitsToInt(s) {
+    let n = 0;
+    for (let i = 0; i < s.length; i++) {
+      n = n * 10 + (s.charCodeAt(i) - 48);
+    }
+    return n;
+  }
+
+  function isLeapYear(y) {
+    return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+  }
+
+  function isValidIsoDate(val) {
+    const m = isoDateRe.exec(String(val || "").trim());
+    if (!m) return false;
+    const y = digitsToInt(m[1]);
+    const mo = digitsToInt(m[2]);
+    const d = digitsToInt(m[3]);
+    if (y < 1 || mo < 1 || mo > 12 || d < 1) return false;
+    const maxDays = [31, isLeapYear(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return d <= maxDays[mo - 1];
+  }
+
+  function localTodayIso() {
+    const now = new Date();
+    const y = String(now.getFullYear()).padStart(4, "0");
+    const m = String(now.getMonth() + 1).padStart(2, "0");
+    const d = String(now.getDate()).padStart(2, "0");
+    return y + "-" + m + "-" + d;
+  }
+
+  function yamlQuote(val) {
+    const s = String(val);
+    let out = '"';
+    for (const ch of s) {
+      const cp = ch.codePointAt(0);
+      if (cp === 0x22) out += '\\"';
+      else if (cp === 0x5c) out += "\\\\";
+      else if (cp === 0x09) out += "\\t";
+      else if (cp === 0x0a) out += "\\n";
+      else if (cp === 0x0d) out += "\\r";
+      else if (cp >= 0x20 && cp <= 0x7e) out += ch;
+      else if (cp >= 0xd800 && cp <= 0xdfff) out += "\\ufffd";
+      else if (cp <= 0xffff) out += "\\u" + cp.toString(16).padStart(4, "0");
+      else out += "\\U" + cp.toString(16).padStart(8, "0");
+    }
+    return out + '"';
+  }
+
+  function rowHasUnsafeIdentForPatch(meta) {
+    const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
+    const vals = [
+      meta.tx_id, meta.fingerprint, meta.account, meta.currency,
+      slug, meta.merchant_pattern || "", meta.cadence || ""
+    ];
+    return vals.some(function (v) { return v && identForbiddenRe.test(String(v)); });
+  }
+
+  function getOrCreateEntry(txId) {
+    let entry = stagedByTxId.get(txId);
+    if (!entry) {
+      entry = { verdict: null, reviewedAt: null, note: "", refundAmount: "", refundDueBy: "" };
+      stagedByTxId.set(txId, entry);
+    }
+    return entry;
+  }
+
+  function cleanupEntryIfEmpty(txId) {
+    const entry = stagedByTxId.get(txId);
+    if (!entry) return;
+    if (
+      !entry.verdict &&
+      entry.note === "" &&
+      entry.refundAmount === "" &&
+      entry.refundDueBy === ""
+    ) {
+      stagedByTxId.delete(txId);
+    }
+  }
+
+  function evaluateRefunds() {
+    const statusByTx = new Map();
+    const completeRefunds = [];
+    const slugOwner = new Map();
+    const sortedIds = Array.from(stagedByTxId.keys()).sort();
+    sortedIds.forEach(function (txId) {
+      const entry = stagedByTxId.get(txId);
+      const meta = txMetaById.get(txId);
+      if (!entry || !meta) return;
+      const amt = entry.refundAmount.trim();
+      const due = entry.refundDueBy.trim();
+      if (amt === "" && due === "") {
+        statusByTx.set(txId, { state: "none", message: "" });
+        return;
+      }
+      if (!refundAmountRe.test(amt)) {
+        statusByTx.set(txId, {
+          state: "incomplete",
+          message: "Incomplete refund: amount must be positive plain decimal (max 4 decimals)."
+        });
+        return;
+      }
+      if (!isValidIsoDate(due)) {
+        statusByTx.set(txId, {
+          state: "incomplete",
+          message: "Incomplete refund: due date must be YYYY-MM-DD."
+        });
+        return;
+      }
+      const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
+      const slugKey = slug.toLowerCase();
+      if (slugOwner.has(slugKey)) {
+        statusByTx.set(txId, {
+          state: "incomplete",
+          message: "Incomplete refund: slug already staged on " + slugOwner.get(slugKey) + "."
+        });
+        return;
+      }
+      slugOwner.set(slugKey, txId);
+      statusByTx.set(txId, { state: "complete", message: "" });
+      completeRefunds.push({ txId: txId, meta: meta, slug: slug, amount: amt, dueBy: due });
+    });
+    return { statusByTx: statusByTx, completeRefunds: completeRefunds };
+  }
+
+  function buildPatchYaml(refundEval) {
+    const lines = ["schema_version: 1"];
+    if (data.scan_fingerprint) {
+      lines.push("scan_fingerprint: " + yamlQuote(data.scan_fingerprint));
+    }
+    const verdictRows = [];
+    Array.from(stagedByTxId.keys()).sort().forEach(function (txId) {
+      const entry = stagedByTxId.get(txId);
+      const meta = txMetaById.get(txId);
+      if (!entry || !meta || !entry.verdict) return;
+      verdictRows.push("  - tx_id: " + yamlQuote(meta.tx_id));
+      verdictRows.push("    fingerprint: " + yamlQuote(meta.fingerprint));
+      verdictRows.push("    verdict: " + yamlQuote(entry.verdict));
+      if (entry.reviewedAt) {
+        verdictRows.push("    reviewed_at: " + yamlQuote(entry.reviewedAt));
+      }
+      if (entry.note !== "") {
+        verdictRows.push("    note: " + yamlQuote(entry.note));
+      }
+      if (entry.verdict === "cancel") {
+        const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
+        verdictRows.push("    subscription_slug: " + yamlQuote(slug));
+        verdictRows.push("    account: " + yamlQuote(meta.account));
+        verdictRows.push("    currency: " + yamlQuote(meta.currency));
+        if (refundAmountRe.test(meta.amount)) {
+          verdictRows.push("    expected_amount: " + yamlQuote(meta.amount));
+        }
+        verdictRows.push("    cadence: " + yamlQuote(meta.cadence || "monthly"));
+        if (meta.merchant_pattern) {
+          verdictRows.push("    merchant_key: " + yamlQuote(meta.merchant_pattern));
+        }
+      }
+    });
+    if (verdictRows.length > 0) {
+      lines.push("verdicts:");
+      lines.push.apply(lines, verdictRows);
+    } else {
+      lines.push("verdicts: []");
+    }
+    if (refundEval.completeRefunds.length > 0) {
+      lines.push("refunds:");
+      refundEval.completeRefunds.forEach(function (r) {
+        lines.push("  - tx_id: " + yamlQuote(r.meta.tx_id));
+        lines.push("    fingerprint: " + yamlQuote(r.meta.fingerprint));
+        lines.push("    subscription_slug: " + yamlQuote(r.slug));
+        lines.push("    expected_refund: " + yamlQuote(r.amount));
+        lines.push("    refund_due_by: " + yamlQuote(r.dueBy));
+        lines.push("    account: " + yamlQuote(r.meta.account));
+        lines.push("    currency: " + yamlQuote(r.meta.currency));
+        lines.push("    cadence: " + yamlQuote(r.meta.cadence || "monthly"));
+        if (r.meta.merchant_pattern) {
+          lines.push("    merchant_key: " + yamlQuote(r.meta.merchant_pattern));
+        }
+      });
+    } else {
+      lines.push("refunds: []");
+    }
+    return lines.join("\n") + "\n";
+  }
+
+  function buildVerdictImportCmd() {
+    if (unsafeStatePath) {
+      return { cmd: "— (state path contains control characters)", note: "" };
+    }
+    if (unsafeTargetPath) {
+      return { cmd: "— (target path contains control characters)", note: "" };
+    }
+    const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
+    const targetArg = data.target_path
+      ? " --target=" + shQuote(data.target_path)
+      : " --target=" + shQuote("<SOURCE>");
+    const cmd =
+      "spendcomb verdict import --write" +
+      stateArg +
+      targetArg +
+      " -- 'verdicts-patch.yaml'";
+    let note = "";
+    if (data.beancount_target_ambiguous) {
+      note =
+        "Multiple Beancount ledgers were scanned; " +
+        "replace <SOURCE> with your primary .bean file.";
+    } else if (!data.target_path) {
+      note = "Replace <SOURCE> with the scanned source file (or add --allow-stale).";
+    }
+    return { cmd: cmd, note: note };
+  }
+
+  function syncRowIndicators(refundEval) {
+    const rows = document.querySelectorAll("#findings-body tr[data-tx-id]");
+    rows.forEach(function (tr) {
+      const txId = tr.getAttribute("data-tx-id");
+      const entry = stagedByTxId.get(txId);
+      const activeVerdict = entry ? entry.verdict : null;
+      tr.querySelectorAll("button.stage-btn").forEach(function (btn) {
+        const selected = btn.getAttribute("data-verdict") === activeVerdict;
+        btn.classList.toggle("active", selected);
+        btn.setAttribute("aria-pressed", selected ? "true" : "false");
+      });
+      const warnEl = tr.querySelector(".stage-warn");
+      if (warnEl) {
+        const st = refundEval.statusByTx.get(txId);
+        if (st && st.state === "incomplete") {
+          warnEl.textContent = st.message;
+          warnEl.hidden = false;
+        } else {
+          warnEl.textContent = "";
+          warnEl.hidden = true;
+        }
+      }
+    });
+  }
+
+  function syncSiblingInputs(txId, field, value, sourceEl) {
+    const selector =
+      field === "note"
+        ? ".stage-note"
+        : field === "refundAmount"
+          ? ".stage-refund-amt"
+          : ".stage-refund-due";
+    document.querySelectorAll("#findings-body tr[data-tx-id]").forEach(function (tr) {
+      if (tr.getAttribute("data-tx-id") !== txId) return;
+      const inputEl = tr.querySelector(selector);
+      if (inputEl && inputEl !== sourceEl && inputEl.value !== value) {
+        inputEl.value = value;
+      }
+    });
+  }
+
+  function updateExportDrawer() {
+    const refundEval = evaluateRefunds();
+    let verdictCount = 0;
+    let incompleteCount = 0;
+    stagedByTxId.forEach(function (entry) {
+      if (entry.verdict) verdictCount += 1;
+    });
+    refundEval.statusByTx.forEach(function (st) {
+      if (st.state === "incomplete") incompleteCount += 1;
+    });
+    const summaryEl = document.getElementById("stage-summary");
+    summaryEl.textContent =
+      " — " +
+      verdictCount +
+      " verdict(s), " +
+      refundEval.completeRefunds.length +
+      " refund(s) ready";
+    const warnEl = document.getElementById("drawer-warning");
+    if (incompleteCount > 0) {
+      warnEl.textContent =
+        incompleteCount +
+        " incomplete or conflicting refund(s) omitted from YAML export.";
+      warnEl.hidden = false;
+    } else {
+      warnEl.textContent = "";
+      warnEl.hidden = true;
+    }
+    const ta = document.getElementById("patch-export-textarea");
+    ta.value = buildPatchYaml(refundEval);
+    const imp = buildVerdictImportCmd();
+    document.getElementById("verdict-import-cmd").textContent = imp.cmd;
+    document.getElementById("verdict-import-note").textContent = imp.note;
+    syncRowIndicators(refundEval);
+  }
+
+  function renderStageCell(tdStage, f) {
+    if (!f.tx_id || !f.fingerprint) {
+      tdStage.appendChild(el("span", "muted", "—"));
+      return;
+    }
+    const meta = txMetaById.get(f.tx_id);
+    if (!meta || meta.fingerprintConflict) {
+      tdStage.appendChild(el("span", "muted", "— (conflicting fingerprints on row id)"));
+      return;
+    }
+    if (rowHasUnsafeIdentForPatch(meta)) {
+      tdStage.appendChild(el("span", "muted", "— (unsupported characters in row id)"));
+      return;
+    }
+    const entry = stagedByTxId.get(f.tx_id);
+    const wrap = el("div", "stage-cell");
+    const btns = el("div", "stage-btns");
+    const canCancel = positiveDecRe.test(meta.amount) && refundAmountRe.test(meta.amount);
+    [
+      ["legit", "Legit"],
+      ["cancel", "Cancel"],
+      ["fraud", "Fraud"],
+      ["ignore", "Ignore"]
+    ].forEach(function (pair) {
+      const btn = el("button", "stage-btn", pair[1]);
+      btn.type = "button";
+      btn.setAttribute("data-verdict", pair[0]);
+      btn.setAttribute("aria-pressed", entry && entry.verdict === pair[0] ? "true" : "false");
+      if (entry && entry.verdict === pair[0]) btn.classList.add("active");
+      if (pair[0] === "cancel" && !canCancel) {
+        btn.disabled = true;
+        btn.title = "Cancel requires a positive plain decimal amount (up to 4 decimals).";
+      }
+      btn.addEventListener("click", function () {
+        const cur = getOrCreateEntry(f.tx_id);
+        if (cur.verdict === pair[0]) {
+          cur.verdict = null;
+          cur.reviewedAt = null;
+        } else {
+          cur.verdict = pair[0];
+          cur.reviewedAt = localTodayIso();
+        }
+        cleanupEntryIfEmpty(f.tx_id);
+        updateExportDrawer();
+      });
+      btns.appendChild(btn);
+    });
+    wrap.appendChild(btns);
+
+    const noteEl = el("textarea", "stage-note");
+    noteEl.rows = 1;
+    noteEl.placeholder = "Note (optional)";
+    noteEl.setAttribute("aria-label", "Note for " + f.tx_id);
+    noteEl.value = entry ? entry.note : "";
+    noteEl.addEventListener("input", function () {
+      const cur = getOrCreateEntry(f.tx_id);
+      cur.note = noteEl.value;
+      cleanupEntryIfEmpty(f.tx_id);
+      syncSiblingInputs(f.tx_id, "note", noteEl.value, noteEl);
+      updateExportDrawer();
+    });
+    wrap.appendChild(noteEl);
+
+    const refundRow = el("div", "stage-refund");
+    const amtEl = el("input", "stage-refund-amt");
+    amtEl.type = "text";
+    amtEl.inputMode = "decimal";
+    amtEl.placeholder = "Refund amt";
+    amtEl.setAttribute("aria-label", "Expected refund amount for " + f.tx_id);
+    amtEl.value = entry ? entry.refundAmount : "";
+    amtEl.addEventListener("input", function () {
+      const cur = getOrCreateEntry(f.tx_id);
+      cur.refundAmount = amtEl.value;
+      cleanupEntryIfEmpty(f.tx_id);
+      syncSiblingInputs(f.tx_id, "refundAmount", amtEl.value, amtEl);
+      updateExportDrawer();
+    });
+    const dueEl = el("input", "stage-refund-due");
+    dueEl.type = "text";
+    dueEl.placeholder = "YYYY-MM-DD";
+    dueEl.setAttribute("aria-label", "Refund due date for " + f.tx_id);
+    dueEl.value = entry ? entry.refundDueBy : "";
+    dueEl.addEventListener("input", function () {
+      const cur = getOrCreateEntry(f.tx_id);
+      cur.refundDueBy = dueEl.value;
+      cleanupEntryIfEmpty(f.tx_id);
+      syncSiblingInputs(f.tx_id, "refundDueBy", dueEl.value, dueEl);
+      updateExportDrawer();
+    });
+    refundRow.appendChild(amtEl);
+    refundRow.appendChild(dueEl);
+    wrap.appendChild(refundRow);
+
+    const rowWarn = el("div", "stage-warn");
+    rowWarn.hidden = true;
+    wrap.appendChild(rowWarn);
+    tdStage.appendChild(wrap);
+  }
 
   function shQuote(val) {
     return (
@@ -248,8 +735,6 @@ _HTML_TEMPLATE = r"""<!doctype html>
     container.appendChild(item);
   }
 
-  const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?([eE][+-]?\d+)?$/;
-
   function rowHasControlChars(f) {
     const vals = [
       f.tx_id, f.account, f.currency, f.amount,
@@ -314,20 +799,21 @@ _HTML_TEMPLATE = r"""<!doctype html>
       if (sev && f.severity !== sev) return false;
       if (!q) return true;
       const hay = [
-        f.rule_id, f.title, f.detail, f.account, f.merchant_key || ""
+        f.rule_id, f.title, f.detail, f.account, f.merchant_key || "", f.tx_id || ""
       ].join(" ").toLowerCase();
       return hay.indexOf(q) !== -1;
     });
     if (rows.length === 0) {
       const tr = el("tr");
       const td = el("td", "muted", "No findings match the current filter.");
-      td.colSpan = 7;
+      td.colSpan = 8;
       tr.appendChild(td);
       tbody.appendChild(tr);
       return;
     }
     rows.forEach(function (f) {
       const tr = el("tr");
+      if (f.tx_id) tr.setAttribute("data-tx-id", f.tx_id);
       const tdSev = el("td");
       tdSev.appendChild(el("span", "badge sev-" + f.severity, f.severity));
       tr.appendChild(tdSev);
@@ -336,11 +822,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
       tr.appendChild(el("td", "", f.account));
       tr.appendChild(el("td", "", f.amount + " " + f.currency));
       tr.appendChild(el("td", "", f.detail));
+      const tdStage = el("td");
+      renderStageCell(tdStage, f);
+      tr.appendChild(tdStage);
       const tdCmd = el("td");
       renderActionCell(tdCmd, f);
       tr.appendChild(tdCmd);
       tbody.appendChild(tr);
     });
+    syncRowIndicators(evaluateRefunds());
   }
 
   function renderSubs() {
@@ -359,10 +849,19 @@ _HTML_TEMPLATE = r"""<!doctype html>
     });
   }
 
+  document.getElementById("select-patch-btn").addEventListener("click", function () {
+    const ta = document.getElementById("patch-export-textarea");
+    ta.focus();
+    ta.select();
+    if (typeof ta.setSelectionRange === "function") {
+      ta.setSelectionRange(0, ta.value.length);
+    }
+  });
   document.getElementById("search-input").addEventListener("input", renderFindings);
   document.getElementById("severity-filter").addEventListener("change", renderFindings);
   renderFindings();
   renderSubs();
+  updateExportDrawer();
 }());
 </script>
 </body>
@@ -381,6 +880,13 @@ def _safe_json_for_script(payload: dict[str, Any]) -> str:
     )
 
 
+def compute_scan_fingerprint(result: ScanResult) -> str:
+    """Return a stable SHA-256 hex digest over sorted finding (tx_id, fingerprint) pairs."""
+    pairs = sorted([f.tx_id or "", f.fingerprint or ""] for f in result.findings)
+    encoded = json.dumps(pairs, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
 def scan_result_to_dict(
     result: ScanResult,
     *,
@@ -391,6 +897,7 @@ def scan_result_to_dict(
         "disclaimer": DISCLAIMER,
         "state_path": str(state_path) if state_path is not None else None,
         "as_of_date": result.as_of_date.isoformat(),
+        "scan_fingerprint": compute_scan_fingerprint(result),
         "transactions_scanned": result.transactions_scanned,
         "annualized_burn_by_currency": [
             [cur, str(total)] for cur, total in result.annualized_burn_by_currency
