@@ -80,8 +80,7 @@ def validate_review_url(url: str, *, context: str = "review_url") -> str:
         port = parsed.port
     except ValueError:
         raise ConfigurationError(f"{context} must be a valid http(s) URL") from None
-    # NOSONAR(S6502) review_url is never fetched by the server (zero-fetch design); LAN http://
-    # URLs (e.g., http://homeassistant.local:8123) are valid client-side click links per Story #87.
+    # review_url is never fetched by SpendComb; LAN http:// URLs are valid client-side links.
     if parsed.scheme not in ("http", "https") or not hostname:
         raise ConfigurationError(f"{context} must be an http(s) URL or a '/...' relative path")
     if port is not None and not (1 <= port <= 65535):
