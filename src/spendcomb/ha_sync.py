@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import http.client
 import json
 import re
 import urllib.error
@@ -45,6 +46,7 @@ _RULE_OWNED_RULES = frozenset({"zombie_renewal", "refund_overdue"})
 _TRANSPORT_ERRORS = (
     UnsafeEndpointError,
     InputLimitError,
+    http.client.HTTPException,
     OSError,
     ValueError,
     urllib.error.URLError,
@@ -173,7 +175,7 @@ class HomeAssistantTodoClient:
         cleaned_base = base_url.strip().rstrip("/")
         if "?" in cleaned_base or "#" in cleaned_base:
             raise ConfigurationError("Home Assistant base_url must not contain query or fragment")
-        if not token or _has_control_chars(token):
+        if not token or not token.strip() or _has_control_chars(token):
             raise ConfigurationError(
                 "Home Assistant token must be non-empty without control characters"
             )
@@ -208,6 +210,10 @@ class HomeAssistantTodoClient:
                 return read_bounded_response(resp, limit=HA_TODO_RESPONSE_MAX_BYTES)
         except ConfigurationError:
             raise
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            exc.close()
+            raise ConfigurationError(f"Home Assistant API returned HTTP {status}") from None
         except _TRANSPORT_ERRORS as exc:
             raise ConfigurationError(
                 f"Home Assistant API request failed ({type(exc).__name__})"
@@ -319,31 +325,35 @@ def _process_single_valid_action(
 
         ensure_cb = _ensure_new if matched_rule is None else None
 
-    res = persist_verdict_mutation(
-        tx_id=tx.tx_id,
-        verdict=verdict,  # type: ignore[arg-type]
-        reviewed_at=sync_date,
-        canceled_at=eff_canceled_at,
-        fingerprint=canonical_fp,
-        merchant_key=canonical_mkey,
-        subscription_slug=slug if verdict == "cancel" else None,
-        note="via ha-push",
-        state_path=state_path,
-        cfg=cfg,
-        target_path=bean_target,
-        fmt="beancount" if bean_target is not None else "auto",
-        write_beancount=bean_target is not None,
-        resolve_from_ledger=False,
-        ensure_new_rule=ensure_cb,
-    )
+    # Stage notify-state before mutating state.yaml/ledger so serialization, size-limit,
+    # and permission failures abort cleanly and the post-commit window narrows to one rename.
     notify_store.mark_pending_action_used(
         notifier=notifier_name,
         alert_key=alert_key,
         used_at=now_utc,
     )
     notify_store.prune_pending(now=now_utc)
-    notify_store.save(notify_state_path)
-    return True, res.beancount_updated
+    with notify_store.staged_save(notify_state_path) as commit_notify:
+        res = persist_verdict_mutation(
+            tx_id=tx.tx_id,
+            verdict=verdict,  # type: ignore[arg-type]
+            reviewed_at=sync_date,
+            canceled_at=eff_canceled_at,
+            fingerprint=canonical_fp,
+            merchant_key=canonical_mkey,
+            subscription_slug=slug if verdict == "cancel" else None,
+            note="via ha-push",
+            state_path=state_path,
+            cfg=cfg,
+            target_path=bean_target,
+            fmt="beancount" if bean_target is not None else "auto",
+            write_beancount=bean_target is not None,
+            resolve_from_ledger=False,
+            ensure_new_rule=ensure_cb,
+            preserve_existing_canceled_at=True,
+        )
+        commit_notify()
+    return True, (res.beancount_updated or res.subs_bean_updated)
 
 
 def sync_home_assistant_inbox(
@@ -361,11 +371,13 @@ def sync_home_assistant_inbox(
     now_utc: datetime.datetime | None = None,
     sync_date: datetime.date | None = None,
     emit_stdout: Callable[[str], object] | None = None,
+    emit_stderr: Callable[[str], object] | None = None,
 ) -> HaSyncReport:
     """Pull open SpendComb actions from Local To-do, verify, persist, and clean up inbox items."""
     eff_now = datetime.datetime.now(datetime.UTC) if now_utc is None else now_utc
     eff_date = sync_date or eff_now.date()
     write_out = emit_stdout or (lambda _msg: None)
+    write_err = emit_stderr or (lambda _msg: None)
 
     # Fetch inbox strictly outside all file locks.
     raw_items = client.get_items(inbox_entity)
@@ -386,6 +398,7 @@ def sync_home_assistant_inbox(
 
     if not write:
         notify_store = NotifyStateStore.load(notify_state_path)
+        dry_burned: set[tuple[str, str]] = set()
         for item in candidates:
             ver = verify_action_id(
                 item.summary,
@@ -402,9 +415,13 @@ def sync_home_assistant_inbox(
                 already_used += 1
             else:
                 assert ver.alert_key is not None and ver.verdict is not None
-                if _resolve_action_target(ver.alert_key, snapshot, cfg) is None:
+                burn_key = (notifier_name, ver.alert_key)
+                if burn_key in dry_burned:
+                    already_used += 1
+                elif _resolve_action_target(ver.alert_key, snapshot, cfg) is None:
                     deferred += 1
                 else:
+                    dry_burned.add(burn_key)
                     recorded += 1
                     write_out(f"Dry run: would record {ver.verdict} for {ver.alert_key}.\n")
         return HaSyncReport(
@@ -419,7 +436,7 @@ def sync_home_assistant_inbox(
         )
 
     for item in candidates:
-        bean_updated = False
+        ledger_updated = False
         try:
             # Strict lock order: notify-state lock BEFORE state.yaml and Beancount locks.
             with state_file_lock(notify_state_path):
@@ -443,7 +460,7 @@ def sync_home_assistant_inbox(
                     to_remove.append(item.uid)
                     continue
                 assert ver.alert_key is not None and ver.verdict is not None
-                did_record, bean_updated = _process_single_valid_action(
+                did_record, ledger_updated = _process_single_valid_action(
                     notifier_name=notifier_name,
                     alert_key=ver.alert_key,
                     verdict=ver.verdict,
@@ -462,24 +479,27 @@ def sync_home_assistant_inbox(
                 recorded += 1
                 to_remove.append(item.uid)
                 write_out(f"Recorded {ver.verdict} for {ver.alert_key}.\n")
-        except (SpendCombError, OSError, ValueError):
+        except (SpendCombError, http.client.HTTPException, OSError, ValueError) as exc:
             failed += 1
+            write_err(f"ha-sync item processing failed ({type(exc).__name__}).\n")
             continue
-        if bean_updated:
-            # Refresh line-number tx_ids after Beancount edits before the next item.
+        if ledger_updated:
+            # Refresh line-number tx_ids and rules after ledger edits; stop if refresh fails
+            # so later items are never matched against stale line-number IDs.
             try:
                 snapshot = load_snapshot()
-            except (SpendCombError, OSError, ValueError):
-                # Stale line-number tx_ids must not be reused; stop and retry next sync.
+            except (SpendCombError, http.client.HTTPException, OSError, ValueError) as exc:
                 failed += 1
+                write_err(f"ha-sync snapshot refresh failed ({type(exc).__name__}); stopping.\n")
                 break
 
-    # Remove processed items outside all file locks.
-    for uid in to_remove:
+    # Remove processed items outside all file locks (deduplicated by uid).
+    for uid in dict.fromkeys(to_remove):
         try:
             client.remove_item(inbox_entity, uid)
-        except (SpendCombError, OSError, ValueError):
+        except (SpendCombError, http.client.HTTPException, OSError, ValueError) as exc:
             failed += 1
+            write_err(f"ha-sync inbox removal failed ({type(exc).__name__}).\n")
 
     return HaSyncReport(
         recorded=recorded,

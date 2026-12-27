@@ -887,6 +887,8 @@ def _validate_notifier_url_syntax(name: str, ncfg: NotifierConfig, url: str) -> 
 
 def _resolve_notifier_env(
     selected: Sequence[tuple[str, NotifierConfig]],
+    *,
+    require_review_url: bool = True,
 ) -> dict[str, dict[str, str | None]]:
     resolved: dict[str, dict[str, str | None]] = {}
     for name, ncfg in selected:
@@ -914,7 +916,7 @@ def _resolve_notifier_env(
                 _require_env_value(name, ncfg.review_url_env).strip(),
                 context=f"Notifier {name!r} review_url",
             )
-            if ncfg.review_url_env is not None
+            if (require_review_url and ncfg.review_url_env is not None)
             else None
         )
         resolved[name] = {
@@ -1720,12 +1722,20 @@ def _handle_ha_sync(args: argparse.Namespace) -> int:
     notify_state_path = _resolve_notify_state_path(args, state_path)
     notifier_name, ncfg = select_inbox_notifier(cfg, getattr(args, "notifier", None))
     assert ncfg.inbox_entity is not None
-    creds = _resolve_notifier_env([(notifier_name, ncfg)])[notifier_name]
+    creds = _resolve_notifier_env([(notifier_name, ncfg)], require_review_url=False)[notifier_name]
     url = creds["url"] or ""
     token = creds["token"] or ""
     action_secret = creds["action_secret"] or ""
 
     if args.sandbox:
+        if getattr(args, "targets", ()) or getattr(args, "sources", ()):
+            raise ConfigurationError("--sandbox cannot be combined with targets or --source")
+        if getattr(args, "source_formats", ()):
+            raise ConfigurationError("--source-format cannot be used with --sandbox")
+        if cfg.csv_preset is not None:
+            raise ConfigurationError("--csv-preset cannot be used with --sandbox")
+        if cfg.csv_rules is not None:
+            raise ConfigurationError("--csv-rules cannot be used with --sandbox")
         bean_target: Path | None = None
         source_specs: list[tuple[Path | str, str]] = []
     else:
@@ -1793,6 +1803,7 @@ def _handle_ha_sync(args: argparse.Namespace) -> int:
         bean_target=bean_target,
         write=bool(args.write),
         emit_stdout=lambda msg: sys.stdout.write(msg),
+        emit_stderr=lambda msg: sys.stderr.write(msg),
     )
     mode = "Dry run" if report.dry_run else "Applied"
     sys.stderr.write(

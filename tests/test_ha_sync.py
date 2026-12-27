@@ -658,3 +658,294 @@ def test_ha_sync_beancount_preserves_canceled_at_and_handles_multisource(
     assert 'status: "canceled"' in subs_after_ms.split('"feedsub"', 1)[1]
     assert 'expected_refund: "6.00"' in subs_after_ms.split('"feedsub"', 1)[1]
     assert 'refund_due_by: "2026-12-01"' in subs_after_ms.split('"feedsub"', 1)[1]
+
+
+def test_ha_sync_adversarial_regressions_http_staged_snapshot_dup_and_sandbox(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import http.client
+    import urllib.error
+
+    from spendcomb.beancount_mutations import ensure_canceled_subscription_rule
+    from spendcomb.ha_sync import SyncScanSnapshot, sync_home_assistant_inbox
+    from spendcomb.models import Transaction
+
+    # Whitespace-only token rejected in direct constructor.
+    with pytest.raises(ConfigurationError):
+        HomeAssistantTodoClient("http://127.0.0.1:8123", "   ", allow_local_targets=True)
+
+    # HTTPException (BadStatusLine, IncompleteRead), URLError, and HTTPError (closed cleanly).
+    closed_flag = {"closed": False}
+
+    class _TrackedHTTPError(urllib.error.HTTPError):
+        def close(self) -> None:
+            closed_flag["closed"] = True
+            super().close()
+
+    with patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"):
+        client = HomeAssistantTodoClient("https://homeassistant.example", "tok-adv")
+    for err in (
+        http.client.BadStatusLine("BAD\r\nSECRET"),
+        http.client.IncompleteRead(b"partial-secret"),
+        urllib.error.URLError("dns fail"),
+        _TrackedHTTPError("https://homeassistant.example", 502, "bad gw", {}, BytesIO(b"")),  # type: ignore[arg-type]
+    ):
+
+        class _ErrOpener:
+            def __init__(self, exc: BaseException) -> None:
+                self._exc = exc
+
+            def open(self, *_a: object, **_k: object) -> Any:
+                raise self._exc
+
+        with (
+            patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"),
+            patch("spendcomb.ha_sync.build_safe_opener", return_value=_ErrOpener(err)),
+            pytest.raises(ConfigurationError) as exc_info,
+        ):
+            client.get_items("todo.spendcomb_inbox")
+        assert "SECRET" not in str(exc_info.value)
+        assert "partial-secret" not in str(exc_info.value)
+    assert closed_flag["closed"] is True
+
+    # Direct ensure_canceled_subscription_rule check (missing expected_amount fails closed).
+    s_direct = StateStore()
+    with pytest.raises(ConfigurationError):
+        ensure_canceled_subscription_rule(
+            s_direct,
+            slug="sub1",
+            canceled_at=datetime.date(2026, 12, 1),
+            expected_amount=None,
+            account="Liabilities:CardA",
+            currency="USD",
+            merchant_match="^sub1$",
+        )
+
+    # Duplicate uids, completed status ignored, dry-run sibling burn, and staged_save abort.
+    from spendcomb.models import Finding
+
+    tx1 = Transaction(
+        tx_id="t1",
+        posted_date=datetime.date(2026, 11, 1),
+        account="Liabilities:CardA",
+        payee="ShopX",
+        narration="x",
+        amount=Decimal("25.00"),
+        currency="USD",
+    )
+    f1 = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="Alert",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("25.00"),
+        event_date=datetime.date(2026, 11, 1),
+        tx_id="t1",
+        merchant_key="shopx",
+        alert_key="mad_outlier:111111111111111111111111",
+    )
+    f2 = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="Alert 2",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("26.00"),
+        event_date=datetime.date(2026, 11, 2),
+        tx_id="t2",
+        merchant_key="shopy",
+        alert_key="mad_outlier:222222222222222222222222",
+    )
+    ids1, rec1 = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key=f1.alert_key or "",
+        verdicts=("legit", "fraud"),
+        issued_at=_ISSUED_UTC,
+    )
+    ids2, rec2 = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key=f2.alert_key or "",
+        verdicts=("legit",),
+        issued_at=_ISSUED_UTC,
+    )
+    ns_path = tmp_path / "notify-state.yaml"
+    st_path = tmp_path / "state.yaml"
+    NotifyStateStore(pending_actions=[rec1, rec2]).save(ns_path)
+    cfg_path = tmp_path / "spendcomb.yaml"
+    _write_ha_cfg(cfg_path)
+    cfg = load_config(cfg_path)
+
+    # Dry-run simulates sibling burn (recorded=1, already_used=1) and ignores status=completed.
+    dry_items = [
+        {"uid": "u-done", "summary": ids1["legit"], "status": "completed"},
+        {"uid": "u-1a", "summary": ids1["legit"], "status": "needs_action"},
+        {"uid": "u-1b", "summary": ids1["fraud"], "status": "needs_action"},
+    ]
+    dry_opener = _FakeTodoOpener(dry_items)
+    with (
+        patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"),
+        patch("spendcomb.ha_sync.build_safe_opener", return_value=dry_opener),
+    ):
+        rep_dry = sync_home_assistant_inbox(
+            notifier_name="ha_home",
+            inbox_entity="todo.spendcomb_inbox",
+            action_secret=_TEST_HMAC_KEY,
+            client=client,
+            load_snapshot=lambda: SyncScanSnapshot(transactions=[tx1], findings=[f1], rules=()),
+            state_path=st_path,
+            notify_state_path=ns_path,
+            cfg=cfg,
+            bean_target=None,
+            write=False,
+            now_utc=_FIXED_UTC,
+        )
+    assert rep_dry.recorded == 1 and rep_dry.already_used == 1 and rep_dry.ignored == 1
+
+    # staged_save failure aborts BEFORE mutating state.yaml (zero verdicts written).
+    monkeypatch.setenv("SPENDCOMB_MAX_DOCUMENT_BYTES", "10")
+    st_opener = _FakeTodoOpener(
+        [{"uid": "u-stage", "summary": ids1["legit"], "status": "needs_action"}]
+    )
+    with (
+        patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"),
+        patch("spendcomb.ha_sync.build_safe_opener", return_value=st_opener),
+    ):
+        rep_st = sync_home_assistant_inbox(
+            notifier_name="ha_home",
+            inbox_entity="todo.spendcomb_inbox",
+            action_secret=_TEST_HMAC_KEY,
+            client=client,
+            load_snapshot=lambda: SyncScanSnapshot(transactions=[tx1], findings=[f1], rules=()),
+            state_path=st_path,
+            notify_state_path=ns_path,
+            cfg=cfg,
+            bean_target=None,
+            write=True,
+            now_utc=_FIXED_UTC,
+        )
+    monkeypatch.delenv("SPENDCOMB_MAX_DOCUMENT_BYTES", raising=False)
+    assert rep_st.failed == 1 and rep_st.recorded == 0
+    assert not st_path.exists()
+
+    # Duplicate uids only call remove_item once; expired items deduplicated.
+    exp_ids, exp_rec = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key="mad_outlier:333333333333333333333333",
+        verdicts=("legit",),
+        issued_at=_FIXED_UTC - datetime.timedelta(days=20),
+    )
+    ns_dup = tmp_path / "notify-dup.yaml"
+    NotifyStateStore(pending_actions=[exp_rec]).save(ns_dup)
+    dup_opener = _FakeTodoOpener(
+        [
+            {"uid": "u-dup", "summary": exp_ids["legit"], "status": "needs_action"},
+            {"uid": "u-dup", "summary": exp_ids["legit"], "status": "needs_action"},
+        ]
+    )
+    with (
+        patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"),
+        patch("spendcomb.ha_sync.build_safe_opener", return_value=dup_opener),
+    ):
+        rep_dup = sync_home_assistant_inbox(
+            notifier_name="ha_home",
+            inbox_entity="todo.spendcomb_inbox",
+            action_secret=_TEST_HMAC_KEY,
+            client=client,
+            load_snapshot=lambda: SyncScanSnapshot(transactions=[], findings=[], rules=()),
+            state_path=st_path,
+            notify_state_path=ns_dup,
+            cfg=cfg,
+            bean_target=None,
+            write=True,
+            now_utc=_FIXED_UTC,
+        )
+    assert rep_dup.failed == 0 and rep_dup.expired == 2
+    remove_reqs = [r for r in dup_opener.requests if r[0].endswith("/remove_item")]
+    assert len(remove_reqs) == 1
+
+    # Mid-batch load_snapshot failure breaks immediately after ledger_updated=True.
+    load_calls = {"n": 0}
+    tx2 = Transaction(
+        tx_id="t2",
+        posted_date=datetime.date(2026, 11, 2),
+        account="Liabilities:CardA",
+        payee="ShopY",
+        narration="y",
+        amount=Decimal("26.00"),
+        currency="USD",
+    )
+
+    def _flaky_load() -> SyncScanSnapshot:
+        load_calls["n"] += 1
+        if load_calls["n"] == 2:
+            raise OSError("disk hiccup")
+        return SyncScanSnapshot(transactions=[tx1, tx2], findings=[f1, f2], rules=())
+
+    from spendcomb.beancount_mutations import VerdictMutationResult
+
+    ns_brk = tmp_path / "notify-brk.yaml"
+    NotifyStateStore(pending_actions=[rec1, rec2]).save(ns_brk)
+    brk_opener = _FakeTodoOpener(
+        [
+            {"uid": "u-b1", "summary": ids1["legit"], "status": "needs_action"},
+            {"uid": "u-b2", "summary": ids2["legit"], "status": "needs_action"},
+        ]
+    )
+    with (
+        patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"),
+        patch("spendcomb.ha_sync.build_safe_opener", return_value=brk_opener),
+        patch(
+            "spendcomb.ha_sync.persist_verdict_mutation",
+            return_value=VerdictMutationResult("t1", False, "skipped", True, None),
+        ),
+    ):
+        rep_brk = sync_home_assistant_inbox(
+            notifier_name="ha_home",
+            inbox_entity="todo.spendcomb_inbox",
+            action_secret=_TEST_HMAC_KEY,
+            client=client,
+            load_snapshot=_flaky_load,
+            state_path=st_path,
+            notify_state_path=ns_brk,
+            cfg=cfg,
+            bean_target=None,
+            write=True,
+            now_utc=_FIXED_UTC,
+        )
+    assert rep_brk.recorded == 1 and rep_brk.failed == 1
+    assert [it["uid"] for it in brk_opener.items] == ["u-b2"]
+
+    # --sandbox rejects conflicting flags on empty inbox and ignores unset review_url_env.
+    rev_cfg = tmp_path / "rev.yaml"
+    rev_cfg.write_text(
+        "allow_local_targets: true\n"
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HS_URL\n"
+        "    token_env: TEST_HS_TOK\n"
+        "    action_secret_env: TEST_HS_ACT\n"
+        "    inbox_entity: todo.spendcomb_inbox\n"
+        "    review_url_env: TEST_UNSET_REV\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_HS_URL", "http://127.0.0.1:8123")
+    monkeypatch.setenv("TEST_HS_TOK", "tok-synth")
+    monkeypatch.setenv("TEST_HS_ACT", _TEST_HMAC_KEY)
+    monkeypatch.delenv("TEST_UNSET_REV", raising=False)
+    empty_opener = _FakeTodoOpener([])
+    with (
+        patch("spendcomb.ha_sync.resolve_pinned_address", return_value="127.0.0.1"),
+        patch("spendcomb.ha_sync.build_safe_opener", return_value=empty_opener),
+    ):
+        assert main(["ha-sync", "--sandbox", "--config", str(rev_cfg)]) == 0
+        assert main(["ha-sync", "--sandbox", "extra.csv", "--config", str(rev_cfg)]) == 1
+    capsys.readouterr()

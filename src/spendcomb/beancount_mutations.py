@@ -340,6 +340,7 @@ def _persist_verdict_beancount(
     write_beancount: bool,
     resolve_from_ledger: bool,
     ensure_new_rule: Callable[[StateStore, str, datetime.date], None] | None,
+    preserve_existing_canceled_at: bool = False,
 ) -> VerdictMutationResult:
     from spendcomb.adapters.beancount_adapter import (
         BeancountAdapter,
@@ -410,7 +411,24 @@ def _persist_verdict_beancount(
                 subs_slug_to_cancel = eff_slug
                 # Update state.yaml only if already defined there; never copy bean-only rules.
                 state_slug_arg = eff_slug if eff_slug in raw_store.subscriptions else None
-            elif ensure_new_rule is not None and eff_slug not in raw_store.subscriptions:
+                bean_rule = bean_by_slug[eff_slug].rule
+                if (
+                    preserve_existing_canceled_at
+                    and bean_rule.status == "canceled"
+                    and bean_rule.canceled_at is not None
+                ):
+                    eff_canceled_at = bean_rule.canceled_at
+            elif eff_slug in raw_store.subscriptions:
+                existing_state_rule = raw_store.subscriptions[eff_slug]
+                if (
+                    preserve_existing_canceled_at
+                    and existing_state_rule.status == "canceled"
+                    and existing_state_rule.canceled_at is not None
+                ):
+                    eff_canceled_at = existing_state_rule.canceled_at
+                elif ensure_new_rule is not None:
+                    ensure_new_rule(raw_store, eff_slug, eff_canceled_at)
+            elif ensure_new_rule is not None:
                 ensure_new_rule(raw_store, eff_slug, eff_canceled_at)
         rec = raw_store.record_verdict(
             tx_id=eff_tx_id,
@@ -461,6 +479,7 @@ def persist_verdict_mutation(
     write_beancount: bool = True,
     resolve_from_ledger: bool = False,
     ensure_new_rule: Callable[[StateStore, str, datetime.date], None] | None = None,
+    preserve_existing_canceled_at: bool = False,
 ) -> VerdictMutationResult:
     """Persist a verdict atomically across state.yaml and Beancount using strict lock order."""
     with state_file_lock(state_path):
@@ -484,11 +503,21 @@ def persist_verdict_mutation(
                 write_beancount=write_beancount,
                 resolve_from_ledger=resolve_from_ledger,
                 ensure_new_rule=ensure_new_rule,
+                preserve_existing_canceled_at=preserve_existing_canceled_at,
             )
         raw_store = StateStore.load(state_path)
         eff_canceled = canceled_at or reviewed_at
-        if verdict == "cancel" and subscription_slug is not None and ensure_new_rule is not None:
-            ensure_new_rule(raw_store, subscription_slug, eff_canceled)
+        if verdict == "cancel" and subscription_slug is not None:
+            existing_rule = raw_store.subscriptions.get(subscription_slug)
+            if (
+                preserve_existing_canceled_at
+                and existing_rule is not None
+                and existing_rule.status == "canceled"
+                and existing_rule.canceled_at is not None
+            ):
+                eff_canceled = existing_rule.canceled_at
+            elif ensure_new_rule is not None:
+                ensure_new_rule(raw_store, subscription_slug, eff_canceled)
         raw_store.record_verdict(
             tx_id=tx_id,
             fingerprint=fingerprint,
