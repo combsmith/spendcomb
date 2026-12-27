@@ -97,9 +97,7 @@ def test_html_staging_cross_row_sync_filter_persistence_and_yaml_import(
             .get_attribute("aria-pressed")
             == "true"
         )
-    tricky_note = (
-        "- lead: #tag 'q' \"dq\"\nline2 \x00\x07\x08\x0b\x0c\x1b\x7f\x85 end \u2028\u2029 😀"
-    )
+    tricky_note = "- lead: #tag 'q' \"dq\"\nline2 \x07\x08\x0b\x0c\x1b\x7f\x85 end \u2028\u2029 😀"
     tx4_rows.nth(0).locator(".stage-note").fill(tricky_note)
     assert tx4_rows.nth(1).locator(".stage-note").input_value() == tricky_note
 
@@ -417,8 +415,15 @@ def test_html_staging_multi_rule_tx_and_hostile_tx_id(
         == "true"
     )
 
-    hostile_row = page.locator("#findings-body tr").filter(has_text="Hostile tx id").first
+    hostile_row = page.locator("#findings-body tr").filter(has_text="Special chars").first
     _select_verdict(hostile_row, "Fraud")
+    # Set NUL via DOM property (Playwright fill() truncates at U+0000 in Firefox).
+    staged_note: str = hostile_row.locator(".stage-note").evaluate(
+        "el => { el.value = 'nul\\u0000end'; el.dispatchEvent(new Event('input')); "
+        "return el.value; }"
+    )
+    if session.engine_name != "firefox":
+        assert staged_note == "nul\x00end"
     yaml_text = page.locator("#patch-export-textarea").input_value()
     parsed = parse_verdict_patch(yaml_text)
     by_id = {v.tx_id: v for v in parsed.verdicts}
@@ -427,4 +432,5 @@ def test_html_staging_multi_rule_tx_and_hostile_tx_id(
     assert by_id["TX-MULTI"].merchant_key == "bigshop"
     assert by_id["TX-MULTI"].cadence == "annual"
     assert by_id[hostile_tx].verdict == "fraud"
+    assert (by_id[hostile_tx].note or "") == staged_note
     session.assert_clean()
