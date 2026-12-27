@@ -108,15 +108,30 @@ class _FakeHomeAssistantOpener:
         return _FakeResp(b"{}", status=404)
 
 
-def _eval_blueprint_condition(pattern: str, event_data: Any) -> bool:
-    if not isinstance(event_data, dict):
-        return False
-    action = event_data.get("action")
-    if not isinstance(action, str):
-        return False
-    if "\n" in action or "\r" in action:
-        return False
-    return re.match(pattern, action) is not None
+def _regex_match(value: Any, pattern: str) -> bool:
+    # Mirrors Home Assistant's `regex_match` template filter (re.match).
+    return re.match(pattern, str(value)) is not None
+
+
+def _eval_blueprint_condition(template: str, event_data: Any) -> bool:
+    """Render the blueprint's own condition template against a synthetic trigger."""
+    jinja2_sandbox = pytest.importorskip("jinja2.sandbox")
+    env = jinja2_sandbox.SandboxedEnvironment()
+    env.filters["regex_match"] = _regex_match
+    rendered = env.from_string(template).render(trigger={"event": {"data": event_data}})
+    return rendered.strip() == "True"
+
+
+def _blueprint_condition_template() -> str:
+    data = yaml.load(_BLUEPRINT_PATH.read_text(encoding="utf-8"), Loader=_BlueprintSafeLoader)  # noqa: S506
+    return str(data["conditions"][0]["value_template"])
+
+
+def _tap(fake_ha: _FakeHomeAssistantOpener, action_id: str) -> str:
+    """Simulate a phone tap: only events the blueprint condition accepts reach the inbox."""
+    event = {"action": action_id}
+    assert _eval_blueprint_condition(_blueprint_condition_template(), event) is True
+    return fake_ha.add_tap(action_id)
 
 
 def _collect_keys_and_non_doc_strings(node: Any, path: str = "") -> tuple[list[str], list[str]]:
@@ -211,8 +226,8 @@ def test_blueprint_syntax_and_action_filter_matches_action_tokens() -> None:
         android = {"action": action_id, "tag": "spendcomb_tag", "message": "alert"}
         # iOS shape
         ios = {"action": action_id, "action_data": {"ignored": True}, "sourceDeviceID": "ios-a"}
-        assert _eval_blueprint_condition(bp_pattern, android) is True
-        assert _eval_blueprint_condition(bp_pattern, ios) is True
+        assert _eval_blueprint_condition(template, android) is True
+        assert _eval_blueprint_condition(template, ios) is True
 
     sample_valid = ids["legit"]
     rejected_events: list[Any] = [
@@ -239,7 +254,7 @@ def test_blueprint_syntax_and_action_filter_matches_action_tokens() -> None:
         {"action": "UNLOCK_FRONT_DOOR"},
     ]
     for event_data in rejected_events:
-        assert _eval_blueprint_condition(bp_pattern, event_data) is False
+        assert _eval_blueprint_condition(template, event_data) is False
         if isinstance(event_data, dict) and isinstance(event_data.get("action"), str):
             assert ACTION_ID_RE.fullmatch(event_data["action"]) is None
 
@@ -449,9 +464,9 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         sibling_legit_action = next(
             btn["action"] for btn in b_hike["data"]["actions"] if btn["title"] == "Legit"
         )
-        fake_ha.add_tap(legit_action)
-        fake_ha.add_tap(fraud_action)
-        fake_ha.add_tap(cancel_action)
+        _tap(fake_ha, legit_action)
+        _tap(fake_ha, fraud_action)
+        _tap(fake_ha, cancel_action)
 
         # Verify event_date persistence, token/PII-free notify-state.yaml, and mode 0600.
         raw_ns = notify_state_path.read_text(encoding="utf-8")
@@ -541,8 +556,8 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         assert len(fake_ha.pushes) == push_count_before
 
         # Replay both sibling buttons to confirm single-use sibling-button burn E2E.
-        fake_ha.add_tap(sibling_fraud_action)
-        fake_ha.add_tap(sibling_legit_action)
+        _tap(fake_ha, sibling_fraud_action)
+        _tap(fake_ha, sibling_legit_action)
         capsys.readouterr()
         rc_resync = main(
             [
