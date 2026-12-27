@@ -1005,6 +1005,44 @@ def test_resolve_action_target_keeps_scan_slug_and_binds_event_date() -> None:
     assert _resolve_action_target("price_hike:1", snap, cfg, datetime.date(2026, 11, 28)) is None
 
 
+def test_resolve_action_target_rule_owned_uses_finding_owning_slug() -> None:
+    from dataclasses import replace
+
+    from spendcomb.config import SpendCombConfig
+    from spendcomb.ha_sync import SyncScanSnapshot, _resolve_action_target
+    from spendcomb.models import SubscriptionRule
+
+    snap = _review_findings_snapshot()
+    rules = [
+        SubscriptionRule(
+            slug=slug,
+            merchant_match="video",
+            account="Liabilities:CardA",
+            currency="USD",
+            cadence="monthly",
+            expected_amount=Decimal("10.00"),
+            status=status,
+            canceled_at=canceled_at,
+        )
+        for slug, status, canceled_at in (
+            ("a-stream", "active", None),
+            ("z-canceled", "canceled", datetime.date(2026, 10, 1)),
+        )
+    ]
+    finding = replace(
+        snap.findings[0],
+        rule_id="zombie_renewal",
+        alert_key="zombie_renewal:1",
+        merchant_key="z-canceled",
+        subscription_slug="z-canceled",
+    )
+    snap = SyncScanSnapshot(transactions=snap.transactions, findings=[finding], rules=rules)
+    resolved = _resolve_action_target("zombie_renewal:1", snap, SpendCombConfig())
+    assert resolved is not None
+    assert resolved[5] == "z-canceled"
+    assert resolved[6] is not None and resolved[6].slug == "z-canceled"
+
+
 def test_pending_action_event_date_roundtrips_in_notify_state(tmp_path: Path) -> None:
     _, rec = issue_action_ids(
         secret=_TEST_HMAC_KEY,

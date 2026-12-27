@@ -275,7 +275,8 @@ def _resolve_action_target(
     slug, _, matched_rule = resolve_subscription_slug(
         account=canonical_acct,
         currency=tx.currency,
-        merchant_label=canonical_mkey,
+        # Rule-owned findings carry their owning slug in merchant_key; match as the scan did.
+        merchant_label=(finding.merchant_key or canonical_mkey),
         rules=snapshot.rules,
         is_rule_owned=(finding.rule_id in _RULE_OWNED_RULES),
     )
