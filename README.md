@@ -119,7 +119,7 @@ Example entry in `subscriptions.bean`:
 ### Notifiers (Webhook & Home Assistant)
 
 - `spendcomb.notifiers.WebhookNotifier`: JSON webhook (signed with HMAC-SHA256 `X-SpendComb-Signature` when `secret` is configured) with DNS-pinned SSRF blocking (TLS 1.2+), severity floor, `alert_key` + `fingerprint` fields in each serialized finding, and deduplication recorded only after HTTP 2xx.
-- `spendcomb.notifiers.HomeAssistantNotifier`: REST API push / `persistent_notification` notifier with Bearer authentication, strict `^[a-z0-9_]{1,64}$` service-name validation, DNS-pinned SSRF blocking (TLS 1.2+), and local target support (`allow_local_targets: true`).
+- `spendcomb.notifiers.HomeAssistantNotifier`: REST API push / `persistent_notification` notifier with Bearer authentication, strict `^[a-z0-9_]{1,64}$` service-name validation (omit the `notify.` prefix), ordered case-sensitive `account_routing` globs matched after `account_aliases` (routing `refund_overdue` and `duplicate_subscription` to `default_service`), per-service chunked delivery with partial-failure retry, DNS-pinned SSRF blocking (TLS 1.2+), and local target support (`allow_local_targets: true`).
 
 Configure `notifiers:` in `spendcomb.yaml` using **environment variable names only** (`url_env`, `token_env`, `secret_env`; literal `url`, `base_url`, `token`, or `secret` keys fail closed without echoing values). Environment variables are read only when `--notify` sends (never during `load_config()` or `--dry-run-notify`):
 
@@ -134,7 +134,9 @@ notifiers:
     kind: "home_assistant"
     url_env: "SPENDCOMB_HA_URL"
     token_env: "SPENDCOMB_HA_TOKEN"
-    service: "persistent_notification"
+    default_service: "persistent_notification" # mutually exclusive with service
+    account_routing:
+      "Liabilities:CardA*": "mobile_app_card_a_phone"
     min_severity: "high"
 ```
 

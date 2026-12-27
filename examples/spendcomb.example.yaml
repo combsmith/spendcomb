@@ -53,6 +53,12 @@ notifiers:
     kind: "home_assistant"
     url_env: "SPENDCOMB_HA_URL"
     token_env: "SPENDCOMB_HA_TOKEN"
-    service: "persistent_notification"
+    # Use either service or default_service (not both). Service names omit the "notify." prefix.
+    default_service: "persistent_notification"
+    # Optional ordered case-sensitive globs matched after account_aliases.
+    # refund_overdue and duplicate_subscription always route to default_service.
+    account_routing:
+      "Liabilities:CardA*": "mobile_app_card_a_phone"
+      "Liabilities:CardB*": "mobile_app_card_b_phone"
     min_severity: "high"
     timeout: 10

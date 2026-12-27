@@ -924,6 +924,7 @@ def _build_notifier(
         url,
         creds["token"] or "",
         service=ncfg.service,
+        account_routing=ncfg.account_routing,
         allow_local_targets=allow_local_targets,
         min_severity=ncfg.min_severity,
         seen_fingerprints=seen_keys,
@@ -931,16 +932,31 @@ def _build_notifier(
     )
 
 
-def _write_dry_run_preview(name: str, batch: Sequence[tuple[str, Finding]]) -> None:
+def _write_dry_run_preview(
+    name: str,
+    batch: Sequence[tuple[str, Finding]],
+    *,
+    ncfg: NotifierConfig | None = None,
+) -> None:
+    from spendcomb.notifiers.home_assistant import resolve_ha_service
+
     if not batch:
         sys.stderr.write(f"Dry run [{name}]: would send 0 new alert(s).\n")
         return
     sys.stderr.write(f"Dry run [{name}]: would send {len(batch)} new alert(s):\n")
     for key, finding in batch:
+        svc_suffix = ""
+        if ncfg is not None and ncfg.kind == "home_assistant":
+            target = resolve_ha_service(
+                finding,
+                account_routing=ncfg.account_routing,
+                default_service=ncfg.service,
+            )
+            svc_suffix = f" service={terminal_safe_text(target)}"
         sys.stderr.write(
             f"  - [{finding.severity.upper()}] {terminal_safe_text(finding.rule_id)} "
             f"{finding.amount} {terminal_safe_text(finding.currency)} "
-            f"{finding.event_date.isoformat()} key={terminal_safe_text(key)}\n"
+            f"{finding.event_date.isoformat()} key={terminal_safe_text(key)}{svc_suffix}\n"
         )
 
 
@@ -1049,7 +1065,7 @@ def _dispatch_notifications(
                 min_severity=ncfg.min_severity,
                 seen_fingerprints=notify_store.seen_keys(name),
             )
-            _write_dry_run_preview(name, batch)
+            _write_dry_run_preview(name, batch, ncfg=ncfg)
         return True
     active_keys = {f.alert_key for f in result.findings if f.alert_key}
     all_ok = True

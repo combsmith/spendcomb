@@ -1545,3 +1545,327 @@ def test_notify_state_save_refuses_over_document_limit(
     with pytest.raises(InputLimitError):
         store.save(path)
     assert path.read_text() == before
+
+
+def test_ha_account_routing_config_validation_and_ordering(tmp_path: Path) -> None:
+    good = tmp_path / "good.yaml"
+    good.write_text(
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HA_URL\n"
+        "    token_env: TEST_HA_TOKEN\n"
+        "    default_service: mobile_app_shared_tablet\n"
+        "    account_routing:\n"
+        "      'Liabilities:CardA*': mobile_app_card_a_phone\n"
+        "      'Liabilities:CardB': mobile_app_card_b_phone\n"
+        "      'Liabilities:Card*': mobile_app_fallback_cards\n",
+        encoding="utf-8",
+    )
+    cfg = load_config(good)
+    ha = cfg.notifiers["ha_home"]
+    assert ha.service == "mobile_app_shared_tablet"
+    assert ha.account_routing == (
+        ("Liabilities:CardA*", "mobile_app_card_a_phone"),
+        ("Liabilities:CardB", "mobile_app_card_b_phone"),
+        ("Liabilities:Card*", "mobile_app_fallback_cards"),
+    )
+
+    both = tmp_path / "both.yaml"
+    both.write_text(
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HA_URL\n"
+        "    token_env: TEST_HA_TOKEN\n"
+        "    service: mobile_app_a\n"
+        "    default_service: mobile_app_b\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="default_service"):
+        load_config(both)
+
+    notify_prefix = tmp_path / "prefix.yaml"
+    notify_prefix.write_text(
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HA_URL\n"
+        "    token_env: TEST_HA_TOKEN\n"
+        "    account_routing:\n"
+        "      'Liabilities:CardA': notify.mobile_app_card_a_phone\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match=r"ha_home.*account_routing.*notify\."):
+        load_config(notify_prefix)
+
+    for label, yaml_body in (
+        ("bad_def", "    default_service: 'BAD-NAME'\n"),
+        ("bad_type", "    account_routing: ['not-a-map']\n"),
+        ("empty_pat", "    account_routing:\n      '': mobile_app_a\n"),
+        ("ws_pat", "    account_routing:\n      '   ': mobile_app_a\n"),
+        ("non_str_svc", "    account_routing:\n      'Liabilities:*': 123\n"),
+    ):
+        p = tmp_path / f"{label}.yaml"
+        p.write_text(
+            "notifiers:\n"
+            "  ha_home:\n"
+            "    kind: home_assistant\n"
+            "    url_env: TEST_HA_URL\n"
+            "    token_env: TEST_HA_TOKEN\n" + yaml_body,
+            encoding="utf-8",
+        )
+        with pytest.raises(ConfigurationError, match="ha_home"):
+            load_config(p)
+
+
+def test_ha_account_routing_end_to_end_partial_retry_and_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from spendcomb.notifiers.home_assistant import resolve_ha_service
+
+    # Case-sensitive glob order + refund_overdue/duplicate_subscription forced to default.
+    routing = (
+        ("Liabilities:CardA*", "mobile_app_card_a_phone"),
+        ("Liabilities:CardB", "mobile_app_card_b_phone"),
+    )
+
+    def _f(rule_id: str, account: str, idx: int) -> Finding:
+        return Finding(
+            rule_id=rule_id,
+            severity="high",
+            title=f"Title {idx}",
+            detail="Detail",
+            account=account,
+            currency="USD",
+            amount=Decimal("25.00"),
+            event_date=datetime.date(2026, 11, idx + 1),
+            tx_id=f"tx-r-{idx}",
+            merchant_key=f"m{idx}",
+            alert_key=f"{rule_id}:{idx:024x}",
+        )
+
+    assert (
+        resolve_ha_service(
+            _f("price_hike", "Liabilities:CardA", 1),
+            account_routing=routing,
+            default_service="mobile_app_shared",
+        )
+        == "mobile_app_card_a_phone"
+    )
+    assert (
+        resolve_ha_service(
+            _f("price_hike", "liabilities:carda", 2),
+            account_routing=routing,
+            default_service="mobile_app_shared",
+        )
+        == "mobile_app_shared"
+    )
+    assert (
+        resolve_ha_service(
+            _f("refund_overdue", "Liabilities:CardA", 3),
+            account_routing=routing,
+            default_service="mobile_app_shared",
+        )
+        == "mobile_app_shared"
+    )
+    assert (
+        resolve_ha_service(
+            _f("duplicate_subscription", "Liabilities:CardB", 4),
+            account_routing=routing,
+            default_service="mobile_app_shared",
+        )
+        == "mobile_app_shared"
+    )
+
+    # Full CLI test with account alias, two mapped cards, one unmapped, and one refund_overdue.
+    csv_path = tmp_path / "cards.csv"
+    csv_path.write_text(
+        "date,account,payee,narration,amount,currency,status,tx_id\n"
+        "2026-09-01,Assets:Checking,WarmupShop,Seed,10.00,USD,posted,R-W0\n"
+        "2026-11-01,Card Ending 1111,ShopA,Big A,400.00,USD,posted,R-A1\n"
+        "2026-11-02,Liabilities:CardB,ShopB,Big B,410.00,USD,posted,R-B1\n"
+        "2026-11-03,Liabilities:OtherCard,ShopC,Big C,420.00,USD,posted,R-C1\n",
+        encoding="utf-8",
+    )
+    state_path = tmp_path / "state.yaml"
+    StateStore(
+        subscriptions={
+            "oldsub": SubscriptionRule(
+                slug="oldsub",
+                merchant_match="oldsub",
+                account="Liabilities:CardA",
+                currency="USD",
+                cadence="monthly",
+                expected_amount=Decimal("15.00"),
+                status="canceled",
+                canceled_at=datetime.date(2026, 10, 1),
+                expected_refund=Decimal("15.00"),
+                refund_due_by=datetime.date(2026, 10, 20),
+            )
+        }
+    ).save(state_path)
+    cfg_path = tmp_path / "spendcomb.yaml"
+    cfg_path.write_text(
+        "allow_local_targets: true\n"
+        "account_aliases:\n"
+        "  'Card Ending 1111': 'Liabilities:CardA'\n"
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_SC_HA_URL\n"
+        "    token_env: TEST_SC_HA_TOKEN\n"
+        "    min_severity: medium\n"
+        "    default_service: mobile_app_shared\n"
+        "    account_routing:\n"
+        "      'Liabilities:CardA*': mobile_app_card_a_phone\n"
+        "      'Liabilities:CardB': mobile_app_card_b_phone\n",
+        encoding="utf-8",
+    )
+    notify_state = tmp_path / "notify-state.yaml"
+
+    # Dry-run shows target service per alert with zero env/DNS/HTTP/writes.
+    monkeypatch.delenv("TEST_SC_HA_URL", raising=False)
+    monkeypatch.delenv("TEST_SC_HA_TOKEN", raising=False)
+    with (
+        patch("spendcomb.notifiers.home_assistant.resolve_pinned_address") as dns_mock,
+        patch("spendcomb.notifiers.home_assistant.build_safe_opener") as op_mock,
+    ):
+        rc_dry = main(
+            [
+                "scan",
+                str(csv_path),
+                "--state",
+                str(state_path),
+                "--config",
+                str(cfg_path),
+                "--as-of",
+                "2026-11-10",
+                "--notify",
+                "ha_home",
+                "--dry-run-notify",
+            ]
+        )
+    assert rc_dry == 0
+    dns_mock.assert_not_called()
+    op_mock.assert_not_called()
+    assert not notify_state.exists()
+    dry_err = capsys.readouterr().err
+    assert "service=mobile_app_card_a_phone" in dry_err
+    assert "service=mobile_app_card_b_phone" in dry_err
+    assert "service=mobile_app_shared" in dry_err
+
+    # Partial failure: CardB fails (503); CardA and shared succeed and persist.
+    monkeypatch.setenv("TEST_SC_HA_URL", "http://127.0.0.1:8123")
+    monkeypatch.setenv("TEST_SC_HA_TOKEN", "ha-tok-synth")
+    sent_by_svc: dict[str, list[str]] = {}
+
+    class _PerServiceOpener:
+        def __init__(self, *, fail_b: bool) -> None:
+            self.fail_b = fail_b
+
+        def open(self, req: Any, timeout: float = 10.0) -> Any:
+            svc = req.full_url.rsplit("/", 1)[-1]
+            body = json.loads(req.data.decode("utf-8"))
+            sent_by_svc.setdefault(svc, []).append(body["message"])
+            status = 503 if (self.fail_b and svc == "mobile_app_card_b_phone") else 200
+            if status >= 400:
+                import urllib.error
+
+                raise urllib.error.HTTPError(req.full_url, status, "err", {}, BytesIO(b""))  # type: ignore[arg-type]
+
+            class _Resp:
+                def __init__(self) -> None:
+                    self.status = status
+                    self._done = False
+
+                def getcode(self) -> int:
+                    return self.status
+
+                def read(self, _n: int = -1) -> bytes:
+                    if self._done:
+                        return b""
+                    self._done = True
+                    return b"{}"
+
+                def close(self) -> None:
+                    return None
+
+                def __enter__(self) -> Any:
+                    return self
+
+                def __exit__(self, *args: object) -> None:
+                    return None
+
+            return _Resp()
+
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_PerServiceOpener(fail_b=True),
+        ),
+    ):
+        rc1 = main(
+            [
+                "scan",
+                str(csv_path),
+                "--state",
+                str(state_path),
+                "--config",
+                str(cfg_path),
+                "--as-of",
+                "2026-11-10",
+                "--notify",
+                "ha_home",
+            ]
+        )
+    assert rc1 == 1
+    assert set(sent_by_svc) == {
+        "mobile_app_card_a_phone",
+        "mobile_app_card_b_phone",
+        "mobile_app_shared",
+    }
+    assert "shopa" in sent_by_svc["mobile_app_card_a_phone"][0]
+    assert "shopb" not in sent_by_svc["mobile_app_card_a_phone"][0]
+    assert "oldsub" not in sent_by_svc["mobile_app_card_a_phone"][0]
+    assert "shopb" in sent_by_svc["mobile_app_card_b_phone"][0]
+    assert "shopc" in sent_by_svc["mobile_app_shared"][0]
+    assert "oldsub" in sent_by_svc["mobile_app_shared"][0]
+    assert "shopa" not in sent_by_svc["mobile_app_shared"][0]
+    assert len(NotifyStateStore.load(notify_state).seen_keys("ha_home")) == 3
+
+    # Retry sends ONLY CardB.
+    sent_by_svc.clear()
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="127.0.0.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_PerServiceOpener(fail_b=False),
+        ),
+    ):
+        rc2 = main(
+            [
+                "scan",
+                str(csv_path),
+                "--state",
+                str(state_path),
+                "--config",
+                str(cfg_path),
+                "--as-of",
+                "2026-11-10",
+                "--notify",
+                "ha_home",
+            ]
+        )
+    assert rc2 == 0
+    assert list(sent_by_svc) == ["mobile_app_card_b_phone"]
+    assert len(NotifyStateStore.load(notify_state).seen_keys("ha_home")) == 4
