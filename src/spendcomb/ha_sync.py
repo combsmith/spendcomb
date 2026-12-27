@@ -470,7 +470,9 @@ def sync_home_assistant_inbox(
             try:
                 snapshot = load_snapshot()
             except (SpendCombError, OSError, ValueError):
+                # Stale line-number tx_ids must not be reused; stop and retry next sync.
                 failed += 1
+                break
 
     # Remove processed items outside all file locks.
     for uid in to_remove:
