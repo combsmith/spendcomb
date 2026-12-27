@@ -265,7 +265,9 @@ def _resolve_action_target(
             snapshot.transactions,
             tx_id=finding.tx_id,
             supplied_fp=finding.fingerprint or "",
-            account_aliases=cfg.account_aliases,
+            # Snapshot accounts are already alias-reconciled; reapplying chained aliases
+            # would yield a fingerprint the engine never computed.
+            account_aliases=None,
             merchant_aliases=cfg.merchant_aliases,
             subscriptions=snapshot.rules,
         )
