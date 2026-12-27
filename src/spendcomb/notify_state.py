@@ -30,7 +30,7 @@ from spendcomb.sanitizers import validate_iso_date
 DEFAULT_NOTIFY_TTL_DAYS = 90
 _ALLOWED_TOP_KEYS = frozenset({"version", "notifiers", "pending_actions"})
 _REQUIRED_PENDING_KEYS = frozenset({"alert_key", "notifier", "issued_at", "expires_at"})
-_ALLOWED_PENDING_KEYS = _REQUIRED_PENDING_KEYS | frozenset({"used_at"})
+_ALLOWED_PENDING_KEYS = _REQUIRED_PENDING_KEYS | frozenset({"used_at", "event_date"})
 
 
 def _parse_last_seen(raw: Any, notifier_name: str, key: str) -> datetime.date:
@@ -122,6 +122,9 @@ def _parse_pending_actions(raw_pending: Any, path: Path) -> list[PendingActionRe
             if "used_at" in entry
             else None
         )
+        event_date: datetime.date | None = None
+        if "event_date" in entry:
+            event_date = _parse_last_seen(entry["event_date"], "pending_actions", "event_date")
         try:
             records.append(
                 PendingActionRecord(
@@ -130,6 +133,7 @@ def _parse_pending_actions(raw_pending: Any, path: Path) -> list[PendingActionRe
                     issued_at=issued_at,
                     expires_at=expires_at,
                     used_at=used_at,
+                    event_date=event_date,
                 )
             )
         except ValueError as exc:
@@ -273,6 +277,8 @@ class NotifyStateStore:
                 }
                 if rec.used_at is not None:
                     row["used_at"] = format_utc_z(rec.used_at)
+                if rec.event_date is not None:
+                    row["event_date"] = rec.event_date.isoformat()
                 pending_rows.append(row)
             payload["pending_actions"] = pending_rows
         return yaml.safe_dump(payload, sort_keys=False)

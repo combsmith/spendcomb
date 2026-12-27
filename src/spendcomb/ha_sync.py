@@ -245,12 +245,19 @@ def _resolve_action_target(
     alert_key: str,
     snapshot: SyncScanSnapshot,
     cfg: SpendCombConfig,
+    event_date: datetime.date | None = None,
 ) -> tuple[Finding, str, str, Transaction, str, str, SubscriptionRule | None] | None:
-    """Resolve an alert_key to its unique finding, canonical tx, and subscription rule."""
+    """Resolve an alert_key to its unique finding, canonical tx, and subscription rule.
+
+    When ``event_date`` (the date shown in the push) is given, the current finding must be for
+    that same event; a later same-keyed renewal is deferred, never mis-attributed.
+    """
     matches = [f for f in snapshot.findings if f.alert_key == alert_key]
     if len(matches) != 1:
         return None
     finding = matches[0]
+    if event_date is not None and finding.event_date != event_date:
+        return None
     if not finding.tx_id or not finding.tx_id.strip():
         return None
     try:
@@ -272,6 +279,9 @@ def _resolve_action_target(
         rules=snapshot.rules,
         is_rule_owned=(finding.rule_id in _RULE_OWNED_RULES),
     )
+    if matched_rule is None and finding.subscription_slug:
+        # Keep the scan's collision-safe slug (aliases that slugify identically).
+        slug = finding.subscription_slug
     return finding, canonical_fp, canonical_mkey, tx, canonical_acct, slug, matched_rule
 
 
@@ -280,6 +290,7 @@ def _process_single_valid_action(
     notifier_name: str,
     alert_key: str,
     verdict: str,
+    event_date: datetime.date | None = None,
     snapshot: SyncScanSnapshot,
     notify_store: NotifyStateStore,
     notify_state_path: Path,
@@ -290,7 +301,7 @@ def _process_single_valid_action(
     now_utc: datetime.datetime,
 ) -> tuple[bool, bool]:
     """Persist one verified action inside notify-state lock; return (recorded, bean_updated)."""
-    resolved = _resolve_action_target(alert_key, snapshot, cfg)
+    resolved = _resolve_action_target(alert_key, snapshot, cfg, event_date)
     if resolved is None:
         return False, False
     finding, canonical_fp, canonical_mkey, tx, canonical_acct, slug, matched_rule = resolved
@@ -418,7 +429,15 @@ def sync_home_assistant_inbox(
                 burn_key = (notifier_name, ver.alert_key)
                 if burn_key in dry_burned:
                     already_used += 1
-                elif _resolve_action_target(ver.alert_key, snapshot, cfg) is None:
+                elif (
+                    _resolve_action_target(
+                        ver.alert_key,
+                        snapshot,
+                        cfg,
+                        ver.record.event_date if ver.record else None,
+                    )
+                    is None
+                ):
                     deferred += 1
                 else:
                     dry_burned.add(burn_key)
@@ -464,6 +483,7 @@ def sync_home_assistant_inbox(
                     notifier_name=notifier_name,
                     alert_key=ver.alert_key,
                     verdict=ver.verdict,
+                    event_date=ver.record.event_date if ver.record else None,
                     snapshot=snapshot,
                     notify_store=notify_store,
                     notify_state_path=notify_state_path,

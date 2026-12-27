@@ -949,3 +949,72 @@ def test_ha_sync_adversarial_regressions_http_staged_snapshot_dup_and_sandbox(
         assert main(["ha-sync", "--sandbox", "--config", str(rev_cfg)]) == 0
         assert main(["ha-sync", "--sandbox", "extra.csv", "--config", str(rev_cfg)]) == 1
     capsys.readouterr()
+
+
+def _review_findings_snapshot() -> Any:
+    from spendcomb.ha_sync import SyncScanSnapshot
+    from spendcomb.models import Finding, Transaction
+
+    txs = [
+        Transaction(
+            tx_id="T1",
+            posted_date=datetime.date(2026, 12, d),
+            account="Liabilities:CardA",
+            payee=payee,
+            narration="Sub",
+            amount=Decimal("10.00"),
+            currency="USD",
+        )
+        for d, payee in ((1, "video/sub"), (2, "video sub"))
+    ]
+    txs = [Transaction(**{**t.__dict__, "tx_id": f"T{i}"}) for i, t in enumerate(txs, start=1)]
+    findings = [
+        Finding(
+            rule_id="price_hike",
+            severity="medium",
+            title="x",
+            detail="x",
+            account="Liabilities:CardA",
+            currency="USD",
+            amount=Decimal("10.00"),
+            event_date=t.posted_date,
+            tx_id=t.tx_id,
+            merchant_key=t.payee,
+            fingerprint=None,
+            alert_key=f"price_hike:{i}",
+            subscription_slug=slug,
+        )
+        for i, (t, slug) in enumerate(zip(txs, ("video-sub-a", "video-sub-b"), strict=True), 1)
+    ]
+    return SyncScanSnapshot(transactions=txs, findings=findings, rules=[])
+
+
+def test_resolve_action_target_keeps_scan_slug_and_binds_event_date() -> None:
+    from spendcomb.config import SpendCombConfig
+    from spendcomb.ha_sync import _resolve_action_target
+
+    snap = _review_findings_snapshot()
+    cfg = SpendCombConfig()
+    first = _resolve_action_target("price_hike:1", snap, cfg)
+    second = _resolve_action_target("price_hike:2", snap, cfg)
+    assert first is not None and second is not None
+    assert first[5] == "video-sub-a"
+    assert second[5] == "video-sub-b"
+    # Event-date binding: matching date resolves, a different (later) event defers.
+    assert _resolve_action_target("price_hike:1", snap, cfg, datetime.date(2026, 12, 1))
+    assert _resolve_action_target("price_hike:1", snap, cfg, datetime.date(2026, 11, 28)) is None
+
+
+def test_pending_action_event_date_roundtrips_in_notify_state(tmp_path: Path) -> None:
+    _, rec = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key="price_hike:1",
+        verdicts=("legit",),
+        issued_at=_ISSUED_UTC,
+        event_date=datetime.date(2026, 11, 28),
+    )
+    path = tmp_path / "notify-state.yaml"
+    NotifyStateStore(pending_actions=[rec]).save(path)
+    loaded = NotifyStateStore.load(path)
+    assert loaded.pending_actions[0].event_date == datetime.date(2026, 11, 28)
