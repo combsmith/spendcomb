@@ -341,6 +341,7 @@ def test_html_staging_duplicate_refund_slug_conflict_and_ambiguous_target_note(
     assert "Ambiguous or non-.bean target" in (
         page.locator("#verdict-import-note").text_content() or ""
     )
+    assert "--csv-amount-sign" in (page.locator("#verdict-import-note").text_content() or "")
     session.assert_clean()
 
 
@@ -384,7 +385,7 @@ def test_html_staging_multi_rule_tx_and_hostile_tx_id(
             severity="high",
             title="Hostile tx id",
             detail="Special chars",
-            account="Liabilities:CardB",
+            account="Expenses:𠮷野",
             currency="USD",
             amount=Decimal("42.00"),
             event_date=datetime.date(2026, 11, 16),

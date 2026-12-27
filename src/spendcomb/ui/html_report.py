@@ -234,7 +234,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   const controlCharRe = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\u202a-\u202e\u2066-\u2069]/;
   const identForbiddenRe =
-    /[\u0000-\u001f\u007f-\u009f\ud800-\udfff\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u061c]/;
+    /[\u0000-\u001f\u007f-\u009f\ud800-\udfff\u200e\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\u061c]/u;
   const positiveDecRe = /^(?=.*[1-9])\d+(\.\d+)?([eE][+-]?\d+)?$/;
   const refundAmountRe = /^(?=.*[1-9])\d+(\.\d{1,4})?$/;
   const isoDateRe = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -546,13 +546,16 @@ _HTML_TEMPLATE = r"""<!doctype html>
       stateArg +
       targetArg +
       " -- 'verdicts-patch.yaml'";
-    let note = "";
+    const optsNote =
+      "Re-apply any scan options used when creating this report " +
+      "(for example --csv-amount-sign, --csv-preset, --csv-rules, --source, or --config).";
+    let note = optsNote;
     if (data.beancount_target_ambiguous) {
       note =
-        "Ambiguous or non-.bean target; " +
-        "replace <SOURCE> with your primary .bean file.";
+        "Ambiguous or non-.bean target; replace <SOURCE> with your primary .bean file. " +
+        optsNote;
     } else if (!data.target_path) {
-      note = "Replace <SOURCE> with the scanned source file (or add --allow-stale).";
+      note = "Replace <SOURCE> with the scanned source file (or add --allow-stale). " + optsNote;
     }
     return { cmd: cmd, note: note };
   }
