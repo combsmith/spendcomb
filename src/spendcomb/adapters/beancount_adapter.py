@@ -64,6 +64,17 @@ class _FileSnapshot:
 
 
 @dataclass(frozen=True)
+class VerdictBatchPlan:
+    """Prepared multi-file Beancount verdict annotations from one ledger load."""
+
+    edits_by_path: dict[Path, tuple[str, str]]
+    annotated: int
+    unchanged: int
+    skipped_no_tx: int
+    skipped_multiline: int
+
+
+@dataclass(frozen=True)
 class _TxLocation:
     target: Path
     lineno: int
@@ -716,6 +727,56 @@ def _apply_batch_provenance(
         eff_remove.append("spendcomb_tagged")
 
 
+def _find_unquoted_semicolon(rest: str) -> int:
+    in_quotes = False
+    escaped = False
+    for idx, ch in enumerate(rest):
+        if escaped:
+            escaped = False
+        elif in_quotes:
+            escaped = ch == "\\"
+            if ch == '"':
+                in_quotes = False
+        elif ch == '"':
+            in_quotes = True
+        elif ch == ";":
+            return idx
+    return len(rest)
+
+
+def _split_meta_value_and_tail(line: str) -> tuple[str, str, str] | None:
+    """Split a single metadata line into (prefix, value_token, trailing_comment_and_eol)."""
+    eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+    body = line[: len(line) - len(eol)] if eol else line
+    match = re.match(r"^([ \t]+[a-z][a-z0-9_-]*:[ \t]*)(.*)$", body)
+    if not match:
+        return None
+    prefix, rest = match.group(1), match.group(2)
+    end_idx = _find_unquoted_semicolon(rest)
+    val_stripped = rest[:end_idx].rstrip(" \t")
+    return prefix, val_stripped, rest[len(val_stripped) :] + eol
+
+
+def _plan_existing_meta_replacement(
+    lines: Sequence[str],
+    start: int,
+    end: int,
+    *,
+    formatted: str,
+    quoted: str,
+) -> tuple[int, int, list[str]] | None:
+    if end - start == 1:
+        parts = _split_meta_value_and_tail(lines[start])
+        if parts is not None:
+            prefix, existing_val, tail = parts
+            if existing_val == quoted:
+                return None
+            return (start, end, [f"{prefix}{quoted}{tail}"])
+    if lines[start:end] != [formatted]:
+        return (start, end, [formatted])
+    return None
+
+
 def _update_metadata_block(
     lines: list[str],
     header_idx: int,
@@ -728,19 +789,22 @@ def _update_metadata_block(
     indent, meta_spans = _index_metadata_block(lines, header_idx)
     replacements: list[tuple[int, int, list[str]]] = []
     to_insert: list[str] = []
-    remove_set = set(keys_to_remove)
-    for raw_key in remove_set:
+    for raw_key in set(keys_to_remove):
         if raw_key in meta_spans and raw_key not in metadata:
             start, end = meta_spans[raw_key]
             replacements.append((start, end, []))
     for raw_key, raw_val in metadata.items():
         if not _META_KEY_RE.match(raw_key):
             raise ValueError(f"Invalid Beancount metadata key: {raw_key!r}")
-        formatted = f"{indent}{raw_key}: {quote_beancount_string(raw_val)}{eol}"
+        quoted = quote_beancount_string(raw_val)
+        formatted = f"{indent}{raw_key}: {quoted}{eol}"
         if raw_key in meta_spans:
             start, end = meta_spans[raw_key]
-            if lines[start:end] != [formatted]:
-                replacements.append((start, end, [formatted]))
+            repl = _plan_existing_meta_replacement(
+                lines, start, end, formatted=formatted, quoted=quoted
+            )
+            if repl is not None:
+                replacements.append(repl)
         else:
             to_insert.append(formatted)
     if not replacements and not to_insert:
@@ -959,6 +1023,107 @@ class BeancountAdapter:
                         fp_matches.append(loc)
         return fp_matches[0] if len(fp_matches) == 1 else None
 
+    def _apply_annotation_to_lines(
+        self,
+        lines: list[str],
+        loc: _TxLocation,
+        *,
+        tags: Sequence[str] = (),
+        tags_to_remove: Sequence[str] = (),
+        metadata: dict[str, str] | None = None,
+        keys_to_remove: Sequence[str] = (),
+        flag: bool | None = None,
+        unflag: bool = False,
+        unflag_only_if_prior_fraud: bool = False,
+        only_remove_owned_anomaly: bool = False,
+        track_verdict_provenance: bool = False,
+        is_fraud_verdict: bool = False,
+    ) -> str:
+        header_idx = loc.lineno - 1
+        if header_idx < 0 or header_idx >= len(lines):
+            return "multiline"
+        use_flag = self._resolve_annotation_flag(flag=flag, unflag=unflag)
+        orig_header = lines[header_idx]
+        owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = _resolve_header_actions(
+            loc,
+            tags_to_remove=tags_to_remove,
+            flag_transactions=self.flag_transactions,
+            unflag=unflag,
+            unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
+            only_remove_owned_anomaly=only_remove_owned_anomaly,
+        )
+        delta = _rewrite_header_line_with_delta(
+            orig_header,
+            expected_date=loc.expected_date,
+            tags_to_add=tags,
+            tags_to_remove=eff_tags_to_remove,
+            flag_transactions=use_flag,
+            unflag=effective_unflag,
+        )
+        if delta is None:
+            return "multiline"
+        rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
+        eff_meta, eff_remove = self._finalize_annotation_meta(
+            metadata=metadata,
+            keys_to_remove=keys_to_remove,
+            track_verdict_provenance=track_verdict_provenance,
+            is_fraud_verdict=is_fraud_verdict,
+            added_anomaly=added_anomaly,
+            owned_anomaly=owned_anomaly,
+            flipped_star_to_bang=flipped_star_to_bang,
+            header_has_bang=header_has_bang,
+            header_has_anomaly=header_has_anomaly,
+            effective_unflag=effective_unflag,
+            owned_bang=owned_bang,
+        )
+        lines[header_idx] = rewritten
+        meta_changed = _update_metadata_block(
+            lines, header_idx, eff_meta, keys_to_remove=eff_remove
+        )
+        return "annotated" if (rewritten != orig_header or meta_changed) else "unchanged"
+
+    def _resolve_annotation_flag(self, *, flag: bool | None, unflag: bool) -> bool:
+        if flag is not None:
+            return flag
+        return False if unflag else self.flag_transactions
+
+    @staticmethod
+    def _finalize_annotation_meta(
+        *,
+        metadata: dict[str, str] | None,
+        keys_to_remove: Sequence[str],
+        track_verdict_provenance: bool,
+        is_fraud_verdict: bool,
+        added_anomaly: bool,
+        owned_anomaly: bool,
+        flipped_star_to_bang: bool,
+        header_has_bang: bool,
+        header_has_anomaly: bool,
+        effective_unflag: bool,
+        owned_bang: bool,
+    ) -> tuple[dict[str, str], list[str]]:
+        eff_meta = dict(metadata or {})
+        eff_remove = list(keys_to_remove)
+        if track_verdict_provenance:
+            _apply_provenance_metadata(
+                eff_meta,
+                eff_remove,
+                is_fraud_verdict=is_fraud_verdict,
+                added_anomaly=added_anomaly,
+                owned_anomaly=owned_anomaly,
+                flipped_star_to_bang=flipped_star_to_bang,
+                header_has_bang=header_has_bang,
+                header_has_anomaly=header_has_anomaly,
+                effective_unflag=effective_unflag,
+                owned_bang=owned_bang,
+            )
+            return eff_meta, eff_remove
+        if effective_unflag or not header_has_bang:
+            eff_remove.append("spendcomb_flagged")
+        if not header_has_anomaly:
+            eff_remove.append("spendcomb_tagged")
+        return eff_meta, eff_remove
+
     def _prepare_annotation_edit(
         self,
         pre_entries: Sequence[Any],
@@ -977,11 +1142,6 @@ class BeancountAdapter:
         is_fraud_verdict: bool = False,
         fallback_fingerprint: str = "",
     ) -> tuple[Path, str, str] | None:
-        use_flag = (
-            False
-            if (unflag and flag is None)
-            else (self.flag_transactions if flag is None else flag)
-        )
         loc = self._find_tx_location(
             pre_entries, tx_id, bc_data, fallback_fingerprint=fallback_fingerprint
         )
@@ -990,52 +1150,127 @@ class BeancountAdapter:
         target = _confine_path(loc.target, self.ledger_root)
         original = _read_utf8_strict(target)
         lines = _split_lf_keepends(original)
-        header_idx = loc.lineno - 1
-        if header_idx < 0 or header_idx >= len(lines):
-            return None
-        owned_anomaly, owned_bang, eff_tags_to_remove, effective_unflag = _resolve_header_actions(
+        outcome = self._apply_annotation_to_lines(
+            lines,
             loc,
+            tags=tags,
             tags_to_remove=tags_to_remove,
-            flag_transactions=self.flag_transactions,
+            metadata=metadata,
+            keys_to_remove=keys_to_remove,
+            flag=flag,
             unflag=unflag,
             unflag_only_if_prior_fraud=unflag_only_if_prior_fraud,
             only_remove_owned_anomaly=only_remove_owned_anomaly,
+            track_verdict_provenance=track_verdict_provenance,
+            is_fraud_verdict=is_fraud_verdict,
         )
-        delta = _rewrite_header_line_with_delta(
-            lines[header_idx],
-            expected_date=loc.expected_date,
-            tags_to_add=tags,
-            tags_to_remove=eff_tags_to_remove,
-            flag_transactions=use_flag,
-            unflag=effective_unflag,
-        )
-        if delta is None:
+        if outcome == "multiline":
             # Multiline header or shifted line — leave .bean untouched cleanly.
             return None
-        rewritten, added_anomaly, flipped_star_to_bang, header_has_bang, header_has_anomaly = delta
-        eff_meta = dict(metadata or {})
-        eff_remove = list(keys_to_remove)
-        if track_verdict_provenance:
-            _apply_provenance_metadata(
-                eff_meta,
-                eff_remove,
-                is_fraud_verdict=is_fraud_verdict,
-                added_anomaly=added_anomaly,
-                owned_anomaly=owned_anomaly,
-                flipped_star_to_bang=flipped_star_to_bang,
-                header_has_bang=header_has_bang,
-                header_has_anomaly=header_has_anomaly,
-                effective_unflag=effective_unflag,
-                owned_bang=owned_bang,
-            )
-        else:
-            if effective_unflag or not header_has_bang:
-                eff_remove.append("spendcomb_flagged")
-            if not header_has_anomaly:
-                eff_remove.append("spendcomb_tagged")
-        lines[header_idx] = rewritten
-        _update_metadata_block(lines, header_idx, eff_meta, keys_to_remove=eff_remove)
         return target, original, "".join(lines)
+
+    def _index_tx_locations(
+        self, entries: Sequence[Any], bc_data: Any
+    ) -> tuple[dict[str, _TxLocation], dict[tuple[str, int], _TxLocation]]:
+        by_id: dict[str, _TxLocation] = {}
+        by_coord: dict[tuple[str, int], _TxLocation] = {}
+        for entry in entries:
+            prior_status, prior_tagged, prior_flagged = _extract_tx_location_meta(entry)
+            for tx in _entry_to_transactions(entry, ledger_root=self.ledger_root, bc_data=bc_data):
+                refs = dict(tx.external_refs)
+                rel_file = refs.get("source_file", "")
+                lineno = int(refs.get("source_line", "0"))
+                if not rel_file or lineno <= 0:
+                    continue
+                loc = _TxLocation(
+                    target=_confine_path(self.ledger_root / rel_file, self.ledger_root),
+                    lineno=lineno,
+                    expected_date=tx.posted_date,
+                    prior_verdict=tx.verdict,
+                    prior_status=prior_status,
+                    prior_tagged=prior_tagged,
+                    prior_flagged=prior_flagged,
+                )
+                by_id.setdefault(tx.tx_id, loc)
+                by_coord.setdefault((rel_file, lineno), loc)
+        return by_id, by_coord
+
+    def _group_verdict_batch(
+        self,
+        verdicts: Sequence[VerdictRecord],
+        by_id: Mapping[str, _TxLocation],
+        by_coord: Mapping[tuple[str, int], _TxLocation],
+        *,
+        targets_by_tx_id: Mapping[str, tuple[str, int]] | None = None,
+    ) -> tuple[dict[Path, list[tuple[VerdictRecord, _TxLocation]]], int]:
+        grouped: dict[Path, list[tuple[VerdictRecord, _TxLocation]]] = {}
+        seen_directives: dict[tuple[Path, int], VerdictRecord] = {}
+        skipped_no_tx = 0
+        for rec in verdicts:
+            coord = targets_by_tx_id.get(rec.tx_id) if targets_by_tx_id else None
+            loc = by_coord.get(coord) if coord is not None else by_id.get(rec.tx_id)
+            if loc is None:
+                skipped_no_tx += 1
+                continue
+            key = (loc.target.resolve(), loc.lineno)
+            prior = seen_directives.get(key)
+            if prior is not None:
+                if (prior.verdict, prior.reviewed_at, prior.note) != (
+                    rec.verdict,
+                    rec.reviewed_at,
+                    rec.note,
+                ):
+                    raise ConfigurationError(
+                        f"Conflicting verdicts for multi-posting directive "
+                        f"{loc.target.name}:{loc.lineno} ({prior.tx_id!r} vs {rec.tx_id!r})"
+                    )
+                continue
+            seen_directives[key] = rec
+            grouped.setdefault(loc.target, []).append((rec, loc))
+        return grouped, skipped_no_tx
+
+    def prepare_verdict_batch_edits(
+        self,
+        verdicts: Sequence[VerdictRecord],
+        *,
+        pre_entries: Sequence[Any],
+        bc_data: Any,
+        targets_by_tx_id: Mapping[str, tuple[str, int]] | None = None,
+    ) -> VerdictBatchPlan:
+        """Prepare bottom-up multi-file verdict annotations from one pre-loaded ledger."""
+        by_id, by_coord = self._index_tx_locations(pre_entries, bc_data)
+        grouped, skipped_no_tx = self._group_verdict_batch(
+            verdicts, by_id, by_coord, targets_by_tx_id=targets_by_tx_id
+        )
+        edits_by_path: dict[Path, tuple[str, str]] = {}
+        annotated = 0
+        unchanged = 0
+        skipped_multiline = 0
+        for target in sorted(grouped):
+            original = _read_utf8_strict(target)
+            lines = _split_lf_keepends(original)
+            for rec, loc in sorted(grouped[target], key=lambda item: item[1].lineno, reverse=True):
+                kwargs = self._verdict_annotation_kwargs(
+                    rec, flag_transactions=self.flag_transactions
+                )
+                kwargs.pop("fallback_fingerprint", None)
+                outcome = self._apply_annotation_to_lines(lines, loc, **kwargs)
+                if outcome == "multiline":
+                    skipped_multiline += 1
+                elif outcome == "unchanged":
+                    unchanged += 1
+                else:
+                    annotated += 1
+            updated = "".join(lines)
+            if updated != original:
+                edits_by_path[target] = (original, updated)
+        return VerdictBatchPlan(
+            edits_by_path=edits_by_path,
+            annotated=annotated,
+            unchanged=unchanged,
+            skipped_no_tx=skipped_no_tx,
+            skipped_multiline=skipped_multiline,
+        )
 
     @staticmethod
     def _verdict_annotation_kwargs(
