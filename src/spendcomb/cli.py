@@ -30,6 +30,7 @@ from spendcomb.beancount_mutations import (
     PatchImportResult,
     apply_beancount_verdict_patch,
     build_bc_id_remap,
+    ensure_canceled_subscription_rule,
     is_beancount_target,
     persist_refund_mutation,
     persist_verdict_mutation,
@@ -346,6 +347,33 @@ def build_parser() -> argparse.ArgumentParser:
     rclear.add_argument("--target", type=Path, default=None, help="Optional Beancount main file.")
     rclear.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
     rclear.add_argument("--write", action="store_true", help="Required to mutate state.")
+
+    hsync = sub.add_parser(
+        "ha-sync",
+        help="Pull signed verdict button taps from a Home Assistant Local To-do inbox.",
+    )
+    hsync.add_argument(
+        "targets",
+        nargs="*",
+        help="Input ledger/export path(s) or SimpleFIN URL(s).",
+    )
+    hsync.add_argument("--source", action="append", default=[], dest="sources")
+    hsync.add_argument("--source-format", action="append", default=[], dest="source_formats")
+    hsync.add_argument("--sandbox", action="store_true", help="Run on synthetic demo dataset.")
+    hsync.add_argument("--format", dest="fmt", default="auto", choices=_VALID_FORMATS)
+    hsync.add_argument("--config", type=Path, default=None, help="Optional YAML config file.")
+    hsync.add_argument("--state", type=Path, default=Path("state.yaml"))
+    hsync.add_argument("--notify-state", type=Path, default=None)
+    hsync.add_argument("--notifier", default=None, help="Home Assistant notifier name.")
+    hsync.add_argument("--enable-ml", action="store_true")
+    hsync.add_argument(
+        "--csv-amount-sign",
+        choices=("outflow_positive", "outflow_negative"),
+        default=None,
+    )
+    hsync.add_argument("--csv-preset", default=None)
+    hsync.add_argument("--csv-rules", type=Path, default=None)
+    hsync.add_argument("--write", action="store_true", help="Apply verdicts and clean up inbox.")
     return parser
 
 
@@ -367,16 +395,18 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
     cfg_path = _sanitize_cli_path(args.config) if args.config is not None else None
     state_path = _sanitize_cli_path(args.state) if args.state is not None else None
     cfg = load_config(cfg_path)
-    if args.lookback_days is not None and args.lookback_days < 1:
-        raise ConfigurationError(f"--lookback-days must be >= 1, got {args.lookback_days}")
+    lookback_days = getattr(args, "lookback_days", None)
+    active_only = bool(getattr(args, "active_only", False))
+    if lookback_days is not None and lookback_days < 1:
+        raise ConfigurationError(f"--lookback-days must be >= 1, got {lookback_days}")
     csv_rules_path = _sanitize_cli_path(args.csv_rules) if args.csv_rules is not None else None
     eff_preset = args.csv_preset if args.csv_preset is not None else cfg.csv_preset
     eff_rules = csv_rules_path if csv_rules_path is not None else cfg.csv_rules
     if eff_preset is not None and eff_rules is not None:
         raise ConfigurationError("--csv-preset and --csv-rules cannot be used together")
     if (
-        args.lookback_days is not None
-        or args.active_only
+        lookback_days is not None
+        or active_only
         or args.enable_ml
         or args.csv_amount_sign is not None
         or args.csv_preset is not None
@@ -384,10 +414,8 @@ def _resolve_scan_config(args: argparse.Namespace) -> tuple[SpendCombConfig, Pat
     ):
         cfg = replace(
             cfg,
-            lookback_days=(
-                args.lookback_days if args.lookback_days is not None else cfg.lookback_days
-            ),
-            active_only=True if args.active_only else cfg.active_only,
+            lookback_days=lookback_days if lookback_days is not None else cfg.lookback_days,
+            active_only=True if active_only else cfg.active_only,
             enable_ml=True if args.enable_ml else cfg.enable_ml,
             csv_amount_sign=args.csv_amount_sign or cfg.csv_amount_sign,
             csv_amount_sign_overridden=(
@@ -859,6 +887,8 @@ def _validate_notifier_url_syntax(name: str, ncfg: NotifierConfig, url: str) -> 
 
 def _resolve_notifier_env(
     selected: Sequence[tuple[str, NotifierConfig]],
+    *,
+    require_review_url: bool = True,
 ) -> dict[str, dict[str, str | None]]:
     resolved: dict[str, dict[str, str | None]] = {}
     for name, ncfg in selected:
@@ -886,7 +916,7 @@ def _resolve_notifier_env(
                 _require_env_value(name, ncfg.review_url_env).strip(),
                 context=f"Notifier {name!r} review_url",
             )
-            if ncfg.review_url_env is not None
+            if (require_review_url and ncfg.review_url_env is not None)
             else None
         )
         resolved[name] = {
@@ -1276,15 +1306,17 @@ def _ensure_canceled_rule(
             else slug
         )
         merchant_match = re.escape(derived_key)
-    store.subscriptions[slug] = SubscriptionRule(
+    ensure_canceled_subscription_rule(
+        store,
         slug=slug,
-        merchant_match=merchant_match,
+        canceled_at=canceled_at,
+        expected_amount=expected,
         account=account,
         currency=currency,
+        merchant_match=merchant_match,
         cadence=cast(CadenceType, args.cadence),
-        expected_amount=expected,
-        status="canceled",
-        canceled_at=canceled_at,
+        owner_account=args.account,
+        owner_currency=args.currency,
     )
 
 
@@ -1675,6 +1707,123 @@ def _handle_refund(args: argparse.Namespace) -> int:
     return 0
 
 
+def _handle_ha_sync(args: argparse.Namespace) -> int:
+    from spendcomb.ha_sync import (
+        HomeAssistantTodoClient,
+        SyncScanSnapshot,
+        select_inbox_notifier,
+        sync_home_assistant_inbox,
+    )
+
+    cfg, state_path = _resolve_scan_config(args)
+    cfg = replace(cfg, lookback_days=None, active_only=False)
+    if state_path is None:
+        state_path = _sanitize_cli_path(Path("state.yaml"))
+    notify_state_path = _resolve_notify_state_path(args, state_path)
+    notifier_name, ncfg = select_inbox_notifier(cfg, getattr(args, "notifier", None))
+    assert ncfg.inbox_entity is not None
+    creds = _resolve_notifier_env([(notifier_name, ncfg)], require_review_url=False)[notifier_name]
+    url = creds["url"] or ""
+    token = creds["token"] or ""
+    action_secret = creds["action_secret"] or ""
+
+    if args.sandbox:
+        if getattr(args, "targets", ()) or getattr(args, "sources", ()):
+            raise ConfigurationError("--sandbox cannot be combined with targets or --source")
+        if getattr(args, "source_formats", ()):
+            raise ConfigurationError("--source-format cannot be used with --sandbox")
+        if cfg.csv_preset is not None:
+            raise ConfigurationError("--csv-preset cannot be used with --sandbox")
+        if cfg.csv_rules is not None:
+            raise ConfigurationError("--csv-rules cannot be used with --sandbox")
+        bean_target: Path | None = None
+        source_specs: list[tuple[Path | str, str]] = []
+    else:
+        source_specs = _collect_cli_sources(args)
+        if not source_specs:
+            raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")
+        bean_targets = _unique_beancount_targets(source_specs)
+        if (
+            len(bean_targets) > 1
+            or len(
+                {
+                    item.resolve()
+                    for item, raw_fmt in source_specs
+                    if isinstance(item, Path) and is_beancount_target(item, raw_fmt)
+                }
+            )
+            > 1
+        ):
+            raise ConfigurationError("Pass at most one Beancount main file to ha-sync")
+        bean_target = bean_targets[0] if bean_targets else None
+
+    def _load_snapshot() -> SyncScanSnapshot:
+        if args.sandbox:
+            if getattr(args, "targets", ()) or getattr(args, "sources", ()):
+                raise ConfigurationError("--sandbox cannot be combined with targets or --source")
+            txs_sb, store_sb, default_as_of = sandbox_dataset()
+            if state_path.exists():
+                store_sb = StateStore.load(state_path)
+            res_sb = run_scan(txs_sb, config=cfg, state=store_sb, as_of_date=default_as_of)
+            reconciled_sb = reconcile_transactions(
+                txs_sb,
+                pending_window_days=cfg.pending_match_window_days,
+                account_aliases=cfg.account_aliases,
+                merchant_aliases=cfg.merchant_aliases,
+            )
+            return SyncScanSnapshot(
+                transactions=reconciled_sb.transactions,
+                findings=res_sb.findings,
+                rules=tuple(store_sb.subscriptions.values()),
+            )
+        csv_warnings: list[str] = []
+        txs, removed_ids, _ = load_sources(source_specs, config=cfg, csv_warnings_out=csv_warnings)
+        store = StateStore.load(state_path)
+        for bt in _unique_beancount_targets(source_specs):
+            store = _merge_beancount_store(store, bt, state_path)
+        res = run_scan(txs, config=cfg, state=store, removed_ids=removed_ids)
+        reconciled = reconcile_transactions(
+            txs,
+            removed_ids=removed_ids,
+            pending_window_days=cfg.pending_match_window_days,
+            account_aliases=cfg.account_aliases,
+            merchant_aliases=cfg.merchant_aliases,
+        )
+        return SyncScanSnapshot(
+            transactions=reconciled.transactions,
+            findings=res.findings,
+            rules=tuple(store.subscriptions.values()),
+        )
+
+    client = HomeAssistantTodoClient(
+        url,
+        token,
+        allow_local_targets=cfg.allow_local_targets,
+        timeout=ncfg.timeout,
+    )
+    report = sync_home_assistant_inbox(
+        notifier_name=notifier_name,
+        inbox_entity=ncfg.inbox_entity,
+        action_secret=action_secret,
+        client=client,
+        load_snapshot=_load_snapshot,
+        state_path=state_path,
+        notify_state_path=notify_state_path,
+        cfg=cfg,
+        bean_target=bean_target,
+        write=bool(args.write),
+        emit_stdout=lambda msg: sys.stdout.write(msg),
+        emit_stderr=lambda msg: sys.stderr.write(msg),
+    )
+    mode = "Dry run" if report.dry_run else "Applied"
+    sys.stderr.write(
+        f"ha-sync ({mode}): recorded={report.recorded} expired={report.expired} "
+        f"already_used={report.already_used} unknown={report.unknown} "
+        f"deferred={report.deferred} failed={report.failed}.\n"
+    )
+    return 1 if report.failed > 0 else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the SpendComb CLI entry point."""
     parser = build_parser()
@@ -1690,6 +1839,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _handle_verdict(args)
         if args.command == "refund":
             return _handle_refund(args)
+        if args.command == "ha-sync":
+            return _handle_ha_sync(args)
         html_target: Path | None = None
         target_ambiguous = False
         if args.command == "scan" and getattr(args, "annotate_ledger", False):

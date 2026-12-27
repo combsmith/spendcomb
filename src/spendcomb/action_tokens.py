@@ -51,6 +51,8 @@ class PendingActionRecord:
     """Non-secret metadata for an issued Home Assistant action button set.
 
     Never stores the signing secret, raw action token, account, merchant, tx_id, or path.
+    ``event_date`` is the transaction date shown in the push; it binds verdicts to that event
+    even when a later same-priced renewal reuses the same (date-free) alert_key.
     """
 
     alert_key: str
@@ -58,6 +60,7 @@ class PendingActionRecord:
     issued_at: datetime.datetime
     expires_at: datetime.datetime
     used_at: datetime.datetime | None = None
+    event_date: datetime.date | None = None
 
     def __post_init__(self) -> None:
         _validate_clean_identifier(self.alert_key, "PendingActionRecord.alert_key")
@@ -142,6 +145,7 @@ def issue_action_ids(
     verdicts: Sequence[ActionVerdict],
     issued_at: datetime.datetime,
     ttl_days: int = TOKEN_TTL_DAYS,
+    event_date: datetime.date | None = None,
 ) -> tuple[dict[ActionVerdict, str], PendingActionRecord]:
     """Issue signed button action IDs and the token-free PendingActionRecord."""
     if not verdicts:
@@ -166,6 +170,7 @@ def issue_action_ids(
         issued_at=issued_utc,
         expires_at=expires_utc,
         used_at=None,
+        event_date=event_date,
     )
     return action_ids, record
 

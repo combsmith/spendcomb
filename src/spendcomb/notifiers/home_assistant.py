@@ -315,6 +315,7 @@ class HomeAssistantNotifier:
                 alert_key=dedup_key,
                 verdicts=verdicts,
                 issued_at=issued_at,
+                event_date=finding.event_date,
             )
             tag = compute_notification_tag(
                 self._action_secret,
