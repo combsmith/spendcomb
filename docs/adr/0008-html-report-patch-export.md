@@ -21,5 +21,5 @@ Add in-memory verdict and refund staging plus a `<textarea readonly>` schema v1 
 - **Loosening CSP:** Unnecessary for copy-paste export and weakens XSS containment.
 
 ## Consequences
-- Non-Fava and offline users can triage an entire report and commit all verdicts and expected refunds atomically in one `spendcomb verdict import --write --state <state.yaml> --target <source> -- <patch.yaml>` command.
+- Non-Fava and offline users can triage an entire report and commit all verdicts and expected refunds in one `spendcomb verdict import --write --state <state.yaml> --target <source> -- <patch.yaml>` command. A failed ledger edit, reload validation, or `state.yaml` save restores every edited Beancount file; if the rollback itself fails (`LedgerRollbackError`, "Rollback incomplete"), the command reports it and the ledger and `state.yaml` may disagree until the operator reconciles them.
 - The HTML report remains strictly read-only with respect to disk and network; it produces a reviewable patch artifact instead of mutating state directly.
