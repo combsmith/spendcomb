@@ -224,6 +224,22 @@ def test_retention_pruning_keeps_used_and_expired_for_90_days() -> None:
     kept = prune_pending_actions([active, expired_rec, used_list[0]], now=_ISSUED)
     assert [r.alert_key for r in kept] == [active.alert_key, used_rec.alert_key]
 
+    # Exact 90d expired (un-used) boundary: kept at 90d, pruned at 90d + 1s.
+    _, exp_90 = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key="price_hike:444444444444444444444444",
+        verdicts=("legit",),
+        issued_at=_ISSUED - datetime.timedelta(days=104),
+    )
+    assert [r.alert_key for r in prune_pending_actions([exp_90], now=_ISSUED)] == [exp_90.alert_key]
+    assert prune_pending_actions([exp_90], now=_ISSUED + datetime.timedelta(seconds=1)) == []
+
+    # Invalid ttl_days rejected in prune_pending_actions.
+    for bad_ttl in (-1, True, False, 1.5):
+        with pytest.raises(ValueError, match="ttl_days"):
+            prune_pending_actions([active], now=_ISSUED, ttl_days=bad_ttl)  # type: ignore[arg-type]
+
     # One second later used_list[0] is pruned too.
     kept_after = prune_pending_actions(
         [active, expired_rec, used_list[0]],
@@ -240,30 +256,83 @@ def test_timestamp_and_input_validation_errors() -> None:
         parse_utc_z("2026-12-01 12:00:00Z")
     with pytest.raises(ValueError):
         parse_utc_z("2026-12-01T12:00:00+00:00")
+    with pytest.raises(ValueError):
+        parse_utc_z("\u0662\u0660\u0662\u0666-12-01T00:00:00Z")
+    with pytest.raises(ValueError):
+        parse_utc_z("2026-12-01T12:00:00Z\n")
+    assert ACTION_ID_RE.match("SPENDCOMB_LEGIT_" + ("A" * TOKEN_LEN) + "\n") is None
+
+    # Clock rollback (now < issued_at) fails closed as unknown; DST ZoneInfo converts to UTC.
+    from zoneinfo import ZoneInfo
+
+    dst_dt = datetime.datetime(2026, 7, 1, 12, 0, 0, tzinfo=ZoneInfo("America/New_York"))
+    assert format_utc_z(dst_dt) == "2026-07-01T16:00:00Z"
+    ids_rb, rec_rb = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key=_ALERT_KEY,
+        verdicts=("legit",),
+        issued_at=_ISSUED,
+    )
+    assert (
+        verify_action_id(
+            ids_rb["legit"],
+            secret=_TEST_HMAC_KEY,
+            pending_actions=[rec_rb],
+            now=_ISSUED - datetime.timedelta(seconds=1),
+        ).status
+        == "unknown"
+    )
+    # Conflicting duplicate records prefer expired over valid (fail-closed).
+    longer_rec = PendingActionRecord(
+        alert_key=rec_rb.alert_key,
+        notifier=rec_rb.notifier,
+        issued_at=rec_rb.issued_at,
+        expires_at=rec_rb.issued_at + datetime.timedelta(days=30),
+    )
+    assert (
+        verify_action_id(
+            ids_rb["legit"],
+            secret=_TEST_HMAC_KEY,
+            pending_actions=[longer_rec, rec_rb],
+            now=rec_rb.expires_at,
+        ).status
+        == "expired"
+    )
 
     aware_offset = datetime.datetime(
         2026, 12, 1, 7, 0, 0, 999999, tzinfo=datetime.timezone(datetime.timedelta(hours=-5))
     )
     assert format_utc_z(aware_offset) == "2026-12-01T12:00:00Z"
 
+    for bad_exp in (_ISSUED, _ISSUED - datetime.timedelta(seconds=1)):
+        with pytest.raises(ValueError):
+            PendingActionRecord(
+                alert_key="k",
+                notifier="n",
+                issued_at=_ISSUED,
+                expires_at=bad_exp,
+            )
     with pytest.raises(ValueError):
         PendingActionRecord(
             alert_key="k",
-            notifier="n",
-            issued_at=_ISSUED,
-            expires_at=_ISSUED - datetime.timedelta(seconds=1),
-        )
-    with pytest.raises(ValueError):
-        PendingActionRecord(
-            alert_key=" ",
             notifier="n",
             issued_at=_ISSUED,
             expires_at=_ISSUED + datetime.timedelta(days=1),
+            used_at=_ISSUED - datetime.timedelta(seconds=1),
         )
+    for bad_id in (" ", " leading", "bad\nkey", "bad\x1bkey", "bad\x7fkey"):
+        with pytest.raises(ValueError):
+            PendingActionRecord(
+                alert_key=bad_id,
+                notifier="n",
+                issued_at=_ISSUED,
+                expires_at=_ISSUED + datetime.timedelta(days=1),
+            )
     with pytest.raises(ValueError):
         PendingActionRecord(
             alert_key="k",
-            notifier="",
+            notifier="ha\x00home",
             issued_at=_ISSUED,
             expires_at=_ISSUED + datetime.timedelta(days=1),
         )
@@ -280,8 +349,11 @@ def test_timestamp_and_input_validation_errors() -> None:
             issued_at=_ISSUED,
             ttl_days=0,
         )
-    with pytest.raises(ValueError):
-        compute_action_token("", notifier="n", alert_key="k", verdict="legit", issued_at=_ISSUED)
+    for bad_sec in ("", "   ", "sec\nret", "sec\x1bret"):
+        with pytest.raises(ValueError):
+            compute_action_token(
+                bad_sec, notifier="n", alert_key="k", verdict="legit", issued_at=_ISSUED
+            )
     with pytest.raises(ValueError):
         compute_action_token(
             _TEST_HMAC_KEY, notifier="", alert_key="k", verdict="legit", issued_at=_ISSUED
@@ -290,14 +362,15 @@ def test_timestamp_and_input_validation_errors() -> None:
         compute_action_token(
             _TEST_HMAC_KEY, notifier="n", alert_key="", verdict="legit", issued_at=_ISSUED
         )
-    with pytest.raises(ValueError):
-        compute_action_token(
-            _TEST_HMAC_KEY,
-            notifier="n",
-            alert_key="k",
-            verdict="ignore",  # type: ignore[arg-type]
-            issued_at=_ISSUED,
-        )
+    for bad_verdict in ("ignore", "LEGIT", "leg\u0131t", 123):
+        with pytest.raises(ValueError):
+            compute_action_token(
+                _TEST_HMAC_KEY,
+                notifier="n",
+                alert_key="k",
+                verdict=bad_verdict,  # type: ignore[arg-type]
+                issued_at=_ISSUED,
+            )
 
 
 @settings(max_examples=300, deadline=None)
@@ -430,15 +503,30 @@ def test_notify_state_pending_actions_compat_persistence_and_zero_secrets(tmp_pa
         == "already_used"
     )
 
-    # Malformed pending_actions variants fail closed.
+    # Malformed pending_actions variants fail closed (including used_at: null / bare used_at:).
     for idx, body in enumerate(
         (
             "pending_actions: {}\n",
+            "pending_actions: null\n",
             "pending_actions:\n  - not-a-map\n",
+            "pending_actions:\n  - alert_key: k\n    notifier: n\n"
+            "    issued_at: '2026-12-01T00:00:00Z'\n",
             "pending_actions:\n  - alert_key: k\n    notifier: n\n"
             "    issued_at: '2026-12-01T00:00:00Z'\n"
             "    expires_at: '2026-12-15T00:00:00Z'\n"
             "    token: leaked\n",
+            "pending_actions:\n  - alert_key: k\n    notifier: n\n"
+            "    issued_at: '2026-12-01T00:00:00Z'\n"
+            "    expires_at: '2026-12-15T00:00:00Z'\n"
+            "    used_at: null\n",
+            "pending_actions:\n  - alert_key: k\n    notifier: n\n"
+            "    issued_at: '2026-12-01T00:00:00Z'\n"
+            "    expires_at: '2026-12-15T00:00:00Z'\n"
+            "    used_at:\n",
+            "pending_actions:\n  - alert_key: k\n    notifier: n\n"
+            "    issued_at: '2026-12-01T00:00:00Z'\n"
+            "    expires_at: '2026-12-15T00:00:00Z'\n"
+            "    used_at: '2026-11-30T23:59:59Z'\n",
             "pending_actions:\n  - alert_key: ''\n    notifier: n\n"
             "    issued_at: '2026-12-01T00:00:00Z'\n"
             "    expires_at: '2026-12-15T00:00:00Z'\n",
@@ -451,12 +539,46 @@ def test_notify_state_pending_actions_compat_persistence_and_zero_secrets(tmp_pa
             "pending_actions:\n  - alert_key: k\n    notifier: n\n"
             "    issued_at: '2026-12-15T00:00:00Z'\n"
             "    expires_at: '2026-12-01T00:00:00Z'\n",
+            "pending_actions:\n  - alert_key: k\n    notifier: n\n"
+            "    issued_at: '\u0662\u0660\u0662\u0666-12-01T00:00:00Z'\n"
+            "    expires_at: '2026-12-15T00:00:00Z'\n",
+            'pending_actions:\n  - alert_key: "bad\\u001bkey"\n    notifier: n\n'
+            "    issued_at: '2026-12-01T00:00:00Z'\n"
+            "    expires_at: '2026-12-15T00:00:00Z'\n",
         )
     ):
         bad = tmp_path / f"bad_pending_{idx}.yaml"
         bad.write_text(f"version: 1\nnotifiers: {{}}\n{body}", encoding="utf-8")
         with pytest.raises(ConfigurationError):
             NotifyStateStore.load(bad)
+
+    # quiet_only=True with utc_now still prunes stale pending_actions and persists the prune.
+    stale_path = tmp_path / "quiet-prune.yaml"
+    _, stale_rec = issue_action_ids(
+        secret=_TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key="price_hike:999999999999999999999999",
+        verdicts=("legit",),
+        issued_at=_ISSUED - datetime.timedelta(days=120),
+    )
+    store_with_stale = NotifyStateStore(pending_actions=[stale_rec])
+    store_with_stale.save(stale_path)
+    assert _persist_notify_state_safe(
+        "ha_other",
+        (),
+        active_keys=set(),
+        as_of_date=datetime.date(2026, 12, 1),
+        notify_state_path=stale_path,
+        quiet_only=True,
+        utc_now=_ISSUED,
+    )
+    assert NotifyStateStore.load(stale_path).pending_actions == []
+
+    # add_pending_actions does not mutate in memory when validation fails.
+    atomic_store = NotifyStateStore(pending_actions=[rec])
+    with pytest.raises(ValueError, match="ttl_days"):
+        atomic_store.add_pending_actions([stale_rec], now=_ISSUED, ttl_days=-5)
+    assert atomic_store.pending_actions == [rec]
 
 
 def test_config_and_lazy_env_for_action_secret_and_inbox_entity(
@@ -514,13 +636,18 @@ def test_config_and_lazy_env_for_action_secret_and_inbox_entity(
     assert "TEST_ACT_SECRET" in capsys.readouterr().err
 
     # Control chars in action_secret_env fail closed without echoing the secret.
-    bad_sec = "bad-secret-value\nnewline"
-    monkeypatch.setenv("TEST_ACT_SECRET", bad_sec)
-    rc_ctrl = main(["scan", "--sandbox", "--config", str(cfg_path), "--notify", "ha_home"])
-    assert rc_ctrl == 1
-    ctrl_err = capsys.readouterr().err
-    assert "action secret" in ctrl_err
-    assert "bad-secret-value" not in ctrl_err
+    for bad_sec in (
+        "bad-secret-value\nnewline",
+        "bad-secret-value\x1b[2J",
+        "bad-secret-value\x7f",
+        "bad-secret-value\t",
+    ):
+        monkeypatch.setenv("TEST_ACT_SECRET", bad_sec)
+        rc_ctrl = main(["scan", "--sandbox", "--config", str(cfg_path), "--notify", "ha_home"])
+        assert rc_ctrl == 1
+        ctrl_err = capsys.readouterr().err
+        assert "action secret" in ctrl_err
+        assert "bad-secret-value" not in ctrl_err
 
     # Paired validation & literal rejection without echoing secret.
     for label, extra in (
@@ -558,3 +685,16 @@ def test_config_and_lazy_env_for_action_secret_and_inbox_entity(
         load_config(literal)
     assert "action_secret_env" in str(lit_exc.value)
     assert "super-secret-literal-999" not in str(lit_exc.value)
+
+    wh_literal = tmp_path / "webhook_literal_action_secret.yaml"
+    wh_literal.write_text(
+        "notifiers:\n"
+        "  wh:\n"
+        "    kind: webhook\n"
+        "    url_env: TEST_ACT_URL\n"
+        "    action_secret: wh-secret-literal-888\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError) as wh_exc:
+        load_config(wh_literal)
+    assert "wh-secret-literal-888" not in str(wh_exc.value)

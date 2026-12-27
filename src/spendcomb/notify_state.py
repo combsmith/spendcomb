@@ -116,9 +116,10 @@ def _parse_pending_actions(raw_pending: Any, path: Path) -> list[PendingActionRe
             )
         issued_at = _parse_pending_timestamp(entry["issued_at"], "issued_at", idx, path)
         expires_at = _parse_pending_timestamp(entry["expires_at"], "expires_at", idx, path)
-        raw_used = entry.get("used_at")
         used_at = (
-            None if raw_used is None else _parse_pending_timestamp(raw_used, "used_at", idx, path)
+            _parse_pending_timestamp(entry["used_at"], "used_at", idx, path)
+            if "used_at" in entry
+            else None
         )
         try:
             records.append(
@@ -222,10 +223,8 @@ class NotifyStateStore:
     ) -> None:
         """Append non-secret pending action records and prune stale used/expired records."""
         eff_now = datetime.datetime.now(datetime.UTC) if now is None else now
-        self.pending_actions.extend(records)
-        self.pending_actions = prune_pending_actions(
-            self.pending_actions, now=eff_now, ttl_days=ttl_days
-        )
+        combined = [*self.pending_actions, *records]
+        self.pending_actions = prune_pending_actions(combined, now=eff_now, ttl_days=ttl_days)
 
     def mark_pending_action_used(
         self,

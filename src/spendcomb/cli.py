@@ -875,7 +875,9 @@ def _resolve_notifier_env(
             if ncfg.action_secret_env is not None
             else None
         )
-        if action_secret is not None and any(ch in action_secret for ch in ("\r", "\n", "\x00")):
+        if action_secret is not None and any(
+            ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in action_secret
+        ):
             raise ConfigurationError(
                 f"Notifier {name!r} action secret must not contain control characters"
             )
@@ -993,7 +995,13 @@ def _persist_notify_state_safe(
         with state_file_lock(notify_state_path):
             latest = NotifyStateStore.load(notify_state_path)
             before = dict(latest.notifiers.get(name, {}))
-            if quiet_only and not before and not pending_actions:
+            pending_before = list(latest.pending_actions)
+            if (
+                quiet_only
+                and not before
+                and not pending_actions
+                and (utc_now is None or not pending_before)
+            ):
                 return True
             latest.record_delivered_and_prune(
                 name,
@@ -1005,7 +1013,8 @@ def _persist_notify_state_safe(
                 latest.add_pending_actions(pending_actions, now=utc_now)
             elif utc_now is not None:
                 latest.prune_pending(now=utc_now)
-            if not quiet_only or pending_actions or latest.notifiers.get(name, {}) != before:
+            pending_changed = latest.pending_actions != pending_before
+            if not quiet_only or pending_changed or latest.notifiers.get(name, {}) != before:
                 latest.save(notify_state_path)
     except (SpendCombError, OSError, ValueError):
         sys.stderr.write(f"Failed to record notify state for notifier {name!r}.\n")

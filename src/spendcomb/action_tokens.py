@@ -26,8 +26,24 @@ _VERDICT_MAP: dict[str, ActionVerdict] = {
     "FRAUD": "fraud",
     "CANCEL": "cancel",
 }
-_UTC_Z_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
-ACTION_ID_RE = re.compile(r"^SPENDCOMB_(LEGIT|FRAUD|CANCEL)_([A-Z2-7]{26})$")
+_UTC_Z_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z\Z")
+ACTION_ID_RE = re.compile(r"^SPENDCOMB_(LEGIT|FRAUD|CANCEL)_([A-Z2-7]{26})\Z")
+
+
+def _has_control_chars(text: str) -> bool:
+    return any(ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in text)
+
+
+def _validate_clean_identifier(value: str, field_name: str) -> None:
+    if (
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or _has_control_chars(value)
+    ):
+        raise ValueError(
+            f"{field_name} must be a non-empty string without outer whitespace or control chars"
+        )
 
 
 @dataclass(frozen=True)
@@ -44,15 +60,15 @@ class PendingActionRecord:
     used_at: datetime.datetime | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.alert_key, str) or not self.alert_key.strip():
-            raise ValueError("PendingActionRecord.alert_key must be a non-empty string")
-        if not isinstance(self.notifier, str) or not self.notifier.strip():
-            raise ValueError("PendingActionRecord.notifier must be a non-empty string")
+        _validate_clean_identifier(self.alert_key, "PendingActionRecord.alert_key")
+        _validate_clean_identifier(self.notifier, "PendingActionRecord.notifier")
         issued = normalize_utc(self.issued_at)
         expires = normalize_utc(self.expires_at)
-        if expires < issued:
-            raise ValueError("PendingActionRecord.expires_at must not precede issued_at")
+        if expires <= issued:
+            raise ValueError("PendingActionRecord.expires_at must be after issued_at")
         used = normalize_utc(self.used_at) if self.used_at is not None else None
+        if used is not None and used < issued:
+            raise ValueError("PendingActionRecord.used_at must not precede issued_at")
         object.__setattr__(self, "issued_at", issued)
         object.__setattr__(self, "expires_at", expires)
         object.__setattr__(self, "used_at", used)
@@ -102,15 +118,13 @@ def compute_action_token(
     issued_at: datetime.datetime,
 ) -> str:
     """Compute the 26-char unpadded RFC 4648 base32 HMAC-SHA256 token for one button."""
-    if not isinstance(secret, str) or not secret:
-        raise ValueError("Action signing secret must be non-empty")
-    if not isinstance(notifier, str) or not notifier.strip():
-        raise ValueError("Notifier name must be non-empty")
-    if not isinstance(alert_key, str) or not alert_key.strip():
-        raise ValueError("alert_key must be non-empty")
-    verdict_upper = verdict.upper()
-    if verdict_upper not in _VERDICT_MAP:
+    if not isinstance(secret, str) or not secret.strip() or _has_control_chars(secret):
+        raise ValueError("Action signing secret must be non-empty without control chars")
+    _validate_clean_identifier(notifier, "Notifier name")
+    _validate_clean_identifier(alert_key, "alert_key")
+    if not isinstance(verdict, str) or verdict not in ("legit", "fraud", "cancel"):
         raise ValueError("verdict must be one of 'legit', 'fraud', or 'cancel'")
+    verdict_upper = verdict.upper()
     payload = json.dumps(
         [_TOKEN_VERSION, notifier, alert_key, verdict_upper, format_utc_z(issued_at)],
         separators=(",", ":"),
@@ -166,7 +180,12 @@ def verify_action_id(
 ) -> ActionVerification:
     """Verify an untrusted action ID using constant-time HMAC comparison across records."""
     now_utc = normalize_utc(now)
-    if not isinstance(secret, str) or not secret or not isinstance(action_id, str):
+    if (
+        not isinstance(secret, str)
+        or not secret.strip()
+        or _has_control_chars(secret)
+        or not isinstance(action_id, str)
+    ):
         return ActionVerification(status="unknown")
     match = ACTION_ID_RE.fullmatch(action_id)
     if match is None:
@@ -200,7 +219,16 @@ def verify_action_id(
                 record=rec,
             )
     for rec in matched_records:
-        if now_utc < rec.expires_at:
+        if now_utc >= rec.expires_at:
+            return ActionVerification(
+                status="expired",
+                alert_key=rec.alert_key,
+                notifier=rec.notifier,
+                verdict=verdict,
+                record=rec,
+            )
+    for rec in matched_records:
+        if now_utc >= rec.issued_at:
             return ActionVerification(
                 status="valid",
                 alert_key=rec.alert_key,
@@ -208,14 +236,7 @@ def verify_action_id(
                 verdict=verdict,
                 record=rec,
             )
-    expired_rec = matched_records[0]
-    return ActionVerification(
-        status="expired",
-        alert_key=expired_rec.alert_key,
-        notifier=expired_rec.notifier,
-        verdict=verdict,
-        record=expired_rec,
-    )
+    return ActionVerification(status="unknown")
 
 
 def mark_action_used(
@@ -245,6 +266,8 @@ def prune_pending_actions(
     ttl_days: int = DEFAULT_PENDING_TTL_DAYS,
 ) -> list[PendingActionRecord]:
     """Keep active records and retain used/expired records for ttl_days so late taps resolve."""
+    if isinstance(ttl_days, bool) or not isinstance(ttl_days, int) or ttl_days < 0:
+        raise ValueError("ttl_days must be a non-negative integer")
     now_utc = normalize_utc(now)
     cutoff = datetime.timedelta(days=ttl_days)
     kept: list[PendingActionRecord] = []

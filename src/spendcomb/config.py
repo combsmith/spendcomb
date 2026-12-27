@@ -20,7 +20,7 @@ CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
 NotifierKind = Literal["webhook", "home_assistant"]
 
 HA_SERVICE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
-HA_TODO_ENTITY_RE = re.compile(r"^todo\.[a-z0-9_]{1,64}$")
+HA_TODO_ENTITY_RE = re.compile(r"^todo\.[a-z0-9_]{1,64}\Z")
 _SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
