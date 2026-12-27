@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import datetime
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,10 +16,20 @@ from spendcomb._safe_io import (
     max_document_bytes,
     reject_symlink_ancestors,
 )
+from spendcomb.action_tokens import (
+    PendingActionRecord,
+    format_utc_z,
+    mark_action_used,
+    parse_utc_z,
+    prune_pending_actions,
+)
 from spendcomb.exceptions import ConfigurationError, InputLimitError
 from spendcomb.sanitizers import validate_iso_date
 
 DEFAULT_NOTIFY_TTL_DAYS = 90
+_ALLOWED_TOP_KEYS = frozenset({"version", "notifiers", "pending_actions"})
+_REQUIRED_PENDING_KEYS = frozenset({"alert_key", "notifier", "issued_at", "expires_at"})
+_ALLOWED_PENDING_KEYS = _REQUIRED_PENDING_KEYS | frozenset({"used_at"})
 
 
 def _parse_last_seen(raw: Any, notifier_name: str, key: str) -> datetime.date:
@@ -66,12 +76,74 @@ def _parse_notifier_buckets(raw_notifiers: Any, path: Path) -> dict[str, dict[st
     return parsed
 
 
+def _parse_pending_timestamp(raw: Any, field_name: str, idx: int, path: Path) -> datetime.datetime:
+    if isinstance(raw, (bool, datetime.datetime, datetime.date)) or not isinstance(raw, str):
+        raise ConfigurationError(
+            f"Invalid {field_name} in pending_actions[{idx}] of notify-state file {path}"
+        )
+    try:
+        return parse_utc_z(raw)
+    except ValueError as exc:
+        raise ConfigurationError(
+            f"Invalid {field_name} in pending_actions[{idx}] of notify-state file {path}"
+        ) from exc
+
+
+def _parse_pending_actions(raw_pending: Any, path: Path) -> list[PendingActionRecord]:
+    if not isinstance(raw_pending, list):
+        raise ConfigurationError(f"notify-state 'pending_actions' in {path} must be a list")
+    records: list[PendingActionRecord] = []
+    for idx, entry in enumerate(raw_pending):
+        if not isinstance(entry, dict):
+            raise ConfigurationError(
+                f"notify-state pending_actions[{idx}] in {path} must be a mapping"
+            )
+        keys = set(entry)
+        if not _REQUIRED_PENDING_KEYS.issubset(keys) or not keys.issubset(_ALLOWED_PENDING_KEYS):
+            raise ConfigurationError(
+                f"Invalid keys in pending_actions[{idx}] of notify-state file {path}"
+            )
+        alert_key = entry["alert_key"]
+        notifier = entry["notifier"]
+        if (
+            not isinstance(alert_key, str)
+            or not alert_key.strip()
+            or not isinstance(notifier, str)
+            or not notifier.strip()
+        ):
+            raise ConfigurationError(
+                f"Invalid alert_key or notifier in pending_actions[{idx}] of {path}"
+            )
+        issued_at = _parse_pending_timestamp(entry["issued_at"], "issued_at", idx, path)
+        expires_at = _parse_pending_timestamp(entry["expires_at"], "expires_at", idx, path)
+        raw_used = entry.get("used_at")
+        used_at = (
+            None if raw_used is None else _parse_pending_timestamp(raw_used, "used_at", idx, path)
+        )
+        try:
+            records.append(
+                PendingActionRecord(
+                    alert_key=alert_key,
+                    notifier=notifier,
+                    issued_at=issued_at,
+                    expires_at=expires_at,
+                    used_at=used_at,
+                )
+            )
+        except ValueError as exc:
+            raise ConfigurationError(
+                f"Invalid pending_actions[{idx}] range in notify-state file {path}"
+            ) from exc
+    return records
+
+
 @dataclass
 class NotifyStateStore:
-    """Per-notifier delivered alert keys with last-seen dates for TTL pruning."""
+    """Per-notifier delivered alert keys and token-free pending action records."""
 
     version: int = 1
     notifiers: dict[str, dict[str, datetime.date]] = field(default_factory=dict)
+    pending_actions: list[PendingActionRecord] = field(default_factory=list)
 
     @classmethod
     def load(cls, path: Path) -> NotifyStateStore:
@@ -91,7 +163,7 @@ class NotifyStateStore:
             raise ConfigurationError(
                 f"Notify-state file {safe_path} must contain a mapping, got {type(raw).__name__}"
             )
-        if any(k not in ("version", "notifiers") for k in raw):
+        if any(k not in _ALLOWED_TOP_KEYS for k in raw):
             raise ConfigurationError(
                 f"Unexpected top-level key(s) in notify-state file {safe_path}"
             )
@@ -104,7 +176,16 @@ class NotifyStateStore:
             raise ConfigurationError(
                 f"notify-state file {safe_path} is missing 'notifiers' mapping"
             )
-        return cls(version=1, notifiers=_parse_notifier_buckets(raw["notifiers"], safe_path))
+        pending = (
+            _parse_pending_actions(raw["pending_actions"], safe_path)
+            if "pending_actions" in raw
+            else []
+        )
+        return cls(
+            version=1,
+            notifiers=_parse_notifier_buckets(raw["notifiers"], safe_path),
+            pending_actions=pending,
+        )
 
     def seen_keys(self, notifier_name: str) -> set[str]:
         """Return a copy of stored alert keys for one notifier."""
@@ -132,19 +213,81 @@ class NotifyStateStore:
                 kept[key] = last_seen
         self.notifiers[notifier_name] = kept
 
+    def add_pending_actions(
+        self,
+        records: Sequence[PendingActionRecord],
+        *,
+        now: datetime.datetime | None = None,
+        ttl_days: int = DEFAULT_NOTIFY_TTL_DAYS,
+    ) -> None:
+        """Append non-secret pending action records and prune stale used/expired records."""
+        eff_now = datetime.datetime.now(datetime.UTC) if now is None else now
+        self.pending_actions.extend(records)
+        self.pending_actions = prune_pending_actions(
+            self.pending_actions, now=eff_now, ttl_days=ttl_days
+        )
+
+    def mark_pending_action_used(
+        self,
+        *,
+        notifier: str,
+        alert_key: str,
+        used_at: datetime.datetime,
+    ) -> int:
+        """Mark all pending action records for (notifier, alert_key) as used."""
+        self.pending_actions, burned = mark_action_used(
+            self.pending_actions,
+            notifier=notifier,
+            alert_key=alert_key,
+            used_at=used_at,
+        )
+        return burned
+
+    def prune_pending(
+        self,
+        *,
+        now: datetime.datetime,
+        ttl_days: int = DEFAULT_NOTIFY_TTL_DAYS,
+    ) -> None:
+        """Prune used/expired pending action records older than ttl_days against UTC now."""
+        self.pending_actions = prune_pending_actions(
+            self.pending_actions, now=now, ttl_days=ttl_days
+        )
+
     def _serialize(self) -> str:
-        payload = {
+        payload: dict[str, Any] = {
             "version": self.version,
             "notifiers": {
                 name: {k: dt.isoformat() for k, dt in sorted(entries.items())}
                 for name, entries in sorted(self.notifiers.items())
             },
         }
+        if self.pending_actions:
+            pending_rows: list[dict[str, str | None]] = []
+            for rec in self.pending_actions:
+                row: dict[str, str | None] = {
+                    "alert_key": rec.alert_key,
+                    "notifier": rec.notifier,
+                    "issued_at": format_utc_z(rec.issued_at),
+                    "expires_at": format_utc_z(rec.expires_at),
+                }
+                if rec.used_at is not None:
+                    row["used_at"] = format_utc_z(rec.used_at)
+                pending_rows.append(row)
+            payload["pending_actions"] = pending_rows
         return yaml.safe_dump(payload, sort_keys=False)
 
-    def save(self, path: Path) -> Path:
+    def save(
+        self,
+        path: Path,
+        *,
+        now: datetime.datetime | None = None,
+        ttl_days: int = DEFAULT_NOTIFY_TTL_DAYS,
+    ) -> Path:
         """Atomically persist notify-state.yaml via PinnedDir with mode 0600."""
         safe_path = reject_symlink_ancestors(path)
+        if now is not None:
+            self.prune_pending(now=now, ttl_days=ttl_days)
         serialized = self._serialize()
         if len(serialized.encode("utf-8")) > max_document_bytes():
             raise InputLimitError(
