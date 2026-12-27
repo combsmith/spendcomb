@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 import unicodedata
@@ -27,6 +28,7 @@ _SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_REVIEW_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\Z")
 _MAX_NOTIFIER_TIMEOUT_S = 300.0
 _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "url": "url_env",
@@ -53,6 +55,16 @@ _HA_ALLOWED_KEYS = frozenset(
         "timeout",
     }
 )
+
+
+def _is_valid_review_host(hostname: str) -> bool:
+    if ":" in hostname:
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError:
+            return False
+        return True
+    return _REVIEW_HOST_RE.fullmatch(hostname) is not None
 
 
 def validate_review_url(url: str, *, context: str = "review_url") -> str:
@@ -83,6 +95,8 @@ def validate_review_url(url: str, *, context: str = "review_url") -> str:
     # review_url is never fetched by SpendComb; LAN http:// URLs are valid client-side links.
     if parsed.scheme not in ("http", "https") or not hostname:
         raise ConfigurationError(f"{context} must be an http(s) URL or a '/...' relative path")
+    if not _is_valid_review_host(hostname):
+        raise ConfigurationError(f"{context} must contain a valid hostname")
     if port is not None and not (1 <= port <= 65535):
         raise ConfigurationError(f"{context} must specify a valid port")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:

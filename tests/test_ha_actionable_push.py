@@ -434,6 +434,8 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
 
     # review_url validation & literal rejection without echoing secret URLs.
     assert validate_review_url("/fava") == "/fava"
+    assert validate_review_url("http://192.168.1.5:8123/x") == "http://192.168.1.5:8123/x"
+    assert validate_review_url("https://[::1]:8123/x") == "https://[::1]:8123/x"
     assert validate_review_url("https://fava.example/x") == "https://fava.example/x"
     assert (
         validate_review_url("http://homeassistant.local:8123/lovelace")
@@ -458,6 +460,9 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
         "ftp://fava.example/x",
         "https://fava.example/\nbad",
         "https://fava.example/with space",
+        "https://%00.example/review",
+        "https://bad|host/review",
+        "https://bad%2Fhost.example/x",
     ):
         with pytest.raises(ConfigurationError) as exc_info:
             validate_review_url(bad_url)
@@ -726,3 +731,35 @@ def test_legacy_missing_alert_key_dirty_tx_id_transport_errors_and_quiet_non_ha(
         )
         == 0
     )
+
+
+def test_notify_returns_count_of_successful_sends_after_partial_failure() -> None:
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        return_value="192.0.2.1",
+    ):
+        notifier = HomeAssistantNotifier(
+            "https://homeassistant.example",
+            "ha-tok",
+            service="mobile_app_card_a_phone",
+            min_severity="high",
+            notifier_name="ha_home",
+            action_secret=_TEST_HMAC_KEY,
+            inbox_entity="todo.spendcomb_inbox",
+            pending_actions_out=[],
+        )
+    opener = _CapturingOpener(fail_indices={1})
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="192.0.2.1",
+        ),
+        patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=opener),
+    ):
+        count = notifier.notify(
+            [
+                _mk_finding("mad_outlier", severity="high", idx=1),
+                _mk_finding("mad_outlier", severity="high", idx=2),
+            ]
+        )
+    assert count == 1

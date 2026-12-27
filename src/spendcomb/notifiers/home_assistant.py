@@ -429,4 +429,4 @@ class HomeAssistantNotifier:
     def notify(self, findings: Sequence[Finding]) -> int:
         """Send one consolidated alert for unsent findings >= min_severity."""
         delivered_keys, ok = self.deliver(findings)
-        return len(delivered_keys) if ok else 0
+        return len(delivered_keys)
