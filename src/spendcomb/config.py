@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
+import unicodedata
+import urllib.parse
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -25,6 +28,7 @@ _SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_REVIEW_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _MAX_NOTIFIER_TIMEOUT_S = 300.0
 _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "url": "url_env",
@@ -32,6 +36,7 @@ _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "token": "token_env",
     "secret": "secret_env",
     "action_secret": "action_secret_env",
+    "review_url": "review_url_env",
 }
 _VALID_SEVERITIES = ("low", "medium", "high")
 _WEBHOOK_ALLOWED_KEYS = frozenset({"kind", "url_env", "secret_env", "min_severity", "timeout"})
@@ -45,10 +50,63 @@ _HA_ALLOWED_KEYS = frozenset(
         "account_routing",
         "action_secret_env",
         "inbox_entity",
+        "review_url_env",
         "min_severity",
         "timeout",
     }
 )
+
+
+def _is_valid_review_host(hostname: str) -> bool:
+    if ":" in hostname:
+        if "%" in hostname:
+            return False
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError:
+            return False
+        return True
+    trimmed = hostname[:-1] if hostname.endswith(".") else hostname
+    if not (1 <= len(trimmed) <= 253):
+        return False
+    return all(_REVIEW_LABEL_RE.fullmatch(label) is not None for label in trimmed.split("."))
+
+
+def validate_review_url(url: str, *, context: str = "review_url") -> str:
+    """Validate an optional notification click-through URL without echoing its value."""
+    if (
+        not isinstance(url, str)
+        or not url
+        or "\\" in url
+        or any(
+            ch.isspace()
+            or ord(ch) < 0x20
+            or 0x7F <= ord(ch) <= 0x9F
+            or unicodedata.category(ch) == "Cf"
+            for ch in url
+        )
+    ):
+        raise ConfigurationError(f"{context} must not be empty or contain invalid characters")
+    if url.startswith("/"):
+        if url.startswith("//"):
+            raise ConfigurationError(f"{context} must not be a protocol-relative URL")
+        return url
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ConfigurationError(f"{context} must be a valid http(s) URL") from None
+    # review_url is never fetched by SpendComb; LAN http:// URLs are valid client-side links.
+    if parsed.scheme not in ("http", "https") or not hostname:
+        raise ConfigurationError(f"{context} must be an http(s) URL or a '/...' relative path")
+    if not _is_valid_review_host(hostname):
+        raise ConfigurationError(f"{context} must contain a valid hostname")
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigurationError(f"{context} must specify a valid port")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ConfigurationError(f"{context} must not contain embedded credentials")
+    return url
 
 
 @dataclass(frozen=True)
@@ -63,6 +121,7 @@ class NotifierConfig:
     account_routing: tuple[tuple[str, str], ...] = ()
     action_secret_env: str | None = None
     inbox_entity: str | None = None
+    review_url_env: str | None = None
     min_severity: SeverityType = "medium"
     timeout: float = 10.0
 
@@ -426,6 +485,7 @@ def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
                     f"notifiers.{name}.inbox_entity must match ^todo\\.[a-z0-9_]{{1,64}}$"
                 )
             inbox_entity = raw_inbox
+        review_url_env = _optional_env_name(raw_entry, name, "review_url_env")
         return NotifierConfig(
             kind="home_assistant",
             url_env=url_env,
@@ -434,6 +494,7 @@ def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
             account_routing=_parse_ha_account_routing(raw_entry, name),
             action_secret_env=action_secret_env,
             inbox_entity=inbox_entity,
+            review_url_env=review_url_env,
             min_severity=_parse_notifier_severity(raw_entry, name, "high"),
             timeout=_parse_notifier_timeout(raw_entry, name),
         )
