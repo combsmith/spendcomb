@@ -55,7 +55,7 @@ Open-source personal finance tools are split into two disconnected halves: **led
 | **FR-12** | Standalone Interactive HTML Report | Render a zero-server, self-contained HTML report (`spendcomb scan --html report.html`) listing recurring burn, price hikes, overdue refunds, and flagged anomalies for non-Fava users. | Ring 2 | `must` |
 | **FR-13** | Native Fava Sidebar Extension | Provide a `FavaExtensionBase` tab honoring Fava filters plus CSRF-safe `@extension_endpoint` POST handlers (`Legit`, `Cancel`, `Fraud`, `Ignore`) invoking `FR-3` atomic writeback live. | Ring 2 | `must` |
 | **FR-14** | Read-Only Default CLI & CI Outputs | Default `scan`, `subscriptions`, `anomalies`, and `verify-refunds` strictly to read-only (`--write` required for mutations); support table, `--json`, `--markdown`, and CI exit codes (`0` clean, `2` high-severity alerts, `1` error). | Ring 3 | `must` |
-| **FR-15** | Pluggable `Notifier` & HA Push | Include `stdout`/`markdown`, generic JSON `webhook` (`ntfy`, Discord, Slack, Apprise), and Home Assistant mobile push (`notify.mobile_app_*`) supporting per-account routing and local webhook verdict callbacks. | Ring 3 | `should` |
+| **FR-15** | Pluggable `Notifier` & HA Push | Include `stdout`/`markdown`, generic JSON `webhook` (`ntfy`, Discord, Slack, Apprise), and Home Assistant mobile push (`notify.mobile_app_*`) supporting per-account routing and outbound-only `local_todo` verdict syncing via signed, expiring, single-use action tokens (amended per `ADR 0009`; zero listening ports). | Ring 3 | `should` |
 | **FR-16** | Contributor `Protocol` Extension Seams | Expose public Python `Protocol`s + `entry_points` hooks for third-party `LedgerAdapter`, `Detector`, and `Notifier` packages. | Ring 1 / 3 | `should` |
 | **FR-17** | Portable `agentskills.io` Skill | Ship `skills/spendcomb/SKILL.md` instructing AI assistants to read `--json` outputs for exact `Decimal` math while keeping cancellation/dispute emails draft-only. | Ring 4 | `should` |
 
@@ -65,7 +65,7 @@ Open-source personal finance tools are split into two disconnected halves: **led
 - **Financial Precision & Determinism:** All money math uses `decimal.Decimal`; identical inputs yield deterministic results.
 - **Privacy & Zero Telemetry:** Rings 0–2 make zero outbound network requests unless a user explicitly enables a remote adapter (`Firefly III` / `SimpleFIN`) or `Notifier`.
 - **Performance:** Scans `50,000` normalized transactions in `< 2.0s` (core statistical mode) and `< 5.0s` (`[ml]` mode).
-- **Security:** Fava write endpoints respect `--read-only` and CSRF origin checks; Home Assistant verdict webhooks bind `127.0.0.1` with shared-secret validation.
+- **Security:** Fava write endpoints respect `--read-only` and CSRF origin checks; Home Assistant verdict syncing pulls outbound from a `local_todo` inbox using HMAC-SHA256 signed, expiring, single-use action tokens (amended per `ADR 0009`; zero listening ports).
 - **MIT License:** Clean-room MIT source with optional runtime `[beancount]` (`GPL-2.0-only`) extra (matching `fava` and `fava-dashboards`).
 
 ## Success Metrics

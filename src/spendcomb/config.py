@@ -20,6 +20,7 @@ CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
 NotifierKind = Literal["webhook", "home_assistant"]
 
 HA_SERVICE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+HA_TODO_ENTITY_RE = re.compile(r"^todo\.[a-z0-9_]{1,64}\Z")
 _SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
@@ -30,6 +31,7 @@ _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "base_url": "url_env",
     "token": "token_env",
     "secret": "secret_env",
+    "action_secret": "action_secret_env",
 }
 _VALID_SEVERITIES = ("low", "medium", "high")
 _WEBHOOK_ALLOWED_KEYS = frozenset({"kind", "url_env", "secret_env", "min_severity", "timeout"})
@@ -41,6 +43,8 @@ _HA_ALLOWED_KEYS = frozenset(
         "service",
         "default_service",
         "account_routing",
+        "action_secret_env",
+        "inbox_entity",
         "min_severity",
         "timeout",
     }
@@ -57,6 +61,8 @@ class NotifierConfig:
     secret_env: str | None = None
     service: str = "persistent_notification"
     account_routing: tuple[tuple[str, str], ...] = ()
+    action_secret_env: str | None = None
+    inbox_entity: str | None = None
     min_severity: SeverityType = "medium"
     timeout: float = 10.0
 
@@ -404,12 +410,30 @@ def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
             service = _validate_ha_service_cfg(raw_entry["service"], name, "service")
         else:
             service = "persistent_notification"
+        has_action_secret = "action_secret_env" in raw_entry
+        has_inbox_entity = "inbox_entity" in raw_entry
+        if has_action_secret != has_inbox_entity:
+            raise ConfigurationError(
+                f"notifiers.{name} must set both 'action_secret_env' and 'inbox_entity' together"
+            )
+        action_secret_env: str | None = None
+        inbox_entity: str | None = None
+        if has_action_secret and has_inbox_entity:
+            action_secret_env = _require_env_name(raw_entry, name, "action_secret_env")
+            raw_inbox = raw_entry["inbox_entity"]
+            if not isinstance(raw_inbox, str) or not HA_TODO_ENTITY_RE.fullmatch(raw_inbox):
+                raise ConfigurationError(
+                    f"notifiers.{name}.inbox_entity must match ^todo\\.[a-z0-9_]{{1,64}}$"
+                )
+            inbox_entity = raw_inbox
         return NotifierConfig(
             kind="home_assistant",
             url_env=url_env,
             token_env=token_env,
             service=service,
             account_routing=_parse_ha_account_routing(raw_entry, name),
+            action_secret_env=action_secret_env,
+            inbox_entity=inbox_entity,
             min_severity=_parse_notifier_severity(raw_entry, name, "high"),
             timeout=_parse_notifier_timeout(raw_entry, name),
         )

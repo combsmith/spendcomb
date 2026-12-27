@@ -20,6 +20,7 @@ import yaml
 
 from spendcomb import __version__
 from spendcomb._safe_io import reject_symlink_ancestors
+from spendcomb.action_tokens import PendingActionRecord
 from spendcomb.adapters import (
     detect_format,
     load_sources,
@@ -869,7 +870,23 @@ def _resolve_notifier_env(
                 f"Notifier {name!r} Home Assistant token must not contain newlines"
             )
         secret = _require_env_value(name, ncfg.secret_env) if ncfg.secret_env is not None else None
-        resolved[name] = {"url": url, "token": token, "secret": secret}
+        action_secret = (
+            _require_env_value(name, ncfg.action_secret_env)
+            if ncfg.action_secret_env is not None
+            else None
+        )
+        if action_secret is not None and any(
+            ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in action_secret
+        ):
+            raise ConfigurationError(
+                f"Notifier {name!r} action secret must not contain control characters"
+            )
+        resolved[name] = {
+            "url": url,
+            "token": token,
+            "secret": secret,
+            "action_secret": action_secret,
+        }
     return resolved
 
 
@@ -971,12 +988,20 @@ def _persist_notify_state_safe(
     as_of_date: datetime.date,
     notify_state_path: Path,
     quiet_only: bool = False,
+    pending_actions: Sequence[PendingActionRecord] = (),
+    utc_now: datetime.datetime | None = None,
 ) -> bool:
     try:
         with state_file_lock(notify_state_path):
             latest = NotifyStateStore.load(notify_state_path)
             before = dict(latest.notifiers.get(name, {}))
-            if quiet_only and not before:
+            pending_before = list(latest.pending_actions)
+            if (
+                quiet_only
+                and not before
+                and not pending_actions
+                and (utc_now is None or not pending_before)
+            ):
                 return True
             latest.record_delivered_and_prune(
                 name,
@@ -984,7 +1009,12 @@ def _persist_notify_state_safe(
                 active_keys=active_keys,
                 as_of_date=as_of_date,
             )
-            if not quiet_only or latest.notifiers.get(name, {}) != before:
+            if pending_actions:
+                latest.add_pending_actions(pending_actions, now=utc_now)
+            elif utc_now is not None:
+                latest.prune_pending(now=utc_now)
+            pending_changed = latest.pending_actions != pending_before
+            if not quiet_only or pending_changed or latest.notifiers.get(name, {}) != before:
                 latest.save(notify_state_path)
     except (SpendCombError, OSError, ValueError):
         sys.stderr.write(f"Failed to record notify state for notifier {name!r}.\n")

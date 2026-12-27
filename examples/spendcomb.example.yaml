@@ -60,5 +60,8 @@ notifiers:
     account_routing:
       "Liabilities:CardA*": "mobile_app_card_a_phone"
       "Liabilities:CardB*": "mobile_app_card_b_phone"
+    # Optional signed action tokens (both required together; env var name only).
+    # action_secret_env: "SPENDCOMB_HA_ACTION_SECRET"
+    # inbox_entity: "todo.spendcomb_inbox"
     min_severity: "high"
     timeout: 10
