@@ -63,5 +63,7 @@ notifiers:
     # Optional signed action tokens (both required together; env var name only).
     # action_secret_env: "SPENDCOMB_HA_ACTION_SECRET"
     # inbox_entity: "todo.spendcomb_inbox"
+    # Optional click-through link (http/https or /relative path; no user:pass@ credentials).
+    # review_url_env: "SPENDCOMB_HA_REVIEW_URL"
     min_severity: "high"
     timeout: 10

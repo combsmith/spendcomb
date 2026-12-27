@@ -38,7 +38,7 @@ from spendcomb.beancount_mutations import (
     state_file_lock,
     validate_rule_owner,
 )
-from spendcomb.config import NotifierConfig, SpendCombConfig, load_config
+from spendcomb.config import NotifierConfig, SpendCombConfig, load_config, validate_review_url
 from spendcomb.engine import run_scan
 from spendcomb.exceptions import ConfigurationError, SpendCombError
 from spendcomb.models import (
@@ -881,11 +881,20 @@ def _resolve_notifier_env(
             raise ConfigurationError(
                 f"Notifier {name!r} action secret must not contain control characters"
             )
+        review_url = (
+            validate_review_url(
+                _require_env_value(name, ncfg.review_url_env).strip(),
+                context=f"Notifier {name!r} review_url",
+            )
+            if ncfg.review_url_env is not None
+            else None
+        )
         resolved[name] = {
             "url": url,
             "token": token,
             "secret": secret,
             "action_secret": action_secret,
+            "review_url": review_url,
         }
     return resolved
 
@@ -926,6 +935,8 @@ def _build_notifier(
     *,
     seen_keys: set[str],
     allow_local_targets: bool,
+    notifier_name: str = "home_assistant",
+    pending_actions_out: list[PendingActionRecord] | None = None,
 ) -> WebhookNotifier | HomeAssistantNotifier:
     url = creds["url"] or ""
     if ncfg.kind == "webhook":
@@ -946,6 +957,11 @@ def _build_notifier(
         min_severity=ncfg.min_severity,
         seen_fingerprints=seen_keys,
         timeout=ncfg.timeout,
+        notifier_name=notifier_name,
+        action_secret=creds.get("action_secret"),
+        inbox_entity=ncfg.inbox_entity,
+        review_url=creds.get("review_url"),
+        pending_actions_out=pending_actions_out,
     )
 
 
@@ -960,19 +976,31 @@ def _write_dry_run_preview(
         return
     sys.stderr.write(f"Dry run [{name}]: would send {len(batch)} new alert(s):\n")
     resolve_fn = None
+    verdicts_fn = None
+    actions_enabled = False
     if ncfg is not None and ncfg.kind == "home_assistant":
-        from spendcomb.notifiers.home_assistant import resolve_ha_service
+        from spendcomb.notifiers.home_assistant import (
+            button_verdicts_for_finding,
+            resolve_ha_service,
+        )
 
         resolve_fn = resolve_ha_service
+        verdicts_fn = button_verdicts_for_finding
+        actions_enabled = bool(ncfg.action_secret_env and ncfg.inbox_entity)
+    label_map = {"legit": "Legit", "fraud": "Fraud", "cancel": "Cancel sub"}
     for key, finding in batch:
         svc_suffix = ""
-        if resolve_fn is not None and ncfg is not None:
+        if resolve_fn is not None and verdicts_fn is not None and ncfg is not None:
             target = resolve_fn(
                 finding,
                 account_routing=ncfg.account_routing,
                 default_service=ncfg.service,
             )
             svc_suffix = f" service={terminal_safe_text(target)}"
+            verdicts = verdicts_fn(finding, target_service=target, actions_enabled=actions_enabled)
+            if verdicts:
+                labels = ",".join(label_map[v] for v in verdicts)
+                svc_suffix += f" actions=[{labels}]"
         sys.stderr.write(
             f"  - [{finding.severity.upper()}] {terminal_safe_text(finding.rule_id)} "
             f"{finding.amount} {terminal_safe_text(finding.currency)} "
@@ -1037,7 +1065,7 @@ def _deliver_single_notifier(
     seen = notify_store.seen_keys(name)
     batch = filter_new_findings(findings, min_severity=ncfg.min_severity, seen_fingerprints=seen)
     if not batch:
-        if notify_store.notifiers.get(name):
+        if notify_store.notifiers.get(name) or notify_store.pending_actions:
             return _persist_notify_state_safe(
                 name,
                 (),
@@ -1045,27 +1073,35 @@ def _deliver_single_notifier(
                 as_of_date=as_of_date,
                 notify_state_path=notify_state_path,
                 quiet_only=True,
+                utc_now=(
+                    datetime.datetime.now(datetime.UTC) if notify_store.pending_actions else None
+                ),
             )
         return True
+    pending_out: list[PendingActionRecord] = []
     try:
         notifier = _build_notifier(
             ncfg,
             creds,
             seen_keys=seen,
             allow_local_targets=allow_local_targets,
+            notifier_name=name,
+            pending_actions_out=pending_out,
         )
         delivered_keys, ok = notifier.deliver(findings)
     except (SpendCombError, OSError, ValueError):
         sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
         return False
     saved = True
-    if delivered_keys:
+    if delivered_keys or pending_out:
         saved = _persist_notify_state_safe(
             name,
             delivered_keys,
             active_keys=active_keys,
             as_of_date=as_of_date,
             notify_state_path=notify_state_path,
+            pending_actions=pending_out,
+            utc_now=(datetime.datetime.now(datetime.UTC) if pending_out else None),
         )
     if not ok:
         sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
