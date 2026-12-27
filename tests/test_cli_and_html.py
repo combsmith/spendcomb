@@ -2686,6 +2686,9 @@ def test_compute_scan_fingerprint_is_stable_across_as_of_date() -> None:
     assert "Number(" not in html
     assert "Number.parseFloat" not in html
     assert "Number.parseInt" not in html
-    assert "localStorage" not in html
+    assert "spendcomb:v1:" in html
+    assert "download-patch-btn" in html
+    assert "discard-all-btn" in html
+    assert "batch-cli-textarea" in html
     assert "sessionStorage" not in html
     assert "indexedDB" not in html
