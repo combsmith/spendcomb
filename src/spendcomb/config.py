@@ -15,11 +15,12 @@ from spendcomb._safe_io import load_bounded_yaml, reject_symlink_ancestors
 from spendcomb.csv_profiles import CsvProfile, parse_csv_profile
 from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import SeverityType
-from spendcomb.notifiers.home_assistant import HA_SERVICE_NAME_RE
 
 CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
 NotifierKind = Literal["webhook", "home_assistant"]
 
+HA_SERVICE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -347,18 +348,23 @@ def _validate_ha_service_cfg(val: Any, notifier_name: str, key_label: str) -> st
 
 
 def _parse_ha_account_routing(entry: dict[str, Any], name: str) -> tuple[tuple[str, str], ...]:
-    raw_routing = entry.get("account_routing")
-    if raw_routing is None:
+    if "account_routing" not in entry:
         return ()
+    raw_routing = entry["account_routing"]
     if not isinstance(raw_routing, dict):
         raise ConfigurationError(f"notifiers.{name}.account_routing must be a mapping")
     routes: list[tuple[str, str]] = []
-    for pattern, target in raw_routing.items():
+    for idx, (pattern, target) in enumerate(raw_routing.items(), start=1):
         if not isinstance(pattern, str) or not pattern.strip():
             raise ConfigurationError(
                 f"notifiers.{name}.account_routing pattern keys must be non-empty strings"
             )
-        clean_target = _validate_ha_service_cfg(target, name, f"account_routing[{pattern!r}]")
+        label = (
+            f"account_routing[{pattern!r}]"
+            if _SAFE_PATTERN_LABEL_RE.fullmatch(pattern)
+            else f"account_routing[entry #{idx}]"
+        )
+        clean_target = _validate_ha_service_cfg(target, name, label)
         routes.append((pattern, clean_target))
     return tuple(routes)
 

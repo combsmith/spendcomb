@@ -1599,11 +1599,59 @@ def test_ha_account_routing_config_validation_and_ordering(tmp_path: Path) -> No
     with pytest.raises(ConfigurationError, match=r"ha_home.*account_routing.*notify\."):
         load_config(notify_prefix)
 
+    def_prefix = tmp_path / "def_prefix.yaml"
+    def_prefix.write_text(
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HA_URL\n"
+        "    token_env: TEST_HA_TOKEN\n"
+        "    default_service: notify.mobile_app_shared\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match=r"ha_home.*default_service.*notify\."):
+        load_config(def_prefix)
+
+    svc_plus_null_def = tmp_path / "svc_null_def.yaml"
+    svc_plus_null_def.write_text(
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HA_URL\n"
+        "    token_env: TEST_HA_TOKEN\n"
+        "    service: mobile_app_a\n"
+        "    default_service: null\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError, match="default_service"):
+        load_config(svc_plus_null_def)
+
+    unsafe_key = tmp_path / "unsafe_key.yaml"
+    unsafe_key.write_text(
+        "notifiers:\n"
+        "  ha_home:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_HA_URL\n"
+        "    token_env: TEST_HA_TOKEN\n"
+        "    account_routing:\n"
+        '      "secret-tok-xyz\\u001b[2J": "BAD-SVC"\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigurationError) as unsafe_exc:
+        load_config(unsafe_key)
+    unsafe_msg = str(unsafe_exc.value)
+    assert "account_routing[entry #1]" in unsafe_msg
+    assert "secret-tok-xyz" not in unsafe_msg
+    assert "\x1b" not in unsafe_msg
+    assert "BAD-SVC" not in unsafe_msg
+
     for label, yaml_body in (
         ("bad_def", "    default_service: 'BAD-NAME'\n"),
         ("bad_type", "    account_routing: ['not-a-map']\n"),
+        ("null_routing", "    account_routing: null\n"),
         ("empty_pat", "    account_routing:\n      '': mobile_app_a\n"),
         ("ws_pat", "    account_routing:\n      '   ': mobile_app_a\n"),
+        ("non_str_key", "    account_routing:\n      123: mobile_app_a\n"),
         ("non_str_svc", "    account_routing:\n      'Liabilities:*': 123\n"),
     ):
         p = tmp_path / f"{label}.yaml"
@@ -1618,6 +1666,31 @@ def test_ha_account_routing_config_validation_and_ordering(tmp_path: Path) -> No
         with pytest.raises(ConfigurationError, match="ha_home"):
             load_config(p)
 
+    # Direct constructor validates bad service/routing shapes with ConfigurationError (no echo).
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        return_value="192.0.2.1",
+    ):
+        with pytest.raises(ConfigurationError) as bad_svc_exc:
+            HomeAssistantNotifier("https://ha.example.com", "tok", service="BAD SECRET")
+        assert "BAD SECRET" not in str(bad_svc_exc.value)
+        for bad_routes in (
+            "Liabilities:CardA",
+            {"Liabilities:CardA": "mobile_app_a"},
+            [123],
+            ["ab"],
+            [("Liabilities:CardA",)],
+            [("Liabilities:CardA", "mobile_app_a", "extra")],
+            [("   ", "mobile_app_a")],
+            [("Liabilities:CardA", "BAD-TARGET")],
+        ):
+            with pytest.raises(ConfigurationError):
+                HomeAssistantNotifier(
+                    "https://ha.example.com",
+                    "tok",
+                    account_routing=bad_routes,  # type: ignore[arg-type]
+                )
+
 
 def test_ha_account_routing_end_to_end_partial_retry_and_dry_run(
     tmp_path: Path,
@@ -1626,9 +1699,10 @@ def test_ha_account_routing_end_to_end_partial_retry_and_dry_run(
 ) -> None:
     from spendcomb.notifiers.home_assistant import resolve_ha_service
 
-    # Case-sensitive glob order + refund_overdue/duplicate_subscription forced to default.
+    # Overlapping case-sensitive globs; shared rules always route to default_service.
     routing = (
         ("Liabilities:CardA*", "mobile_app_card_a_phone"),
+        ("Liabilities:Card*", "mobile_app_fallback_cards"),
         ("Liabilities:CardB", "mobile_app_card_b_phone"),
     )
 
@@ -1654,6 +1728,14 @@ def test_ha_account_routing_end_to_end_partial_retry_and_dry_run(
             default_service="mobile_app_shared",
         )
         == "mobile_app_card_a_phone"
+    )
+    assert (
+        resolve_ha_service(
+            _f("price_hike", "Liabilities:CardB", 5),
+            account_routing=routing,
+            default_service="mobile_app_shared",
+        )
+        == "mobile_app_fallback_cards"
     )
     assert (
         resolve_ha_service(
@@ -1753,9 +1835,23 @@ def test_ha_account_routing_end_to_end_partial_retry_and_dry_run(
     op_mock.assert_not_called()
     assert not notify_state.exists()
     dry_err = capsys.readouterr().err
-    assert "service=mobile_app_card_a_phone" in dry_err
-    assert "service=mobile_app_card_b_phone" in dry_err
-    assert "service=mobile_app_shared" in dry_err
+    dry_lines = [line for line in dry_err.splitlines() if line.startswith("  - ")]
+    assert len(dry_lines) == 4
+    service_by_rule_or_amt = {}
+    for line in dry_lines:
+        assert "service=" in line
+        if "400.00" in line:
+            service_by_rule_or_amt["shopa"] = line
+        elif "410.00" in line:
+            service_by_rule_or_amt["shopb"] = line
+        elif "420.00" in line:
+            service_by_rule_or_amt["shopc"] = line
+        elif "refund_overdue" in line:
+            service_by_rule_or_amt["oldsub"] = line
+    assert "service=mobile_app_card_a_phone" in service_by_rule_or_amt["shopa"]
+    assert "service=mobile_app_card_b_phone" in service_by_rule_or_amt["shopb"]
+    assert "service=mobile_app_shared" in service_by_rule_or_amt["shopc"]
+    assert "service=mobile_app_shared" in service_by_rule_or_amt["oldsub"]
 
     # Partial failure: CardB fails (503); CardA and shared succeed and persist.
     monkeypatch.setenv("TEST_SC_HA_URL", "http://127.0.0.1:8123")
@@ -1869,3 +1965,122 @@ def test_ha_account_routing_end_to_end_partial_retry_and_dry_run(
     assert rc2 == 0
     assert list(sent_by_svc) == ["mobile_app_card_b_phone"]
     assert len(NotifyStateStore.load(notify_state).seen_keys("ha_home")) == 4
+
+
+def test_ha_routing_mixed_notification_id_multichunk_and_midloop_dns_error() -> None:
+    """Verify persistent_notification id, per-service chunking, and mid-loop DNS failure."""
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        return_value="192.0.2.1",
+    ):
+        notifier = HomeAssistantNotifier(
+            "https://ha.example.com",
+            "ha-tok",
+            service="persistent_notification",
+            account_routing=(
+                ("Liabilities:CardA*", "mobile_app_card_a_phone"),
+                ("Liabilities:CardB", "mobile_app_card_b_phone"),
+            ),
+            min_severity="medium",
+        )
+
+    def _f(account: str, idx: int) -> Finding:
+        return Finding(
+            rule_id="price_hike",
+            severity="high",
+            title=f"Alert {idx}",
+            detail="Detail",
+            account=account,
+            currency="USD",
+            amount=Decimal("20.00"),
+            event_date=datetime.date(2026, 11, 1),
+            tx_id=f"tx-m-{idx}",
+            merchant_key=f"mk{idx}",
+            alert_key=f"price_hike:{idx:024x}",
+        )
+
+    # Mixed persistent_notification + mobile_app_*: notification_id only on persistent_notification.
+    payloads: list[tuple[str, dict[str, Any]]] = []
+
+    class _CaptureOpener:
+        def open(self, req: Any, timeout: float = 10.0) -> _FakeResp:
+            payloads.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            return _FakeResp(status=200)
+
+    mixed = [_f("Liabilities:Other", 1), _f("Liabilities:CardA", 2)]
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="192.0.2.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_CaptureOpener(),
+        ),
+    ):
+        delivered, ok = notifier.deliver(mixed)
+    assert ok is True
+    assert len(delivered) == 2
+    by_url = {url: body for url, body in payloads}
+    pn_url = "https://ha.example.com/api/services/persistent_notification/create"
+    ma_url = "https://ha.example.com/api/services/notify/mobile_app_card_a_phone"
+    assert by_url[pn_url].get("notification_id") == "spendcomb_alerts"
+    assert "notification_id" not in by_url[ma_url]
+
+    # Multi-chunk: 6 CardA alerts (2nd fails) + 1 CardB alert (succeeds); check total_count.
+    chunk_log: list[tuple[str, str]] = []
+    call_idx = {"card_a": 0}
+
+    class _ChunkOpener:
+        def open(self, req: Any, timeout: float = 10.0) -> _FakeResp:
+            body = json.loads(req.data.decode("utf-8"))
+            svc = req.full_url.rsplit("/", 1)[-1]
+            chunk_log.append((svc, body["title"]))
+            if svc == "mobile_app_card_a_phone":
+                call_idx["card_a"] += 1
+                if call_idx["card_a"] == 2:
+                    return _FakeResp(status=503)
+            return _FakeResp(status=200)
+
+    multi = [_f("Liabilities:CardA", i) for i in range(10, 16)] + [_f("Liabilities:CardB", 20)]
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="192.0.2.1",
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_ChunkOpener(),
+        ),
+    ):
+        delivered2, ok2 = notifier.deliver(multi)
+    assert ok2 is False
+    assert len(delivered2) == 6
+    assert f"price_hike:{15:024x}" not in delivered2
+    assert f"price_hike:{20:024x}" in delivered2
+    assert ("mobile_app_card_a_phone", "SpendComb: 6 new medium+ alert(s)") in chunk_log
+    assert ("mobile_app_card_b_phone", "SpendComb: 1 new medium+ alert(s)") in chunk_log
+
+    # Mid-loop UnsafeEndpointError preserves earlier 2xx keys.
+    dns_calls = {"n": 0}
+
+    def _flaky_dns(_url: str, *, allow_local_targets: bool = False) -> str:
+        dns_calls["n"] += 1
+        if dns_calls["n"] == 2:
+            raise UnsafeEndpointError("blocked mid-loop")
+        return "192.0.2.1"
+
+    dns_batch = [_f("Liabilities:CardA", 30), _f("Liabilities:CardB", 31)]
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            side_effect=_flaky_dns,
+        ),
+        patch(
+            "spendcomb.notifiers.home_assistant.build_safe_opener",
+            return_value=_RecordingOpener(status=200),
+        ),
+    ):
+        delivered3, ok3 = notifier.deliver(dns_batch)
+    assert ok3 is False
+    assert delivered3 == [f"price_hike:{30:024x}"]

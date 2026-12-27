@@ -938,16 +938,19 @@ def _write_dry_run_preview(
     *,
     ncfg: NotifierConfig | None = None,
 ) -> None:
-    from spendcomb.notifiers.home_assistant import resolve_ha_service
-
     if not batch:
         sys.stderr.write(f"Dry run [{name}]: would send 0 new alert(s).\n")
         return
     sys.stderr.write(f"Dry run [{name}]: would send {len(batch)} new alert(s):\n")
+    resolve_fn = None
+    if ncfg is not None and ncfg.kind == "home_assistant":
+        from spendcomb.notifiers.home_assistant import resolve_ha_service
+
+        resolve_fn = resolve_ha_service
     for key, finding in batch:
         svc_suffix = ""
-        if ncfg is not None and ncfg.kind == "home_assistant":
-            target = resolve_ha_service(
+        if resolve_fn is not None and ncfg is not None:
+            target = resolve_fn(
                 finding,
                 account_routing=ncfg.account_routing,
                 default_service=ncfg.service,

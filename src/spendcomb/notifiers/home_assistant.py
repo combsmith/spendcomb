@@ -4,15 +4,16 @@ from __future__ import annotations
 
 import fnmatch
 import json
-import re
 import urllib.request
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from typing import Any
 
 from spendcomb._safe_io import (
     build_safe_opener,
     resolve_pinned_address,
 )
-from spendcomb.exceptions import ConfigurationError
+from spendcomb.config import HA_SERVICE_NAME_RE
+from spendcomb.exceptions import ConfigurationError, UnsafeEndpointError
 from spendcomb.models import Finding, SeverityType
 from spendcomb.notifiers.webhook import (
     filter_new_findings,
@@ -22,11 +23,10 @@ from spendcomb.notifiers.webhook import (
 from spendcomb.sanitizers import terminal_safe_text
 from spendcomb.ui.html_report import DISCLAIMER
 
-HA_SERVICE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _SHARED_ALERT_RULES = frozenset({"refund_overdue", "duplicate_subscription"})
 
 
-def _validate_ha_service(service: str, *, context: str = "service") -> None:
+def _validate_ha_service(service: Any, *, context: str = "service") -> None:
     if not isinstance(service, str) or not HA_SERVICE_NAME_RE.fullmatch(service):
         hint = (
             " (omit the 'notify.' prefix)"
@@ -34,22 +34,57 @@ def _validate_ha_service(service: str, *, context: str = "service") -> None:
             else ""
         )
         raise ConfigurationError(
-            f"Invalid Home Assistant {context}: {service!r}; expected ^[a-z0-9_]{{1,64}}${hint}"
+            f"Invalid Home Assistant {context}; expected ^[a-z0-9_]{{1,64}}${hint}"
         )
+
+
+def _normalize_routing_entries(account_routing: Any) -> tuple[tuple[str, str], ...]:
+    if isinstance(account_routing, (str, bytes, Mapping)):
+        raise ConfigurationError(
+            "Home Assistant account_routing must be a sequence of (pattern, service) pairs"
+        )
+    try:
+        items = list(account_routing)
+    except TypeError as exc:
+        raise ConfigurationError(
+            "Home Assistant account_routing must be a sequence of (pattern, service) pairs"
+        ) from exc
+    out: list[tuple[str, str]] = []
+    for idx, item in enumerate(items, start=1):
+        if isinstance(item, (str, bytes, Mapping)):
+            raise ConfigurationError(
+                f"Home Assistant account_routing entry #{idx} must be a (pattern, service) pair"
+            )
+        try:
+            pair = tuple(item)
+        except TypeError as exc:
+            raise ConfigurationError(
+                f"Home Assistant account_routing entry #{idx} must be a (pattern, service) pair"
+            ) from exc
+        if len(pair) != 2:
+            raise ConfigurationError(
+                f"Home Assistant account_routing entry #{idx} must have exactly 2 elements"
+            )
+        pattern, target = pair
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ConfigurationError(
+                f"Home Assistant account_routing entry #{idx} pattern must be a non-empty string"
+            )
+        _validate_ha_service(target, context=f"account_routing[entry #{idx}]")
+        out.append((pattern, target))
+    return tuple(out)
 
 
 def _validate_ha_inputs(
     service: str,
     token: str,
-    account_routing: Sequence[tuple[str, str]] = (),
-) -> None:
+    account_routing: Any = (),
+) -> tuple[tuple[str, str], ...]:
     _validate_ha_service(service)
-    for pattern, target in account_routing:
-        if not isinstance(pattern, str) or not pattern.strip():
-            raise ConfigurationError("Home Assistant account_routing patterns must be non-empty")
-        _validate_ha_service(target, context=f"account_routing[{pattern!r}]")
+    routing_tuple = _normalize_routing_entries(account_routing)
     if not token or "\r" in token or "\n" in token:
         raise ConfigurationError("Home Assistant token must be non-empty without newlines")
+    return routing_tuple
 
 
 def resolve_ha_service(
@@ -84,8 +119,7 @@ class HomeAssistantNotifier:
         seen_fingerprints: set[str] | None = None,
         timeout: float = 10.0,
     ) -> None:
-        routing_tuple = tuple(account_routing)
-        _validate_ha_inputs(service, token, routing_tuple)
+        routing_tuple = _validate_ha_inputs(service, token, account_routing)
         cleaned_base = base_url.strip().rstrip("/")
         if "?" in cleaned_base or "#" in cleaned_base:
             raise ConfigurationError("Home Assistant base_url must not contain query or fragment")
@@ -126,22 +160,25 @@ class HomeAssistantNotifier:
             payload["notification_id"] = "spendcomb_alerts"
         body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
         endpoint = self._service_url(target_service)
-        pinned = resolve_pinned_address(endpoint, allow_local_targets=self.allow_local_targets)
-        req = urllib.request.Request(  # noqa: S310
-            endpoint,
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.token}",
-                "User-Agent": "SpendComb-Notifier/1.0",
-            },
-            method="POST",
-        )
-        opener = build_safe_opener(
-            allow_local_targets=self.allow_local_targets,
-            pinned_address=pinned,
-        )
-        status = send_pinned_request(opener, req, timeout=self.timeout)
+        try:
+            pinned = resolve_pinned_address(endpoint, allow_local_targets=self.allow_local_targets)
+            req = urllib.request.Request(  # noqa: S310
+                endpoint,
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {self.token}",
+                    "User-Agent": "SpendComb-Notifier/1.0",
+                },
+                method="POST",
+            )
+            opener = build_safe_opener(
+                allow_local_targets=self.allow_local_targets,
+                pinned_address=pinned,
+            )
+            status = send_pinned_request(opener, req, timeout=self.timeout)
+        except (UnsafeEndpointError, OSError):
+            return False
         return status is not None and 200 <= status < 300
 
     def deliver(self, findings: Sequence[Finding]) -> tuple[list[str], bool]:
