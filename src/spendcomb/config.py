@@ -19,11 +19,12 @@ from spendcomb.models import SeverityType
 CsvAmountSign = Literal["outflow_positive", "outflow_negative"]
 NotifierKind = Literal["webhook", "home_assistant"]
 
+HA_SERVICE_NAME_RE = re.compile(r"^[a-z0-9_]{1,64}$")
+_SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _MAX_NOTIFIER_TIMEOUT_S = 300.0
-_HA_SERVICE_RE = re.compile(r"^[a-z0-9_]{1,64}$")
 _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "url": "url_env",
     "base_url": "url_env",
@@ -32,7 +33,18 @@ _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
 }
 _VALID_SEVERITIES = ("low", "medium", "high")
 _WEBHOOK_ALLOWED_KEYS = frozenset({"kind", "url_env", "secret_env", "min_severity", "timeout"})
-_HA_ALLOWED_KEYS = frozenset({"kind", "url_env", "token_env", "service", "min_severity", "timeout"})
+_HA_ALLOWED_KEYS = frozenset(
+    {
+        "kind",
+        "url_env",
+        "token_env",
+        "service",
+        "default_service",
+        "account_routing",
+        "min_severity",
+        "timeout",
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -44,6 +56,7 @@ class NotifierConfig:
     token_env: str | None = None
     secret_env: str | None = None
     service: str = "persistent_notification"
+    account_routing: tuple[tuple[str, str], ...] = ()
     min_severity: SeverityType = "medium"
     timeout: float = 10.0
 
@@ -321,6 +334,41 @@ def _check_notifier_keys(entry: dict[str, Any], name: str, allowed: frozenset[st
             raise ConfigurationError(f"Unknown key in notifiers.{name}")
 
 
+def _validate_ha_service_cfg(val: Any, notifier_name: str, key_label: str) -> str:
+    if not isinstance(val, str) or not HA_SERVICE_NAME_RE.fullmatch(val):
+        hint = (
+            " (omit the 'notify.' prefix)"
+            if isinstance(val, str) and val.startswith("notify.")
+            else ""
+        )
+        raise ConfigurationError(
+            f"notifiers.{notifier_name}.{key_label} must match ^[a-z0-9_]{{1,64}}${hint}"
+        )
+    return val
+
+
+def _parse_ha_account_routing(entry: dict[str, Any], name: str) -> tuple[tuple[str, str], ...]:
+    if "account_routing" not in entry:
+        return ()
+    raw_routing = entry["account_routing"]
+    if not isinstance(raw_routing, dict):
+        raise ConfigurationError(f"notifiers.{name}.account_routing must be a mapping")
+    routes: list[tuple[str, str]] = []
+    for idx, (pattern, target) in enumerate(raw_routing.items(), start=1):
+        if not isinstance(pattern, str) or not pattern.strip():
+            raise ConfigurationError(
+                f"notifiers.{name}.account_routing pattern keys must be non-empty strings"
+            )
+        label = (
+            f"account_routing[{pattern!r}]"
+            if _SAFE_PATTERN_LABEL_RE.fullmatch(pattern)
+            else f"account_routing[entry #{idx}]"
+        )
+        clean_target = _validate_ha_service_cfg(target, name, label)
+        routes.append((pattern, clean_target))
+    return tuple(routes)
+
+
 def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
     if not isinstance(raw_entry, dict):
         raise ConfigurationError(f"notifiers.{name} must be a mapping")
@@ -344,15 +392,24 @@ def _parse_single_notifier(name: str, raw_entry: Any) -> NotifierConfig:
         _check_notifier_keys(raw_entry, name, _HA_ALLOWED_KEYS)
         url_env = _require_env_name(raw_entry, name, "url_env")
         token_env = _require_env_name(raw_entry, name, "token_env")
-        raw_service = raw_entry.get("service")
-        service = "persistent_notification" if raw_service is None else raw_service
-        if not isinstance(service, str) or not _HA_SERVICE_RE.fullmatch(service):
-            raise ConfigurationError(f"notifiers.{name}.service must match ^[a-z0-9_]{{1,64}}$")
+        if "service" in raw_entry and "default_service" in raw_entry:
+            raise ConfigurationError(
+                f"notifiers.{name} must not set both 'service' and 'default_service'"
+            )
+        if "default_service" in raw_entry and raw_entry["default_service"] is not None:
+            service = _validate_ha_service_cfg(
+                raw_entry["default_service"], name, "default_service"
+            )
+        elif raw_entry.get("service") is not None:
+            service = _validate_ha_service_cfg(raw_entry["service"], name, "service")
+        else:
+            service = "persistent_notification"
         return NotifierConfig(
             kind="home_assistant",
             url_env=url_env,
             token_env=token_env,
             service=service,
+            account_routing=_parse_ha_account_routing(raw_entry, name),
             min_severity=_parse_notifier_severity(raw_entry, name, "high"),
             timeout=_parse_notifier_timeout(raw_entry, name),
         )
