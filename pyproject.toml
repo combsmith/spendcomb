@@ -56,6 +56,9 @@ mcp = [
 ml = [
     "scikit-learn>=1.5.0",
 ]
+browser = [
+    "playwright>=1.50,<2",
+]
 test = [
     "pytest>=8.0",
     "pytest-cov>=5.0",
@@ -175,5 +178,6 @@ pytest_add_cli_args = [
     "--ignore=tests/test_fava_extension.py",
     "--ignore=tests/test_mcp_and_notifiers.py",
     "--ignore=tests/test_ml_detector.py",
+    "--ignore=tests/browser",
 ]
 pytest_add_cli_args_test_selection = ["tests/"]
