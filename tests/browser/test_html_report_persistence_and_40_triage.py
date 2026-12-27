@@ -15,6 +15,8 @@ import pytest
 
 pytest.importorskip("playwright")
 
+from playwright.sync_api import TimeoutError as PlaywrightTimeoutError  # noqa: E402
+
 from spendcomb import cli  # noqa: E402
 from spendcomb.adapters.csv_adapter import load_csv_transactions  # noqa: E402
 from spendcomb.config import SpendCombConfig  # noqa: E402
@@ -81,6 +83,15 @@ def test_local_storage_persistence_validation_and_discard(
     try:
         session = open_report(report, context=ctx)
         page = session.page
+        can_store = page.evaluate(
+            "() => { try {"
+            "  const k = '__spendcomb_probe__';"
+            "  window.localStorage.setItem(k, '1');"
+            "  const ok = window.localStorage.getItem(k) === '1';"
+            "  window.localStorage.removeItem(k);"
+            "  return ok;"
+            "} catch (e) { return false; } }"
+        )
         row1 = page.locator('#findings-body tr[data-tx-id="TX-P1"]').first
         row1.locator('button.stage-btn[data-verdict="cancel"]').click()
         row1.locator(".stage-note").fill("Keep note")
@@ -88,22 +99,18 @@ def test_local_storage_persistence_validation_and_discard(
         row1.locator(".stage-refund-due").fill("2026-12-31")
         session.assert_clean()
 
-        can_store = page.evaluate(
-            "(k) => { try { return Boolean(window.localStorage && window.localStorage.getItem(k));"
-            " } catch (e) { return false; } }",
-            storage_key,
-        )
         if not can_store:
             assert page.locator("#storage-warning").is_visible()
             return
 
-        # Stored JSON must never carry file paths, merchant names, or account names.
+        # Must persist unconditionally when engine supports file:// localStorage.
         raw_saved = page.evaluate("(k) => window.localStorage.getItem(k)", storage_key)
+        assert isinstance(raw_saved, str) and len(raw_saved) > 0
         assert str(tmp_path) not in raw_saved
         assert "Liabilities:CardA" not in raw_saved
         assert "streamone" not in raw_saved
 
-        # Reopening restores staged decision identically.
+        # Reopening restores staged decision AND marks restored entry unexported.
         reopened = open_report(report, context=ctx)
         rpage = reopened.page
         rrow1 = rpage.locator('#findings-body tr[data-tx-id="TX-P1"]').first
@@ -114,12 +121,26 @@ def test_local_storage_persistence_validation_and_discard(
         assert rrow1.locator(".stage-note").input_value() == "Keep note"
         assert rrow1.locator(".stage-refund-amt").input_value() == "14.99"
         assert rrow1.locator(".stage-refund-due").input_value() == "2026-12-31"
-        reopened.assert_clean()
+        assert "1 changed since last export" in (
+            rpage.locator("#export-status").text_content() or ""
+        )
+        reopened.assert_clean(expected_navigations=1)
 
         # Discard all clears UI, YAML, and localStorage.
         rpage.locator("#discard-all-btn").click()
         assert rpage.evaluate("(k) => window.localStorage.getItem(k)", storage_key) is None
         assert "TX-P1" not in rpage.locator("#patch-export-textarea").input_value()
+
+        # Malformed JSON & wrong version are ignored safely without errors.
+        nav_count = 1
+        for raw_bad in ("{not-json", json.dumps({"version": 2, "entries": {}})):
+            rpage.evaluate(
+                "([k, v]) => window.localStorage.setItem(k, v)",
+                [storage_key, raw_bad],
+            )
+            rpage.reload(wait_until="load")
+            nav_count += 1
+            assert "TX-P1" not in rpage.locator("#patch-export-textarea").input_value()
 
         # Strict restore drops unknown tx_id, wrong fingerprint, bad verdict/date/amount/note.
         corrupt = {
@@ -156,6 +177,7 @@ def test_local_storage_persistence_validation_and_discard(
             [storage_key, json.dumps(corrupt)],
         )
         rpage.reload(wait_until="load")
+        nav_count += 1
         yaml_after = rpage.locator("#patch-export-textarea").input_value()
         assert "TX-UNKNOWN" not in yaml_after
         assert "TX-P1" not in yaml_after
@@ -166,6 +188,14 @@ def test_local_storage_persistence_validation_and_discard(
                 "fingerprint": "1" * 24,
                 "verdict": "bogus",
                 "reviewedAt": "2026-12-01",
+                "note": "",
+                "refundAmount": "",
+                "refundDueBy": "",
+            },
+            {
+                "fingerprint": "1" * 24,
+                "verdict": "legit",
+                "reviewedAt": " 2026-12-01 ",
                 "note": "",
                 "refundAmount": "",
                 "refundDueBy": "",
@@ -209,8 +239,9 @@ def test_local_storage_persistence_validation_and_discard(
                 [storage_key, json.dumps(payload)],
             )
             rpage.reload(wait_until="load")
+            nav_count += 1
             assert "TX-P1" not in rpage.locator("#patch-export-textarea").input_value()
-        reopened.assert_clean(expected_navigations=None)
+        reopened.assert_clean(expected_navigations=nav_count)
     finally:
         ctx.close()
 
@@ -227,6 +258,14 @@ def test_local_storage_blocked_and_quota_full_warn_without_errors(
     for init_script in (
         "Object.defineProperty(window, 'localStorage', {"
         "  get() { throw new DOMException('blocked', 'SecurityError'); }"
+        "});",
+        "Object.defineProperty(window, 'localStorage', { value: undefined });",
+        "Object.defineProperty(window, 'localStorage', {"
+        "  value: {"
+        "    getItem() { throw new DOMException('denied', 'SecurityError'); },"
+        "    removeItem() {},"
+        "    setItem() { throw new DOMException('full', 'QuotaExceededError'); }"
+        "  }"
         "});",
         "Object.defineProperty(window, 'localStorage', {"
         "  value: {"
@@ -279,35 +318,146 @@ def test_blob_download_and_batch_cli_block_round_trip(
     lines = [ln for ln in batch_text.splitlines() if ln.strip()]
     assert len(lines) == 3
     parser = cli.build_parser()
-    parsed = [parser.parse_args(shlex.split(ln)[1:]) for ln in lines]
+    parsed = []
+    for ln in lines:
+        toks = shlex.split(ln)
+        assert toks[0] == "spendcomb"
+        parsed.append(parser.parse_args(toks[1:]))
     assert parsed[0].command == "verdict" and parsed[0].verdict == "cancel"
     assert parsed[0].tx_id == "TX-P1"
+    assert parsed[0].state == state_path
+    assert parsed[0].reviewed_at is not None
+    assert parsed[0].subscription_slug == "streamone-carda"
+    assert parsed[0].expected_amount == "29.99"
+    assert parsed[0].account == "Liabilities:CardA"
+    assert parsed[0].currency == "USD"
+    assert parsed[0].cadence == "monthly"
+    assert parsed[0].merchant_key == "^streamone$"
     assert parsed[0].note == "line1 'q' \"dq\" line2 ; & | $(id)"
-    assert parsed[1].command == "refund" and parsed[1].refund_cmd == "set"
-    assert parsed[1].expected_amount == "14.99"
-    assert parsed[1].due_by == "2026-12-31"
-    assert parsed[2].command == "verdict" and parsed[2].verdict == "legit"
-    assert parsed[2].tx_id == "TX-P2"
+    assert parsed[1].command == "verdict" and parsed[1].verdict == "legit"
+    assert parsed[1].tx_id == "TX-P2"
+    assert parsed[2].command == "refund" and parsed[2].refund_cmd == "set"
+    assert parsed[2].expected_amount == "14.99"
+    assert parsed[2].due_by == "2026-12-31"
+    assert parsed[2].merchant_match == "^streamone$"
 
-    # Trigger download; tolerate Firefox CSP bug 1862553 blocking blob downloads.
+    # Trigger download; catch ONLY PlaywrightTimeoutError for Firefox CSP bug 1862553.
     row2.locator(".stage-note").fill("dirty")
     assert "1 changed since last export" in (page.locator("#export-status").text_content() or "")
     expected_yaml = page.locator("#patch-export-textarea").input_value()
     assert page.locator("#download-hint").is_visible()
+    dl = None
     try:
         with page.expect_download(timeout=3000) as dl_info:
             page.locator("#download-patch-btn").click()
         dl = dl_info.value
+    except PlaywrightTimeoutError:
+        dl = None
+    if dl is not None:
         assert dl.suggested_filename == "verdicts-patch.yaml"
         dl_path = tmp_path / "downloaded.yaml"
         dl.save_as(str(dl_path))
         assert dl_path.read_text(encoding="utf-8") == expected_yaml
-    except Exception:
-        # Engine blocked blob download under default-src 'none'; textarea must remain intact.
+    else:
         assert page.locator("#patch-export-textarea").input_value() == expected_yaml
     assert "0 changed since last export" in (page.locator("#export-status").text_content() or "")
+    expected_uri = report.resolve().as_uri()
+    bad_reqs = [u for u in session.requests if u != expected_uri and not u.startswith("blob:")]
+    assert bad_reqs == []
     assert session.page_errors == []
     assert session.popup_pages == []
+    assert len(session.navigations) == 1
+
+
+def test_batch_cli_cross_row_order_and_ambiguous_target_and_proto_tx_id(
+    tmp_path: Path,
+    open_report: Callable[..., Any],
+) -> None:
+    res = ScanResult(
+        as_of_date=datetime.date(2026, 12, 1),
+        transactions_scanned=3,
+        findings=(
+            Finding(
+                rule_id="mad_outlier",
+                severity="high",
+                title="Refund first",
+                detail="Refund row A",
+                account="Liabilities:CardA",
+                currency="USD",
+                amount=Decimal("20.00"),
+                event_date=datetime.date(2026, 11, 20),
+                tx_id="A-REFUND",
+                fingerprint="a" * 24,
+                merchant_key="sharedco",
+                subscription_slug="sharedco-carda",
+            ),
+            Finding(
+                rule_id="mad_outlier",
+                severity="high",
+                title="Cancel second",
+                detail="Cancel row Z",
+                account="Liabilities:CardA",
+                currency="USD",
+                amount=Decimal("20.00"),
+                event_date=datetime.date(2026, 11, 21),
+                tx_id="Z-CANCEL",
+                fingerprint="b" * 24,
+                merchant_key="sharedco",
+                subscription_slug="sharedco-carda",
+            ),
+            Finding(
+                rule_id="mad_outlier",
+                severity="medium",
+                title="Proto",
+                detail="Proto id",
+                account="Liabilities:CardA",
+                currency="USD",
+                amount=Decimal("10.00"),
+                event_date=datetime.date(2026, 11, 22),
+                tx_id="__proto__",
+                fingerprint="c" * 24,
+                merchant_key="proto",
+            ),
+        ),
+    )
+    report = tmp_path / "cross.html"
+    write_html_report(res, report, state_path=tmp_path / "state.yaml")
+    session = open_report(report)
+    page = session.page
+    row_a = page.locator('#findings-body tr[data-tx-id="A-REFUND"]').first
+    row_z = page.locator('#findings-body tr[data-tx-id="Z-CANCEL"]').first
+    row_p = page.locator('#findings-body tr[data-tx-id="__proto__"]').first
+    row_a.locator(".stage-refund-amt").fill("10.00")
+    row_a.locator(".stage-refund-due").fill("2026-12-20")
+    row_z.locator('button.stage-btn[data-verdict="cancel"]').click()
+    row_p.locator('button.stage-btn[data-verdict="legit"]').click()
+
+    batch_lines = [
+        ln for ln in page.locator("#batch-cli-textarea").input_value().splitlines() if ln.strip()
+    ]
+    assert "Z-CANCEL" in batch_lines[0] and "cancel" in batch_lines[0]
+    assert "__proto__" in batch_lines[1]
+    assert "refund set" in batch_lines[2] and "sharedco-carda" in batch_lines[2]
+    assert "__proto__" in page.locator("#patch-export-textarea").input_value()
+    session.assert_clean()
+
+    # Ambiguous / non-.bean target must emit comments, never --target-less cancel/refund commands.
+    amb_report = tmp_path / "amb.html"
+    write_html_report(
+        res, amb_report, state_path=tmp_path / "state.yaml", beancount_target_ambiguous=True
+    )
+    amb_session = open_report(amb_report)
+    apage = amb_session.page
+    arow_a = apage.locator('#findings-body tr[data-tx-id="A-REFUND"]').first
+    arow_z = apage.locator('#findings-body tr[data-tx-id="Z-CANCEL"]').first
+    arow_a.locator(".stage-refund-amt").fill("10.00")
+    arow_a.locator(".stage-refund-due").fill("2026-12-20")
+    arow_z.locator('button.stage-btn[data-verdict="cancel"]').click()
+    amb_lines = apage.locator("#batch-cli-textarea").input_value().splitlines()
+    assert any(ln.startswith("# Skipped cancel") for ln in amb_lines)
+    assert any(ln.startswith("# Skipped refund set") for ln in amb_lines)
+    assert not any("refund set --write" in ln for ln in amb_lines)
+    amb_session.assert_clean()
 
 
 def test_40_finding_synthetic_round_trip_in_all_engines(
@@ -315,7 +465,6 @@ def test_40_finding_synthetic_round_trip_in_all_engines(
     open_report: Callable[..., Any],
 ) -> None:
     csv_lines = ["date,account,payee,narration,amount,currency,status,tx_id"]
-    # 3 monthly subscriptions with price hikes (cancel + refund)
     for sub_idx in range(1, 4):
         payee = f"SubCancel{sub_idx:02d}"
         for m in range(5, 11):
@@ -326,7 +475,6 @@ def test_40_finding_synthetic_round_trip_in_all_engines(
         csv_lines.append(
             f"2026-11-05,Liabilities:CardA,{payee},Monthly plan,29.99,USD,posted,SC-{sub_idx}-HIKE"
         )
-    # 37 distinct high first-time charges (35 legit + 2 standalone refund)
     for i in range(1, 38):
         csv_lines.append(
             f"2026-11-10,Liabilities:CardB,Vendor{i:02d},Purchase,350.00,USD,posted,FH-{i:02d}"
@@ -384,12 +532,14 @@ def test_40_finding_synthetic_round_trip_in_all_engines(
     assert rc == 0
     assert (time.monotonic() - t0) < 300.0
 
-    # Follow-up scan: legit suppressed, later canceled charges raise zombie_renewal & refund_overdue
+    # Date follow-up charges after today so browser-stamped canceled_at precedes them.
+    zombie_dt = datetime.date.today() + datetime.timedelta(days=5)
+    followup_as_of = zombie_dt + datetime.timedelta(days=2)
     followup_lines = list(csv_lines)
     for sub_idx in range(1, 4):
         payee = f"SubCancel{sub_idx:02d}"
         followup_lines.append(
-            f"2026-12-10,Liabilities:CardA,{payee},Monthly plan,29.99,USD,posted,"
+            f"{zombie_dt.isoformat()},Liabilities:CardA,{payee},Monthly plan,29.99,USD,posted,"
             f"SC-{sub_idx}-ZOMBIE"
         )
     followup_csv = tmp_path / "forty_followup.csv"
@@ -399,12 +549,11 @@ def test_40_finding_synthetic_round_trip_in_all_engines(
         load_csv_transactions(followup_csv),
         config=SpendCombConfig(),
         state=store,
-        as_of_date=datetime.date(2026, 12, 15),
+        as_of_date=followup_as_of,
     )
     legit_remaining = [f for f in res2.findings if f.tx_id in legit_txs]
     assert legit_remaining == []
-    rules = {f.rule_id for f in res2.findings}
-    assert "zombie_renewal" in rules
-    assert "refund_overdue" in rules
+    zombies = [f for f in res2.findings if f.rule_id == "zombie_renewal"]
+    assert len(zombies) == 3
     overdue = [f for f in res2.findings if f.rule_id == "refund_overdue"]
     assert len(overdue) >= 5

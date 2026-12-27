@@ -651,39 +651,46 @@ _HTML_TEMPLATE = r"""<!doctype html>
     elWarn.hidden = !msg;
   }
 
+  function normalizeRestoredVerdict(rawItem, meta) {
+    let verdict = rawItem.verdict;
+    if (verdict !== null) {
+      if (typeof verdict !== "string" || !validVerdicts.has(verdict)) return undefined;
+      if (verdict === "cancel" && !refundAmountRe.test(meta.amount)) return undefined;
+    }
+    if (verdict === null) return { verdict: null, reviewedAt: null };
+    if (rawItem.reviewedAt === null) return { verdict: verdict, reviewedAt: null };
+    if (typeof rawItem.reviewedAt !== "string") return undefined;
+    const rev = rawItem.reviewedAt.trim();
+    if (rev !== rawItem.reviewedAt || !isValidIsoDate(rev)) return undefined;
+    return { verdict: verdict, reviewedAt: rev };
+  }
+
+  function normalizeRestoredRefund(rawItem) {
+    if (typeof rawItem.refundAmount !== "string" || typeof rawItem.refundDueBy !== "string") {
+      return undefined;
+    }
+    const amt = rawItem.refundAmount.trim();
+    const due = rawItem.refundDueBy.trim();
+    if (amt === "" && due === "") return { refundAmount: "", refundDueBy: "" };
+    if (!refundAmountRe.test(amt) || !isValidIsoDate(due)) return undefined;
+    return { refundAmount: amt, refundDueBy: due };
+  }
+
   function validateRestoredEntry(txId, rawItem) {
     const meta = txMetaById.get(txId);
     if (!meta || meta.txConflict || rowHasUnsafeIdentForPatch(meta)) return null;
     if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return null;
-    if (rawItem.fingerprint !== meta.fingerprint) return null;
-    let verdict = rawItem.verdict;
-    if (verdict !== null) {
-      if (typeof verdict !== "string" || !validVerdicts.has(verdict)) return null;
-      if (verdict === "cancel" && !refundAmountRe.test(meta.amount)) return null;
-    }
-    let reviewedAt = rawItem.reviewedAt;
-    if (reviewedAt !== null) {
-      if (typeof reviewedAt !== "string" || !isValidIsoDate(reviewedAt)) return null;
-    }
-    if (verdict === null) reviewedAt = null;
-    if (typeof rawItem.note !== "string") return null;
-    if (typeof rawItem.refundAmount !== "string" || typeof rawItem.refundDueBy !== "string") {
-      return null;
-    }
-    const amt = rawItem.refundAmount.trim();
-    const due = rawItem.refundDueBy.trim();
-    if (amt !== "" || due !== "") {
-      if (!refundAmountRe.test(amt) || !isValidIsoDate(due)) return null;
-    }
-    if (verdict === null && rawItem.note === "" && amt === "" && due === "") {
-      return null;
-    }
+    if (rawItem.fingerprint !== meta.fingerprint || typeof rawItem.note !== "string") return null;
+    const vPart = normalizeRestoredVerdict(rawItem, meta);
+    const rPart = normalizeRestoredRefund(rawItem);
+    if (!vPart || !rPart) return null;
+    if (vPart.verdict === null && rawItem.note === "" && rPart.refundAmount === "") return null;
     return {
-      verdict: verdict,
-      reviewedAt: reviewedAt,
+      verdict: vPart.verdict,
+      reviewedAt: vPart.reviewedAt,
       note: rawItem.note,
-      refundAmount: rawItem.refundAmount,
-      refundDueBy: rawItem.refundDueBy
+      refundAmount: rPart.refundAmount,
+      refundDueBy: rPart.refundDueBy
     };
   }
 
@@ -725,7 +732,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
     Object.keys(parsed.entries).forEach(function (txId) {
       if (!Object.prototype.hasOwnProperty.call(parsed.entries, txId)) return;
       const clean = validateRestoredEntry(txId, parsed.entries[txId]);
-      if (clean) stagedByTxId.set(txId, clean);
+      if (clean) {
+        stagedByTxId.set(txId, clean);
+        changedSinceExport.add(txId);
+      }
     });
   }
 
@@ -741,7 +751,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
         store.removeItem(storageKey);
         return;
       }
-      const entries = {};
+      const entries = Object.create(null);
       stagedByTxId.forEach(function (entry, txId) {
         const meta = txMetaById.get(txId);
         if (!meta) return;
@@ -786,28 +796,50 @@ _HTML_TEMPLATE = r"""<!doctype html>
     if (unsafeTargetPath) {
       return "# Cannot render CLI commands: target path contains control characters";
     }
+    const ambiguous = Boolean(data.beancount_target_ambiguous);
+    const sortedIds = Array.from(stagedByTxId.keys()).sort();
     const cmds = [];
-    Array.from(stagedByTxId.keys()).sort().forEach(function (txId) {
+    // Pass 1: emit all verdict commands (including cancel) before any refund set command.
+    sortedIds.forEach(function (txId) {
+      const entry = stagedByTxId.get(txId);
+      const meta = txMetaById.get(txId);
+      if (!entry || !meta || !entry.verdict) return;
+      if (entry.verdict === "cancel" && ambiguous) {
+        cmds.push(
+          "# Skipped cancel for " +
+            shQuote(meta.tx_id) +
+            ": ambiguous or non-.bean target — pass --target by hand."
+        );
+        return;
+      }
+      cmds.push(
+        buildVerdictCmd(meta, entry.verdict, {
+          note: entry.note,
+          reviewedAt: entry.reviewedAt
+        })
+      );
+    });
+    // Pass 2: emit complete refund set commands after all cancels.
+    sortedIds.forEach(function (txId) {
       const entry = stagedByTxId.get(txId);
       const meta = txMetaById.get(txId);
       if (!entry || !meta) return;
-      if (entry.verdict) {
-        cmds.push(
-          buildVerdictCmd(meta, entry.verdict, {
-            note: entry.note,
-            reviewedAt: entry.reviewedAt
-          })
-        );
-      }
       const st = refundEval.statusByTx.get(txId);
-      if (st && st.state === "complete") {
+      if (!st || st.state !== "complete") return;
+      if (ambiguous) {
         cmds.push(
-          buildRefundCmd(meta, {
-            refundAmount: entry.refundAmount.trim(),
-            refundDueBy: entry.refundDueBy.trim()
-          })
+          "# Skipped refund set for " +
+            shQuote(meta.tx_id) +
+            ": ambiguous or non-.bean target — pass --target by hand."
         );
+        return;
       }
+      cmds.push(
+        buildRefundCmd(meta, {
+          refundAmount: entry.refundAmount.trim(),
+          refundDueBy: entry.refundDueBy.trim()
+        })
+      );
     });
     return cmds.join("\n");
   }
@@ -1165,7 +1197,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
     markExported();
   });
   document.getElementById("download-patch-btn").addEventListener("click", function () {
-    markExported();
+    let url = null;
+    let link = null;
     try {
       const yamlText = document.getElementById("patch-export-textarea").value;
       if (
@@ -1176,25 +1209,30 @@ _HTML_TEMPLATE = r"""<!doctype html>
         return;
       }
       const blob = new Blob([yamlText], { type: "application/x-yaml;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const link = el("a");
+      url = URL.createObjectURL(blob);
+      link = el("a");
       link.href = url;
       link.download = "verdicts-patch.yaml";
       link.hidden = true;
       document.body.appendChild(link);
       link.click();
-      document.body.removeChild(link);
-      if (typeof URL.revokeObjectURL === "function") {
+      markExported();
+    } catch (_err) {
+      return;
+    } finally {
+      if (link && link.parentNode) {
+        link.parentNode.removeChild(link);
+      }
+      if (url && typeof URL.revokeObjectURL === "function") {
+        const revokeTarget = url;
         setTimeout(function () {
           try {
-            URL.revokeObjectURL(url);
+            URL.revokeObjectURL(revokeTarget);
           } catch (_err) {
             return;
           }
         }, 250);
       }
-    } catch (_err) {
-      return;
     }
   });
   document.getElementById("discard-all-btn").addEventListener("click", function () {
