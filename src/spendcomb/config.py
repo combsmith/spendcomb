@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 import urllib.parse
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
@@ -59,16 +60,30 @@ def validate_review_url(url: str, *, context: str = "review_url") -> str:
     if (
         not isinstance(url, str)
         or not url
-        or any(ch.isspace() or ord(ch) < 0x20 or 0x7F <= ord(ch) <= 0x9F for ch in url)
+        or "\\" in url
+        or any(
+            ch.isspace()
+            or ord(ch) < 0x20
+            or 0x7F <= ord(ch) <= 0x9F
+            or unicodedata.category(ch) == "Cf"
+            for ch in url
+        )
     ):
-        raise ConfigurationError(f"{context} must not be empty or contain whitespace/control chars")
+        raise ConfigurationError(f"{context} must not be empty or contain invalid characters")
     if url.startswith("/"):
         if url.startswith("//"):
             raise ConfigurationError(f"{context} must not be a protocol-relative URL")
         return url
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError:
+        raise ConfigurationError(f"{context} must be a valid http(s) URL") from None
+    if parsed.scheme not in ("http", "https") or not hostname:
         raise ConfigurationError(f"{context} must be an http(s) URL or a '/...' relative path")
+    if port is not None and not (1 <= port <= 65535):
+        raise ConfigurationError(f"{context} must specify a valid port")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ConfigurationError(f"{context} must not contain embedded credentials")
     return url

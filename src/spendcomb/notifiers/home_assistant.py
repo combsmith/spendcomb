@@ -20,6 +20,8 @@ from spendcomb._safe_io import (
 from spendcomb.action_tokens import (
     ActionVerdict,
     PendingActionRecord,
+    _has_control_chars,
+    _validate_clean_identifier,
     issue_action_ids,
 )
 from spendcomb.config import HA_SERVICE_NAME_RE, HA_TODO_ENTITY_RE, validate_review_url
@@ -36,7 +38,7 @@ from spendcomb.ui.html_report import DISCLAIMER
 _SHARED_ALERT_RULES = frozenset({"refund_overdue", "duplicate_subscription"})
 # Never include zombie_renewal: re-canceling would move canceled_at forward and suppress FR-7.
 CANCELABLE_ACTION_RULES = frozenset({"price_hike", "price_creep", "trial_to_paid"})
-_ACTION_LABELS: dict[ActionVerdict, str] = {
+ACTION_LABELS: dict[ActionVerdict, str] = {
     "legit": "Legit",
     "fraud": "Fraud",
     "cancel": "Cancel sub",
@@ -127,7 +129,13 @@ def button_verdicts_for_finding(
     actions_enabled: bool,
 ) -> tuple[ActionVerdict, ...]:
     """Return actionable button verdicts (max 3) for a finding on a mobile_app_* target."""
-    if not actions_enabled or not target_service.startswith("mobile_app_") or not finding.tx_id:
+    if (
+        not actions_enabled
+        or not target_service.startswith("mobile_app_")
+        or not finding.tx_id
+        or not finding.tx_id.strip()
+        or not finding.alert_key
+    ):
         return ()
     if finding.rule_id in CANCELABLE_ACTION_RULES:
         return ("legit", "fraud", "cancel")
@@ -138,6 +146,10 @@ def button_verdicts_for_finding(
 
 def compute_notification_tag(secret: str, *, notifier: str, alert_key: str) -> str:
     """Compute an opaque, domain-separated HMAC notification tag (never reveals alert_key)."""
+    if not isinstance(secret, str) or not secret.strip() or _has_control_chars(secret):
+        raise ValueError("Notification tag secret must be non-empty without control chars")
+    _validate_clean_identifier(notifier, "Notifier name")
+    _validate_clean_identifier(alert_key, "alert_key")
     payload = json.dumps(
         [1, "tag", notifier, alert_key],
         separators=(",", ":"),
@@ -186,8 +198,9 @@ def _build_action_buttons(
     for verdict in verdicts:
         btn: dict[str, Any] = {
             "action": action_ids[verdict],
-            "title": _ACTION_LABELS[verdict],
+            "title": ACTION_LABELS[verdict],
         }
+        # authenticationRequired: iOS + Android 12+. destructive: iOS only (ignored on Android).
         if verdict == "fraud":
             btn["authenticationRequired"] = True
             btn["destructive"] = True
@@ -289,24 +302,33 @@ class HomeAssistantNotifier:
         verdicts: Sequence[ActionVerdict],
     ) -> PendingActionRecord | None:
         assert self._action_secret is not None
-        issued_at = (
-            self._utc_now_fn()
-            if self._utc_now_fn is not None
-            else datetime.datetime.now(datetime.UTC)
-        )
-        action_ids, record = issue_action_ids(
-            secret=self._action_secret,
-            notifier=self.notifier_name,
-            alert_key=dedup_key,
-            verdicts=verdicts,
-            issued_at=issued_at,
-        )
-        data: dict[str, Any] = {
-            "tag": compute_notification_tag(
+        try:
+            issued_at = (
+                self._utc_now_fn()
+                if self._utc_now_fn is not None
+                else datetime.datetime.now(datetime.UTC)
+            )
+            action_ids, record = issue_action_ids(
+                secret=self._action_secret,
+                notifier=self.notifier_name,
+                alert_key=dedup_key,
+                verdicts=verdicts,
+                issued_at=issued_at,
+            )
+            tag = compute_notification_tag(
                 self._action_secret,
                 notifier=self.notifier_name,
                 alert_key=dedup_key,
-            ),
+            )
+        except ValueError as exc:
+            _LOGGER.warning(
+                "Home Assistant action token build failed for service=%s (%s)",
+                terminal_safe_text(target_service),
+                type(exc).__name__,
+            )
+            return None
+        data: dict[str, Any] = {
+            "tag": tag,
             "actions": _build_action_buttons(action_ids, verdicts),
         }
         if self.review_url is not None:
@@ -317,7 +339,8 @@ class HomeAssistantNotifier:
                 f"SpendComb [{finding.severity.upper()}]: {terminal_safe_text(finding.rule_id)}"
             ),
             "message": (
-                f"{finding.amount} {finding.currency} on {finding.event_date.isoformat()}: "
+                f"{finding.amount} {terminal_safe_text(finding.currency)} on "
+                f"{finding.event_date.isoformat()}: "
                 f"{terminal_safe_text(finding.title)}\n{DISCLAIMER}"
             ),
             "data": data,
@@ -335,7 +358,7 @@ class HomeAssistantNotifier:
     ) -> bool:
         lines = [
             f"- [{f.severity.upper()}] {terminal_safe_text(f.rule_id)} "
-            f"({f.amount} {f.currency} on {f.event_date.isoformat()}): "
+            f"({f.amount} {terminal_safe_text(f.currency)} on {f.event_date.isoformat()}): "
             f"{terminal_safe_text(f.title)}"
             for _, f in chunk
         ]

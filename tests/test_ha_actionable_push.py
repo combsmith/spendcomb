@@ -161,7 +161,7 @@ def test_golden_payloads_buttons_tag_and_review_url() -> None:
 
         for btn in actions:
             assert ACTION_ID_RE.fullmatch(btn["action"]) is not None
-            assert btn["action"].rsplit("_", 1)[1] not in tag
+            assert btn["action"].rsplit("_", 1)[1].lower() not in tag.lower()
             assert (
                 verify_action_id(
                     btn["action"],
@@ -189,6 +189,25 @@ def test_golden_payloads_buttons_tag_and_review_url() -> None:
         alert_key="price_hike:" + f"{2:024x}",
     )
     assert actionable_bodies[1]["data"]["tag"] == tag_again
+    assert tag_again != compute_notification_tag(
+        "different-synth-hmac-key",
+        notifier="ha_home",
+        alert_key="price_hike:" + f"{2:024x}",
+    )
+    assert tag_again != compute_notification_tag(
+        _TEST_HMAC_KEY,
+        notifier="ha_other",
+        alert_key="price_hike:" + f"{2:024x}",
+    )
+    assert tag_again != compute_notification_tag(
+        _TEST_HMAC_KEY,
+        notifier="ha_home",
+        alert_key="price_hike:" + f"{9:024x}",
+    )
+    with pytest.raises(ValueError):
+        compute_notification_tag("   ", notifier="ha_home", alert_key="price_hike:abc")
+    with pytest.raises(ValueError):
+        compute_notification_tag(_TEST_HMAC_KEY, notifier="bad\n", alert_key="price_hike:abc")
 
 
 def test_zero_pii_in_data_across_all_rule_types() -> None:
@@ -418,9 +437,20 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
     assert validate_review_url("https://fava.example/x") == "https://fava.example/x"
     for bad_url in (
         "",
+        "   ",
         "https://user:pass-hidden@example.com",
         "https://tok-hidden@example.com",
         "//evil.example/path",
+        r"/\evil.example",
+        r"/\\evil.example",
+        r"https://fava.example\evil.example",
+        "https://fava.example:notaport/x",
+        "https://fava.example:99999/x",
+        "https://[bad-ipv6-hidden",
+        "https://fava.example\u202e/x",
+        "/fava\u200b/x",
+        "javascript:alert(1)",
+        "data:text/html,<script>",
         "ftp://fava.example/x",
         "https://fava.example/\nbad",
         "https://fava.example/with space",
@@ -429,6 +459,7 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
             validate_review_url(bad_url)
         assert "pass-hidden" not in str(exc_info.value)
         assert "tok-hidden" not in str(exc_info.value)
+        assert "bad-ipv6-hidden" not in str(exc_info.value)
 
     monkeypatch.setenv("TEST_P87_REV", "https://user:pw-leak@example.com")
     rc_bad_url = main(
@@ -485,3 +516,209 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
                     "ha-tok",
                     **kwargs,  # type: ignore[arg-type]
                 )
+
+
+def test_legacy_missing_alert_key_dirty_tx_id_transport_errors_and_quiet_non_ha(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from spendcomb.exceptions import UnsafeEndpointError
+
+    pending_out: list[PendingActionRecord] = []
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        return_value="192.0.2.1",
+    ):
+        notifier = HomeAssistantNotifier(
+            "https://homeassistant.example",
+            "ha-tok",
+            service="mobile_app_card_a_phone",
+            min_severity="high",
+            notifier_name="ha_home",
+            action_secret=_TEST_HMAC_KEY,
+            inbox_entity="todo.spendcomb_inbox",
+            pending_actions_out=pending_out,
+            utc_now_fn=lambda: _FIXED_UTC,
+        )
+
+    # Legacy alert_key=None and whitespace-only tx_id stay digest-only (never leak tx_id into
+    # pending_actions). High price_hike (>=25%) still gets 3 buttons; zombie_renewal gets 2.
+    legacy = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="Legacy",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD",
+        amount=Decimal("10.00"),
+        event_date=datetime.date(2026, 12, 1),
+        tx_id="tx-legacy-secret",
+        merchant_key="m1",
+        alert_key=None,
+    )
+    blank_tx = _mk_finding("mad_outlier", severity="high", tx_id="   ", idx=2)
+    valid_hike = _mk_finding("price_hike", severity="high", tx_id="tx-hike", idx=3)
+    bad_alert_key = Finding(
+        rule_id="mad_outlier",
+        severity="high",
+        title="Bad key",
+        detail="d",
+        account="Liabilities:CardA",
+        currency="USD\x1b[2J",
+        amount=Decimal("10.00"),
+        event_date=datetime.date(2026, 12, 2),
+        tx_id="tx-bad-key",
+        merchant_key="m2",
+        alert_key="mad_outlier:bad\x1bkey",
+    )
+    opener = _CapturingOpener()
+    with (
+        patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="192.0.2.1",
+        ),
+        patch("spendcomb.notifiers.home_assistant.build_safe_opener", return_value=opener),
+    ):
+        delivered, ok = notifier.deliver([valid_hike, bad_alert_key, legacy, blank_tx])
+    assert ok is False
+    # valid_hike succeeded (200, 3 buttons); bad_alert_key failed cleanly without losing prior 2xx;
+    # legacy + blank_tx went in digest without data and left zero pending_actions entries.
+    assert valid_hike.alert_key in delivered
+    assert bad_alert_key.alert_key not in delivered
+    assert len(pending_out) == 1
+    assert pending_out[0].alert_key == valid_hike.alert_key
+    digest_body = opener.calls[-1][1]
+    assert "data" not in digest_body
+
+    # Non-2xx (302, 401, 500) and UnsafeEndpointError/OSError never append pending_actions.
+    for fail_side_effect in (
+        lambda *_a, **_k: 302,
+        lambda *_a, **_k: 401,
+        lambda *_a, **_k: 500,
+    ):
+        p_fail: list[PendingActionRecord] = []
+        with patch(
+            "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+            return_value="192.0.2.1",
+        ):
+            n_fail = HomeAssistantNotifier(
+                "https://homeassistant.example",
+                "ha-tok",
+                service="mobile_app_card_a_phone",
+                min_severity="high",
+                notifier_name="ha_home",
+                action_secret=_TEST_HMAC_KEY,
+                inbox_entity="todo.spendcomb_inbox",
+                pending_actions_out=p_fail,
+            )
+        with (
+            patch(
+                "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+                return_value="192.0.2.1",
+            ),
+            patch(
+                "spendcomb.notifiers.home_assistant.build_safe_opener",
+                return_value=_CapturingOpener(),
+            ),
+            patch(
+                "spendcomb.notifiers.home_assistant.send_pinned_request",
+                side_effect=fail_side_effect,
+            ),
+        ):
+            d_f, ok_f = n_fail.deliver([_mk_finding("mad_outlier", severity="high", idx=99)])
+        assert ok_f is False and d_f == [] and p_fail == []
+
+    p_dns: list[PendingActionRecord] = []
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        return_value="192.0.2.1",
+    ):
+        n_dns = HomeAssistantNotifier(
+            "https://homeassistant.example",
+            "ha-tok",
+            service="mobile_app_card_a_phone",
+            min_severity="high",
+            notifier_name="ha_home",
+            action_secret=_TEST_HMAC_KEY,
+            inbox_entity="todo.spendcomb_inbox",
+            pending_actions_out=p_dns,
+        )
+    with patch(
+        "spendcomb.notifiers.home_assistant.resolve_pinned_address",
+        side_effect=UnsafeEndpointError("blocked"),
+    ):
+        d_d, ok_d = n_dns.deliver([_mk_finding("mad_outlier", severity="high", idx=98)])
+    assert ok_d is False and d_d == [] and p_dns == []
+
+    # Quiet run on unrelated webhook notifier does not create an empty webhook bucket.
+    cfg_path = tmp_path / "spendcomb.yaml"
+    cfg_path.write_text(
+        "allow_local_targets: true\n"
+        "notifiers:\n"
+        "  hook_quiet:\n"
+        "    kind: webhook\n"
+        "    url_env: TEST_Q_URL\n"
+        "    min_severity: high\n",
+        encoding="utf-8",
+    )
+    notify_state = tmp_path / "notify-state.yaml"
+    stale = PendingActionRecord(
+        alert_key="price_hike:111111111111111111111111",
+        notifier="ha_home",
+        issued_at=_FIXED_UTC - datetime.timedelta(days=120),
+        expires_at=_FIXED_UTC - datetime.timedelta(days=106),
+    )
+    NotifyStateStore(pending_actions=[stale]).save(notify_state)
+    quiet_csv = tmp_path / "quiet.csv"
+    quiet_csv.write_text(
+        "date,account,payee,narration,amount,currency,status,tx_id\n"
+        "2026-11-01,Liabilities:CardA,Coffee,Drink,4.00,USD,posted,C1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_Q_URL", "https://hooks.example.com/q")
+    rc = main(
+        [
+            "scan",
+            str(quiet_csv),
+            "--config",
+            str(cfg_path),
+            "--notify-state",
+            str(notify_state),
+            "--notify",
+            "hook_quiet",
+        ]
+    )
+    assert rc == 0
+    assert "hook_quiet" not in NotifyStateStore.load(notify_state).notifiers
+
+    # --dry-run-notify ignores invalid sentinel review_url_env and action_secret_env values.
+    ha_cfg = tmp_path / "ha_dry.yaml"
+    ha_cfg.write_text(
+        "notifiers:\n"
+        "  ha_dry:\n"
+        "    kind: home_assistant\n"
+        "    url_env: TEST_DRY_URL\n"
+        "    token_env: TEST_DRY_TOK\n"
+        "    action_secret_env: TEST_DRY_ACT\n"
+        "    inbox_entity: todo.spendcomb_inbox\n"
+        "    review_url_env: TEST_DRY_REV\n"
+        "    service: mobile_app_card_a_phone\n"
+        "    min_severity: high\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_DRY_ACT", "bad\x1bsentinel")
+    monkeypatch.setenv("TEST_DRY_REV", "javascript:alert(1)")
+    assert (
+        main(
+            [
+                "scan",
+                "--sandbox",
+                "--config",
+                str(ha_cfg),
+                "--notify",
+                "ha_dry",
+                "--dry-run-notify",
+            ]
+        )
+        == 0
+    )

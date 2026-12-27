@@ -20,7 +20,7 @@ import yaml
 
 from spendcomb import __version__
 from spendcomb._safe_io import reject_symlink_ancestors
-from spendcomb.action_tokens import PendingActionRecord
+from spendcomb.action_tokens import ActionVerdict, PendingActionRecord
 from spendcomb.adapters import (
     detect_format,
     load_sources,
@@ -935,7 +935,7 @@ def _build_notifier(
     *,
     seen_keys: set[str],
     allow_local_targets: bool,
-    notifier_name: str = "home_assistant",
+    notifier_name: str,
     pending_actions_out: list[PendingActionRecord] | None = None,
 ) -> WebhookNotifier | HomeAssistantNotifier:
     url = creds["url"] or ""
@@ -977,17 +977,19 @@ def _write_dry_run_preview(
     sys.stderr.write(f"Dry run [{name}]: would send {len(batch)} new alert(s):\n")
     resolve_fn = None
     verdicts_fn = None
+    action_labels: Mapping[ActionVerdict, str] = {}
     actions_enabled = False
     if ncfg is not None and ncfg.kind == "home_assistant":
         from spendcomb.notifiers.home_assistant import (
+            ACTION_LABELS,
             button_verdicts_for_finding,
             resolve_ha_service,
         )
 
         resolve_fn = resolve_ha_service
         verdicts_fn = button_verdicts_for_finding
+        action_labels = ACTION_LABELS
         actions_enabled = bool(ncfg.action_secret_env and ncfg.inbox_entity)
-    label_map = {"legit": "Legit", "fraud": "Fraud", "cancel": "Cancel sub"}
     for key, finding in batch:
         svc_suffix = ""
         if resolve_fn is not None and verdicts_fn is not None and ncfg is not None:
@@ -999,7 +1001,7 @@ def _write_dry_run_preview(
             svc_suffix = f" service={terminal_safe_text(target)}"
             verdicts = verdicts_fn(finding, target_service=target, actions_enabled=actions_enabled)
             if verdicts:
-                labels = ",".join(label_map[v] for v in verdicts)
+                labels = ",".join(action_labels[v] for v in verdicts)
                 svc_suffix += f" actions=[{labels}]"
         sys.stderr.write(
             f"  - [{finding.severity.upper()}] {terminal_safe_text(finding.rule_id)} "
@@ -1031,12 +1033,13 @@ def _persist_notify_state_safe(
                 and (utc_now is None or not pending_before)
             ):
                 return True
-            latest.record_delivered_and_prune(
-                name,
-                delivered_keys,
-                active_keys=active_keys,
-                as_of_date=as_of_date,
-            )
+            if not quiet_only or name in latest.notifiers or delivered_keys:
+                latest.record_delivered_and_prune(
+                    name,
+                    delivered_keys,
+                    active_keys=active_keys,
+                    as_of_date=as_of_date,
+                )
             if pending_actions:
                 latest.add_pending_actions(pending_actions, now=utc_now)
             elif utc_now is not None:
@@ -1065,7 +1068,8 @@ def _deliver_single_notifier(
     seen = notify_store.seen_keys(name)
     batch = filter_new_findings(findings, min_severity=ncfg.min_severity, seen_fingerprints=seen)
     if not batch:
-        if notify_store.notifiers.get(name) or notify_store.pending_actions:
+        has_ha_pending = ncfg.kind == "home_assistant" and bool(notify_store.pending_actions)
+        if notify_store.notifiers.get(name) or has_ha_pending:
             return _persist_notify_state_safe(
                 name,
                 (),
@@ -1073,9 +1077,7 @@ def _deliver_single_notifier(
                 as_of_date=as_of_date,
                 notify_state_path=notify_state_path,
                 quiet_only=True,
-                utc_now=(
-                    datetime.datetime.now(datetime.UTC) if notify_store.pending_actions else None
-                ),
+                utc_now=datetime.datetime.now(datetime.UTC) if has_ha_pending else None,
             )
         return True
     pending_out: list[PendingActionRecord] = []
@@ -1094,6 +1096,9 @@ def _deliver_single_notifier(
         return False
     saved = True
     if delivered_keys or pending_out:
+        need_prune = bool(
+            pending_out or (ncfg.kind == "home_assistant" and notify_store.pending_actions)
+        )
         saved = _persist_notify_state_safe(
             name,
             delivered_keys,
@@ -1101,7 +1106,7 @@ def _deliver_single_notifier(
             as_of_date=as_of_date,
             notify_state_path=notify_state_path,
             pending_actions=pending_out,
-            utc_now=(datetime.datetime.now(datetime.UTC) if pending_out else None),
+            utc_now=datetime.datetime.now(datetime.UTC) if need_prune else None,
         )
     if not ok:
         sys.stderr.write(f"Notification delivery failed for notifier {name!r}.\n")
