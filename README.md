@@ -140,6 +140,8 @@ notifiers:
     min_severity: "high"
 ```
 
+**Routing is not access control:** `account_routing` globs select a recipient from the scanned account label; they do not authenticate who owns that label. Use them only with trusted ledger/CSV sources, and before changing or removing a route, pause scheduled sends and resolve failed deliveries (delivery state is keyed by notifier name and alert key, so an unsent alert follows the new route and a recorded one is not replayed).
+
 Preview alerts without reading env vars, doing DNS/HTTP, or writing files, then run from cron (`--notify` writes only the separate mode-`0600` `notify-state.yaml`, never `state.yaml` or ledger files; add `notify-state.yaml` to `.gitignore` — already ignored in this repo):
 
 ```bash
