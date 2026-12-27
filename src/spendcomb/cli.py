@@ -1743,8 +1743,18 @@ def _handle_ha_sync(args: argparse.Namespace) -> int:
         if not source_specs:
             raise SpendCombError("Provide a target path/URL, --source, or pass --sandbox")
         bean_targets = _unique_beancount_targets(source_specs)
-        if len(bean_targets) > 1:
-            raise ConfigurationError("Pass at most one Beancount ledger target to ha-sync")
+        if (
+            len(bean_targets) > 1
+            or len(
+                {
+                    item.resolve()
+                    for item, raw_fmt in source_specs
+                    if isinstance(item, Path) and is_beancount_target(item, raw_fmt)
+                }
+            )
+            > 1
+        ):
+            raise ConfigurationError("Pass at most one Beancount main file to ha-sync")
         bean_target = bean_targets[0] if bean_targets else None
 
     def _load_snapshot() -> SyncScanSnapshot:

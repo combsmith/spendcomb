@@ -286,6 +286,7 @@ def test_ha_sync_dry_run_write_refund_zombie_multicard_and_crash_recovery(
         alert_key=f_card_a.alert_key,
         verdicts=("legit", "fraud", "cancel"),
         issued_at=_ISSUED_UTC,
+        event_date=f_card_a.event_date,
     )
     ids_b, rec_b = issue_action_ids(
         secret=_TEST_HMAC_KEY,
@@ -293,6 +294,7 @@ def test_ha_sync_dry_run_write_refund_zombie_multicard_and_crash_recovery(
         alert_key=f_card_b.alert_key,
         verdicts=("legit", "fraud", "cancel"),
         issued_at=_ISSUED_UTC,
+        event_date=f_card_b.event_date,
     )
     ids_z, rec_z = issue_action_ids(
         secret=_TEST_HMAC_KEY,
@@ -300,6 +302,7 @@ def test_ha_sync_dry_run_write_refund_zombie_multicard_and_crash_recovery(
         alert_key=f_zombie.alert_key,
         verdicts=("legit", "fraud"),
         issued_at=_ISSUED_UTC,
+        event_date=f_zombie.event_date,
     )
     ids_d, rec_d = issue_action_ids(
         secret=_TEST_HMAC_KEY,
@@ -307,6 +310,7 @@ def test_ha_sync_dry_run_write_refund_zombie_multicard_and_crash_recovery(
         alert_key=f_dup.alert_key,
         verdicts=("legit", "fraud"),
         issued_at=_ISSUED_UTC,
+        event_date=f_dup.event_date,
     )
     expired_ids, rec_exp = issue_action_ids(
         secret=_TEST_HMAC_KEY,
@@ -539,6 +543,7 @@ def test_ha_sync_beancount_preserves_canceled_at_and_handles_multisource(
         alert_key=f_hike.alert_key,
         verdicts=("cancel",),
         issued_at=_ISSUED_UTC,
+        event_date=f_hike.event_date,
     )
     NotifyStateStore(pending_actions=[rec]).save(notify_state)
     opener = _FakeTodoOpener(
@@ -620,6 +625,7 @@ def test_ha_sync_beancount_preserves_canceled_at_and_handles_multisource(
         alert_key=f_feed.alert_key,
         verdicts=("cancel",),
         issued_at=_ISSUED_UTC,
+        event_date=f_feed.event_date,
     )
     ns_ms = NotifyStateStore.load(notify_state)
     ns_ms.add_pending_actions([rec_ms], now=_FIXED_UTC)
@@ -767,6 +773,7 @@ def test_ha_sync_adversarial_regressions_http_staged_snapshot_dup_and_sandbox(
         alert_key=f1.alert_key or "",
         verdicts=("legit", "fraud"),
         issued_at=_ISSUED_UTC,
+        event_date=f1.event_date,
     )
     ids2, rec2 = issue_action_ids(
         secret=_TEST_HMAC_KEY,
@@ -774,6 +781,7 @@ def test_ha_sync_adversarial_regressions_http_staged_snapshot_dup_and_sandbox(
         alert_key=f2.alert_key or "",
         verdicts=("legit",),
         issued_at=_ISSUED_UTC,
+        event_date=f2.event_date,
     )
     ns_path = tmp_path / "notify-state.yaml"
     st_path = tmp_path / "state.yaml"
@@ -809,13 +817,19 @@ def test_ha_sync_adversarial_regressions_http_staged_snapshot_dup_and_sandbox(
     assert rep_dry.recorded == 1 and rep_dry.already_used == 1 and rep_dry.ignored == 1
 
     # staged_save failure aborts BEFORE mutating state.yaml (zero verdicts written).
-    monkeypatch.setenv("SPENDCOMB_MAX_DOCUMENT_BYTES", "10")
+    staged_calls = {"n": 0}
+
+    def _failing_staged_save(self: NotifyStateStore, path: Path) -> Any:
+        staged_calls["n"] += 1
+        raise OSError("injected staging failure")
+
     st_opener = _FakeTodoOpener(
         [{"uid": "u-stage", "summary": ids1["legit"], "status": "needs_action"}]
     )
     with (
         patch("spendcomb.ha_sync.resolve_pinned_address", return_value="192.0.2.1"),
         patch("spendcomb.ha_sync.build_safe_opener", return_value=st_opener),
+        patch.object(NotifyStateStore, "staged_save", _failing_staged_save),
     ):
         rep_st = sync_home_assistant_inbox(
             notifier_name="ha_home",
@@ -830,7 +844,7 @@ def test_ha_sync_adversarial_regressions_http_staged_snapshot_dup_and_sandbox(
             write=True,
             now_utc=_FIXED_UTC,
         )
-    monkeypatch.delenv("SPENDCOMB_MAX_DOCUMENT_BYTES", raising=False)
+    assert staged_calls["n"] == 1
     assert rep_st.failed == 1 and rep_st.recorded == 0
     assert not st_path.exists()
 
@@ -995,14 +1009,16 @@ def test_resolve_action_target_keeps_scan_slug_and_binds_event_date() -> None:
 
     snap = _review_findings_snapshot()
     cfg = SpendCombConfig()
-    first = _resolve_action_target("price_hike:1", snap, cfg)
-    second = _resolve_action_target("price_hike:2", snap, cfg)
+    first = _resolve_action_target("price_hike:1", snap, cfg, datetime.date(2026, 12, 1))
+    second = _resolve_action_target("price_hike:2", snap, cfg, datetime.date(2026, 12, 2))
     assert first is not None and second is not None
     assert first[5] == "video-sub-a"
     assert second[5] == "video-sub-b"
     # Event-date binding: matching date resolves, a different (later) event defers.
     assert _resolve_action_target("price_hike:1", snap, cfg, datetime.date(2026, 12, 1))
     assert _resolve_action_target("price_hike:1", snap, cfg, datetime.date(2026, 11, 28)) is None
+    # Legacy records without an event date can never be bound to an occurrence: defer.
+    assert _resolve_action_target("price_hike:1", snap, cfg) is None
 
 
 def test_resolve_action_target_rule_owned_uses_finding_owning_slug() -> None:
@@ -1037,7 +1053,9 @@ def test_resolve_action_target_rule_owned_uses_finding_owning_slug() -> None:
         subscription_slug="z-canceled",
     )
     snap = SyncScanSnapshot(transactions=snap.transactions, findings=[finding], rules=rules)
-    resolved = _resolve_action_target("zombie_renewal:1", snap, SpendCombConfig())
+    resolved = _resolve_action_target(
+        "zombie_renewal:1", snap, SpendCombConfig(), snap.findings[0].event_date
+    )
     assert resolved is not None
     assert resolved[5] == "z-canceled"
     assert resolved[6] is not None and resolved[6].slug == "z-canceled"

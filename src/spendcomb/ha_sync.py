@@ -35,7 +35,6 @@ from spendcomb.exceptions import (
     UnsafeEndpointError,
 )
 from spendcomb.models import CadenceType, Finding, SubscriptionRule, Transaction
-from spendcomb.normalize import normalize_account
 from spendcomb.notifiers.webhook import validate_notifier_timeout
 from spendcomb.notify_state import NotifyStateStore
 from spendcomb.state import StateStore, resolve_target_transaction
@@ -256,7 +255,8 @@ def _resolve_action_target(
     if len(matches) != 1:
         return None
     finding = matches[0]
-    if event_date is not None and finding.event_date != event_date:
+    # Legacy records without an event date cannot prove which occurrence was pushed: defer.
+    if event_date is None or finding.event_date != event_date:
         return None
     if not finding.tx_id or not finding.tx_id.strip():
         return None
@@ -271,7 +271,8 @@ def _resolve_action_target(
         )
     except (AmbiguousTransactionError, TransactionNotFoundError):
         return None
-    canonical_acct = normalize_account(tx.account, cfg.account_aliases)
+    # Snapshot transactions are already alias-reconciled; normalizing again breaks chained aliases.
+    canonical_acct = tx.account
     slug, _, matched_rule = resolve_subscription_slug(
         account=canonical_acct,
         currency=tx.currency,
