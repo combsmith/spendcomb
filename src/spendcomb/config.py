@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import re
 import unicodedata
@@ -13,7 +14,7 @@ from typing import Any, Literal, cast
 
 import yaml
 
-from spendcomb._safe_io import load_bounded_yaml, reject_symlink_ancestors
+from spendcomb._safe_io import _is_local_http_ip, load_bounded_yaml, reject_symlink_ancestors
 from spendcomb.csv_profiles import CsvProfile, parse_csv_profile
 from spendcomb.exceptions import ConfigurationError
 from spendcomb.models import SeverityType
@@ -86,6 +87,20 @@ def validate_review_url(url: str, *, context: str = "review_url") -> str:
         raise ConfigurationError(f"{context} must specify a valid port")
     if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
         raise ConfigurationError(f"{context} must not contain embedded credentials")
+    if parsed.scheme == "http":
+        try:
+            ip_obj = ipaddress.ip_address(hostname)
+        except ValueError:
+            hostname_lower = hostname.lower()
+            if hostname_lower not in ("localhost",):
+                raise ConfigurationError(
+                    f"{context} must use https:// or be a local http:// address (localhost or 127.0.0.1)"
+                )
+            ip_obj = ipaddress.ip_address("127.0.0.1")
+        if not _is_local_http_ip(ip_obj):
+            raise ConfigurationError(
+                f"{context} must use https:// or be a local http:// address (localhost or 127.0.0.1)"
+            )
     return url
 
 
