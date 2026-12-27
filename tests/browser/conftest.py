@@ -10,9 +10,7 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("playwright")
-
-from spendcomb.ui.html_report import DISCLAIMER  # noqa: E402
+from spendcomb.ui.html_report import DISCLAIMER
 
 ENGINES = ("chromium", "firefox", "webkit")
 
@@ -65,7 +63,8 @@ class ReportSession:
 
 @pytest.fixture(scope="session")
 def playwright_instance() -> Iterator[Any]:
-    from playwright.sync_api import sync_playwright
+    sync_api = pytest.importorskip("playwright.sync_api")
+    sync_playwright = sync_api.sync_playwright
 
     with sync_playwright() as pw:
         yield pw
