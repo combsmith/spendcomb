@@ -428,14 +428,18 @@ _HTML_TEMPLATE = r"""<!doctype html>
       if (entry.verdict === "cancel") {
         const slug = meta.subscription_slug || meta.merchant_key || meta.rule_id;
         verdictRows.push("    subscription_slug: " + yamlQuote(slug));
-        verdictRows.push("    account: " + yamlQuote(meta.account));
-        verdictRows.push("    currency: " + yamlQuote(meta.currency));
+        if (meta.account) {
+          verdictRows.push("    account: " + yamlQuote(meta.account));
+        }
+        if (meta.currency) {
+          verdictRows.push("    currency: " + yamlQuote(meta.currency));
+        }
         if (refundAmountRe.test(meta.amount)) {
           verdictRows.push("    expected_amount: " + yamlQuote(meta.amount));
         }
         verdictRows.push("    cadence: " + yamlQuote(meta.cadence || "monthly"));
-        if (meta.merchant_pattern) {
-          verdictRows.push("    merchant_key: " + yamlQuote(meta.merchant_pattern));
+        if (meta.merchant_key) {
+          verdictRows.push("    merchant_key: " + yamlQuote(meta.merchant_key));
         }
       }
     });
@@ -453,11 +457,15 @@ _HTML_TEMPLATE = r"""<!doctype html>
         lines.push("    subscription_slug: " + yamlQuote(r.slug));
         lines.push("    expected_refund: " + yamlQuote(r.amount));
         lines.push("    refund_due_by: " + yamlQuote(r.dueBy));
-        lines.push("    account: " + yamlQuote(r.meta.account));
-        lines.push("    currency: " + yamlQuote(r.meta.currency));
+        if (r.meta.account) {
+          lines.push("    account: " + yamlQuote(r.meta.account));
+        }
+        if (r.meta.currency) {
+          lines.push("    currency: " + yamlQuote(r.meta.currency));
+        }
         lines.push("    cadence: " + yamlQuote(r.meta.cadence || "monthly"));
-        if (r.meta.merchant_pattern) {
-          lines.push("    merchant_key: " + yamlQuote(r.meta.merchant_pattern));
+        if (r.meta.merchant_key) {
+          lines.push("    merchant_key: " + yamlQuote(r.meta.merchant_key));
         }
       });
     } else {
