@@ -192,6 +192,7 @@ jobs:
 
       - name: Install hash-locked browser CI dependencies (with retry)
         run: |
+          set -euo pipefail
           for attempt in 1 2 3; do
             if python -m pip install --require-hashes --only-binary :all: -r requirements/browser/requirements.txt; then
               python -m pip install --no-deps --no-build-isolation -e . && exit 0
@@ -201,8 +202,17 @@ jobs:
           echo "::error::pip install failed after 3 attempts" >&2
           exit 1
 
-      - name: Install Playwright browser engines
-        run: python -m playwright install --with-deps chromium firefox webkit
+      - name: Install Playwright browser engines (with retry)
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if python -m playwright install --with-deps chromium firefox webkit; then
+              exit 0
+            fi
+            [ "$attempt" -lt 3 ] && sleep $(( attempt * 15 ))
+          done
+          echo "::error::playwright install failed after 3 attempts" >&2
+          exit 1
 
       - name: Run 3-engine HTML report smoke tests
         run: pytest -q tests/browser
