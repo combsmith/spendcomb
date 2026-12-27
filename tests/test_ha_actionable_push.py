@@ -435,6 +435,10 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
     # review_url validation & literal rejection without echoing secret URLs.
     assert validate_review_url("/fava") == "/fava"
     assert validate_review_url("https://fava.example/x") == "https://fava.example/x"
+    assert (
+        validate_review_url("http://homeassistant.local:8123/lovelace")
+        == "http://homeassistant.local:8123/lovelace"
+    )
     for bad_url in (
         "",
         "   ",

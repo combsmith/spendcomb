@@ -127,7 +127,7 @@ def button_verdicts_for_finding(
     *,
     target_service: str,
     actions_enabled: bool,
-) -> tuple[ActionVerdict, ...]:
+) -> list[ActionVerdict]:
     """Return actionable button verdicts (max 3) for a finding on a mobile_app_* target."""
     if (
         not actions_enabled
@@ -136,12 +136,12 @@ def button_verdicts_for_finding(
         or not finding.tx_id.strip()
         or not finding.alert_key
     ):
-        return ()
+        return []
     if finding.rule_id in CANCELABLE_ACTION_RULES:
-        return ("legit", "fraud", "cancel")
+        return ["legit", "fraud", "cancel"]
     if finding.severity == "high":
-        return ("legit", "fraud")
-    return ()
+        return ["legit", "fraud"]
+    return []
 
 
 def compute_notification_tag(secret: str, *, notifier: str, alert_key: str) -> str:
@@ -395,7 +395,7 @@ class HomeAssistantNotifier:
         delivered_keys: list[str] = []
         all_ok = True
         for target_service, service_batch in grouped.items():
-            actionable: list[tuple[str, Finding, tuple[ActionVerdict, ...]]] = []
+            actionable: list[tuple[str, Finding, list[ActionVerdict]]] = []
             digest_items: list[tuple[str, Finding]] = []
             for dedup_key, finding in service_batch:
                 verdicts = button_verdicts_for_finding(
