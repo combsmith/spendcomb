@@ -62,6 +62,10 @@ spendcomb refund clear --write --state state.yaml --target path/to/main.bean str
 
 # Batch-annotate Beancount findings (dry-run without --write; recommend --lookback-days 90 --active-only)
 spendcomb scan path/to/main.bean --lookback-days 90 --active-only --annotate-ledger --write --state state.yaml
+
+# Pull signed Home Assistant Local To-do button taps outbound (dry-run without --write; see docs/home-assistant/README.md)
+spendcomb ha-sync path/to/main.bean --config spendcomb.yaml --state state.yaml
+spendcomb ha-sync path/to/main.bean --config spendcomb.yaml --state state.yaml --write
 ```
 
 ## Optional Fava & MCP Surfaces
