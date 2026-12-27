@@ -83,7 +83,7 @@ export SPENDCOMB_HA_REVIEW_URL="https://homeassistant.example/lovelace/finance"
 
 ## 6. Schedule Cron Jobs
 
-Store `SPENDCOMB_HA_URL`, `SPENDCOMB_HA_TOKEN`, `SPENDCOMB_HA_ACTION_SECRET`, and `SPENDCOMB_HA_REVIEW_URL` in a mode-`0600` environment file (for example `/path/to/spendcomb-ha.env` using `export VAR=...` lines) rather than inline on the command line so secrets are not exposed in process argument lists (`ps` or `/proc/<pid>/cmdline`). With systemd timers, pass `EnvironmentFile=/path/to/spendcomb-ha.env` instead. Keep each crontab entry on one physical line, and store `state.yaml` and `notify-state.yaml` (mode `0600`) in a persistent directory outside Git:
+Store `SPENDCOMB_HA_URL`, `SPENDCOMB_HA_TOKEN`, `SPENDCOMB_HA_ACTION_SECRET`, and `SPENDCOMB_HA_REVIEW_URL` in a mode-`0600` environment file (for example `/path/to/spendcomb-ha.env` using `export VAR=...` lines for shell `source`) rather than inline on the command line so secrets are not exposed in process argument lists (`ps` or `/proc/<pid>/cmdline`). With systemd timers, point `EnvironmentFile=` at a separate file with plain `VAR=value` lines (no `export` prefix; systemd does not accept it), for example `EnvironmentFile=/path/to/spendcomb-ha.systemd.env`. Keep each crontab entry on one physical line, and store `state.yaml` and `notify-state.yaml` (mode `0600`) in a persistent directory outside Git:
 
 ```cron
 # Morning scan and actionable push (writes only notify-state.yaml)
