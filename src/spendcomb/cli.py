@@ -151,7 +151,12 @@ def _add_scan_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     parser.add_argument("--markdown", action="store_true", help="Emit sanitized Markdown output.")
-    parser.add_argument("--html", type=Path, default=None, help="Write read-only HTML report.")
+    parser.add_argument(
+        "--html",
+        type=Path,
+        default=None,
+        help="Write standalone HTML report (no direct write path).",
+    )
     parser.add_argument(
         "--fail-on-high",
         action="store_true",
