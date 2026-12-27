@@ -28,7 +28,7 @@ _SAFE_PATTERN_LABEL_RE = re.compile(r"^[A-Za-z0-9_:*?.-]{1,64}$")
 _NOTIFIER_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _SAFE_KEY_LABEL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,31}$")
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
-_REVIEW_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]*[A-Za-z0-9])?\Z")
+_REVIEW_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 _MAX_NOTIFIER_TIMEOUT_S = 300.0
 _FORBIDDEN_LITERAL_KEYS: dict[str, str] = {
     "url": "url_env",
@@ -59,12 +59,17 @@ _HA_ALLOWED_KEYS = frozenset(
 
 def _is_valid_review_host(hostname: str) -> bool:
     if ":" in hostname:
+        if "%" in hostname:
+            return False
         try:
             ipaddress.IPv6Address(hostname)
         except ValueError:
             return False
         return True
-    return _REVIEW_HOST_RE.fullmatch(hostname) is not None
+    trimmed = hostname[:-1] if hostname.endswith(".") else hostname
+    if not (1 <= len(trimmed) <= 253):
+        return False
+    return all(_REVIEW_LABEL_RE.fullmatch(label) is not None for label in trimmed.split("."))
 
 
 def validate_review_url(url: str, *, context: str = "review_url") -> str:

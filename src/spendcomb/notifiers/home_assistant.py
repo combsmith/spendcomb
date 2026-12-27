@@ -135,6 +135,7 @@ def button_verdicts_for_finding(
         or not finding.tx_id
         or not finding.tx_id.strip()
         or not finding.alert_key
+        or not finding.alert_key.strip()
     ):
         return []
     if finding.rule_id in CANCELABLE_ACTION_RULES:
@@ -427,6 +428,6 @@ class HomeAssistantNotifier:
         return delivered_keys, all_ok
 
     def notify(self, findings: Sequence[Finding]) -> int:
-        """Send one consolidated alert for unsent findings >= min_severity."""
-        delivered_keys, ok = self.deliver(findings)
+        """Send actionable and/or digest alerts for unsent findings >= min_severity."""
+        delivered_keys, _ = self.deliver(findings)
         return len(delivered_keys)

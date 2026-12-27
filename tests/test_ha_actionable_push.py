@@ -437,6 +437,11 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
     assert validate_review_url("http://192.0.2.1:8123/x") == "http://192.0.2.1:8123/x"
     assert validate_review_url("https://[::1]:8123/x") == "https://[::1]:8123/x"
     assert validate_review_url("https://fava.example/x") == "https://fava.example/x"
+    assert validate_review_url("https://fava.example./x") == "https://fava.example./x"
+    assert (
+        validate_review_url("http://homeassistant.local./lovelace")
+        == "http://homeassistant.local./lovelace"
+    )
     assert (
         validate_review_url("http://homeassistant.local:8123/lovelace")
         == "http://homeassistant.local:8123/lovelace"
@@ -463,6 +468,14 @@ def test_cli_atomic_post_2xx_persistence_dry_run_and_review_url_validation(
         "https://%00.example/review",
         "https://bad|host/review",
         "https://bad%2Fhost.example/x",
+        "https://[fe80::1%eth0]:8123/x",
+        "https://[fe80::1%25]:8123/x",
+        "https://[fe80::1%<script>]:8123/x",
+        "https://example..com/x",
+        "https://a.-b.com/x",
+        "https://a.b-.com/x",
+        "https://a._.com/x",
+        "https://" + ("a" * 64) + ".example/x",
     ):
         with pytest.raises(ConfigurationError) as exc_info:
             validate_review_url(bad_url)
