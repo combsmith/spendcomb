@@ -74,9 +74,26 @@ def test_html_report_loads_cleanly_and_filters_in_all_engines(
     assert page.locator("#findings-body tr").count() == 2
     page.select_option("#severity-filter", "high")
     assert page.locator("#findings-body tr").count() == 1
+    high_text = page.locator("#findings-body").text_content() or ""
+    assert "duplicate_charge" in high_text
+    assert "Liabilities:CardA" in high_text
+    assert "Liabilities:CardB" not in high_text
+    assert "No findings match" not in high_text
     page.select_option("#severity-filter", "")
     page.fill("#search-input", "market")
     assert page.locator("#findings-body tr").count() == 1
+    search_text = page.locator("#findings-body").text_content() or ""
+    assert "mad_outlier" in search_text
+    assert "Liabilities:CardB" in search_text
+    assert "Liabilities:CardA" not in search_text
+    assert "No findings match" not in search_text
+    page.fill("#search-input", "zzzz-no-match")
+    assert page.locator("#findings-body tr").count() == 1
+    assert "No findings match the current filter." in (
+        page.locator("#findings-body").text_content() or ""
+    )
+    page.fill("#search-input", "")
+    assert page.locator("#findings-body tr").count() == 2
     assert DISCLAIMER in (page.locator("#disclaimer-footer").text_content() or "")
     session.assert_clean()
 
