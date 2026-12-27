@@ -538,6 +538,42 @@ def validate_rule_owner(
         )
 
 
+def ensure_canceled_subscription_rule(
+    store: StateStore,
+    *,
+    slug: str,
+    canceled_at: datetime.date,
+    expected_amount: Decimal | None,
+    account: str,
+    currency: str,
+    merchant_match: str,
+    cadence: CadenceType = "monthly",
+    owner_account: str | None = None,
+    owner_currency: str | None = None,
+) -> None:
+    """Create a canceled subscription rule when absent, or validate owner when present."""
+    if slug in store.subscriptions:
+        validate_rule_owner(
+            store.subscriptions[slug], account=owner_account, currency=owner_currency
+        )
+        return
+    if expected_amount is None or not expected_amount.is_finite() or expected_amount <= Decimal(0):
+        raise ConfigurationError(
+            f"Subscription rule {slug!r} does not exist in state.yaml; pass "
+            "--expected-amount or a matching --target transaction to create it."
+        )
+    store.subscriptions[slug] = SubscriptionRule(
+        slug=slug,
+        merchant_match=merchant_match,
+        account=account,
+        currency=currency.upper(),
+        cadence=cadence,
+        expected_amount=expected_amount,
+        status="canceled",
+        canceled_at=canceled_at,
+    )
+
+
 def _apply_state_refund(
     raw_store: StateStore,
     *,

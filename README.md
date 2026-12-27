@@ -154,6 +154,13 @@ spendcomb scan path/to/main.bean --config spendcomb.yaml --notify all --dry-run-
 
 `--notify <name|all>` works on `scan`, `subscriptions`, `anomalies`, and `verify-refunds` (default state path: `notify-state.yaml` beside `--state`, or `./notify-state.yaml`; override with `--notify-state`, which cannot collide with `--state`). Delivery is **at-least-once**: a crash between HTTP 2xx and saving `notify-state.yaml` (or a pending charge later posting with a new date or amount) may re-send an alert, so webhook receivers can deduplicate on `alert_key`. Delivered keys refresh monotonically (`max` of stored and scan `as_of_date`) on both 2xx deliveries and quiet scans when keys already exist, and expire once inactive for more than 90 days (day 90 kept, day 91 pruned; avoid `--lookback-days` shorter than your active alert window when running `--notify`). Note that `allow_local_targets: true` applies globally to all HTTP/HTTPS targets in that config (including HTTPS webhooks and remote sources), so use it only on trusted networks. Config/env errors, malformed `notify-state.yaml`, and failed deliveries exit `1` without printing URLs, tokens, or secrets; `--fail-on-high` exit `2` is preserved when delivery succeeds or sends zero new alerts. See [ADR 0007](docs/adr/0007-notify-state.md).
 
+Pull signed Home Assistant mobile button taps outbound from a Local To-do inbox (dry-run by default; zero listening ports; see [ADR 0009](docs/adr/0009-home-assistant-verdict-inbox.md)):
+
+```bash
+spendcomb ha-sync /path/to/main.bean --config /path/to/spendcomb.yaml --state /path/to/state.yaml
+spendcomb ha-sync /path/to/main.bean --config /path/to/spendcomb.yaml --state /path/to/state.yaml --write
+```
+
 ### MCP Server
 
 ```bash
