@@ -164,7 +164,7 @@ only_mutate = [
     "src/spendcomb/detectors/lifecycle.py",
     "src/spendcomb/detectors/statistical.py",
 ]
-also_copy = ["examples", "scripts"]
+also_copy = ["examples", "scripts", "docs"]
 pytest_add_cli_args = [
     "--ignore=tests/test_agent_pointers.py",
     "--ignore=tests/test_ci_compliance.py",

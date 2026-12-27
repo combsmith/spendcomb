@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime
 import json
 import re
+import stat
 from decimal import Decimal
 from io import BytesIO
 from pathlib import Path
@@ -118,17 +119,54 @@ def _eval_blueprint_condition(pattern: str, event_data: Any) -> bool:
     return re.match(pattern, action) is not None
 
 
+def _collect_keys_and_non_doc_strings(node: Any, path: str = "") -> tuple[list[str], list[str]]:
+    keys: list[str] = []
+    values: list[str] = []
+    if isinstance(node, dict):
+        for k, v in node.items():
+            key_s = str(k)
+            keys.append(key_s)
+            child_path = f"{path}.{key_s}" if path else key_s
+            ck, cv = _collect_keys_and_non_doc_strings(v, child_path)
+            keys.extend(ck)
+            values.extend(cv)
+    elif isinstance(node, list):
+        for item in node:
+            ck, cv = _collect_keys_and_non_doc_strings(item, path)
+            keys.extend(ck)
+            values.extend(cv)
+    elif isinstance(node, str) and not path.endswith(".description"):
+        values.append(node)
+    return keys, values
+
+
 def test_blueprint_syntax_and_action_filter_matches_action_tokens() -> None:
     raw = _BLUEPRINT_PATH.read_text(encoding="utf-8")
-    lowered = raw.lower()
-    assert "http://" not in lowered
-    assert "https://" not in lowered
-    assert "bearer" not in lowered
-    assert "secret" not in lowered or "no secrets" in lowered
-    assert "token" not in lowered or "action tokens" in lowered
+    raw_lower = raw.lower()
+    assert "http://" not in raw_lower
+    assert "https://" not in raw_lower
+    assert "bearer" not in raw_lower
 
     data = yaml.load(raw, Loader=_BlueprintSafeLoader)  # noqa: S506
+    keys, non_doc_values = _collect_keys_and_non_doc_strings(data)
+    forbidden_terms = (
+        "secret",
+        "token",
+        "authorization",
+        "password",
+        "api_key",
+        "webhook",
+        "rest_command",
+        "shell_command",
+    )
+    keys_lower = {k.lower() for k in keys}
+    values_lower = "\n".join(non_doc_values).lower()
+    for term in forbidden_terms:
+        assert term not in keys_lower, f"Unexpected key {term!r} in blueprint"
+        assert term not in values_lower, f"Unexpected value containing {term!r} in blueprint"
+
     assert data["blueprint"]["domain"] == "automation"
+    assert data["blueprint"]["homeassistant"] == {"min_version": "2024.10.0"}
     selector = data["blueprint"]["input"]["inbox_entity"]["selector"]
     assert selector == {"entity": {"filter": [{"domain": "todo", "integration": "local_todo"}]}}
     assert data["mode"] == "queued"
@@ -142,8 +180,8 @@ def test_blueprint_syntax_and_action_filter_matches_action_tokens() -> None:
     template = data["conditions"][0]["value_template"]
     assert "trigger.event.data is mapping" in template
     assert "trigger.event.data.get('action') is string" in template
-    assert r"'\n' not in trigger.event.data.action" in template
-    assert r"'\r' not in trigger.event.data.action" in template
+    assert r"'\n' not in trigger.event.data['action']" in template
+    assert r"'\r' not in trigger.event.data['action']" in template
     match = re.search(r"regex_match\('([^']+)'\)", template)
     assert match is not None
     bp_pattern = match.group(1)
@@ -157,7 +195,7 @@ def test_blueprint_syntax_and_action_filter_matches_action_tokens() -> None:
     assert actions[0]["action"] == "todo.add_item"
     assert isinstance(actions[0]["target"]["entity_id"], _InputTag)
     assert actions[0]["target"]["entity_id"].name == "inbox_entity"
-    assert actions[0]["data"]["item"] == "{{ trigger.event.data.action }}"
+    assert actions[0]["data"]["item"] == "{{ trigger.event.data['action'] }}"
 
     ids, _ = issue_action_ids(
         secret=_TEST_HMAC_KEY,
@@ -181,10 +219,17 @@ def test_blueprint_syntax_and_action_filter_matches_action_tokens() -> None:
         None,
         "not-a-mapping",
         {},
+        {"action": None},
+        {"action": True},
         {"action": 123},
         {"action": [sample_valid]},
         {"action": f"{sample_valid}\n"},
         {"action": f"{sample_valid}\r"},
+        {"action": f"{sample_valid[:16]}\n{sample_valid[16:]}"},
+        {"action": f"{sample_valid[:16]}\r\n{sample_valid[16:]}"},
+        {"action": f"{sample_valid[:-1]}\x00"},
+        {"action": f"{sample_valid[:-1]}\uff21"},
+        {"action": f"{sample_valid[:-1]}\u0662"},
         {"action": f" {sample_valid}"},
         {"action": sample_valid.lower()},
         {"action": sample_valid[:-1]},
@@ -224,7 +269,6 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
     )
     cfg_path = tmp_path / "spendcomb.yaml"
     cfg_path.write_text(
-        "allow_local_targets: true\n"
         "notifiers:\n"
         "  home_assistant:\n"
         "    kind: home_assistant\n"
@@ -296,6 +340,7 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         patch("spendcomb.ha_sync.build_safe_opener", return_value=fake_ha),
         patch("spendcomb.notifiers.home_assistant.datetime") as mock_dt,
         patch("spendcomb.ha_sync.datetime") as mock_sync_dt,
+        patch("spendcomb.cli.datetime") as mock_cli_dt,
     ):
         mock_dt.datetime.now.return_value = _FIXED_NOW
         mock_dt.UTC = datetime.UTC
@@ -303,6 +348,9 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         mock_sync_dt.UTC = datetime.UTC
         mock_sync_dt.date = datetime.date
         mock_sync_dt.timedelta = datetime.timedelta
+        mock_cli_dt.datetime.now.return_value = _FIXED_NOW
+        mock_cli_dt.UTC = datetime.UTC
+        mock_cli_dt.date = datetime.date
         rc_scan = main(
             [
                 "scan",
@@ -329,10 +377,14 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         assert len(card_b_pushes) == 1
         assert len(default_pushes) == 1
         assert all(
-            "CardB" not in p["message"] and "mediagamma" not in p["message"] for p in card_a_pushes
+            "cardb" not in p["message"].lower() and "mediagamma" not in p["message"].lower()
+            for p in card_a_pushes
         )
         assert all(
-            "CardA" not in p["message"] and "streamalpha" not in p["message"] for p in card_b_pushes
+            "carda" not in p["message"].lower()
+            and "streamalpha" not in p["message"].lower()
+            and "oldgym" not in p["message"].lower()
+            for p in card_b_pushes
         )
         assert "overdue-sub" in default_pushes[0]["message"]
         assert "data" not in default_pushes[0]
@@ -347,19 +399,46 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
             "a-z1",
             "b-m4",
             str(state_path),
+            str(notify_state_path),
+            str(cfg_path),
+            str(csv_path),
+            _TEST_HMAC_KEY,
         )
         for push in [*card_a_pushes, *card_b_pushes]:
-            serialized_data = json.dumps(push["data"])
+            data = push["data"]
+            serialized_data = json.dumps(data)
             for token in forbidden_data_tokens:
                 assert token.lower() not in serialized_data.lower()
+            assert re.fullmatch(r"sc_[a-z2-7]{20}", data["tag"])
+            assert data["url"] == "https://homeassistant.example/finance"
+            assert data["clickAction"] == "https://homeassistant.example/finance"
 
         # Simulate phone button taps into the Local To-do inbox.
         a_hike = next(p for p in card_a_pushes if "price_hike" in p["title"])
         a_zombie = next(p for p in card_a_pushes if "zombie_renewal" in p["title"])
-        assert [btn["title"] for btn in a_zombie["data"]["actions"]] == ["Legit", "Fraud"]
         b_hike = card_b_pushes[0]
+        assert [btn["title"] for btn in a_hike["data"]["actions"]] == [
+            "Legit",
+            "Fraud",
+            "Cancel sub",
+        ]
+        assert [btn["title"] for btn in b_hike["data"]["actions"]] == [
+            "Legit",
+            "Fraud",
+            "Cancel sub",
+        ]
+        assert [btn["title"] for btn in a_zombie["data"]["actions"]] == ["Legit", "Fraud"]
+        for push in (a_hike, a_zombie, b_hike):
+            by_title = {btn["title"]: btn for btn in push["data"]["actions"]}
+            assert by_title["Fraud"]["authenticationRequired"] is True
+            assert by_title["Fraud"]["destructive"] is True
+            if "Cancel sub" in by_title:
+                assert by_title["Cancel sub"]["authenticationRequired"] is True
         legit_action = next(
             btn["action"] for btn in a_hike["data"]["actions"] if btn["title"] == "Legit"
+        )
+        sibling_fraud_action = next(
+            btn["action"] for btn in a_hike["data"]["actions"] if btn["title"] == "Fraud"
         )
         fraud_action = next(
             btn["action"] for btn in a_zombie["data"]["actions"] if btn["title"] == "Fraud"
@@ -367,17 +446,33 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         cancel_action = next(
             btn["action"] for btn in b_hike["data"]["actions"] if btn["title"] == "Cancel sub"
         )
+        sibling_legit_action = next(
+            btn["action"] for btn in b_hike["data"]["actions"] if btn["title"] == "Legit"
+        )
         fake_ha.add_tap(legit_action)
         fake_ha.add_tap(fraud_action)
         fake_ha.add_tap(cancel_action)
 
-        # Verify event_date was persisted on issued PendingActionRecord entries.
+        # Verify event_date persistence, token/PII-free notify-state.yaml, and mode 0600.
+        raw_ns = notify_state_path.read_text(encoding="utf-8")
+        for leaked in (
+            legit_action,
+            sibling_fraud_action,
+            fraud_action,
+            cancel_action,
+            sibling_legit_action,
+            *forbidden_data_tokens,
+        ):
+            assert leaked.lower() not in raw_ns.lower()
+        assert stat.S_IMODE(notify_state_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(state_path.stat().st_mode) == 0o600
         loaded_ns = NotifyStateStore.load(notify_state_path)
         assert len(loaded_ns.pending_actions) == 3
         assert all(rec.event_date is not None for rec in loaded_ns.pending_actions)
 
-        # Dry-run ha-sync (no --write) leaves state.yaml and todo_items untouched.
+        # Dry-run ha-sync (no --write) leaves state.yaml, notify-state.yaml, and inbox untouched.
         state_before_dry = state_path.read_bytes()
+        ns_before_dry = notify_state_path.read_bytes()
         capsys.readouterr()
         rc_dry = main(
             [
@@ -394,6 +489,7 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         assert rc_dry == 0
         assert "recorded=3" in capsys.readouterr().err
         assert state_path.read_bytes() == state_before_dry
+        assert notify_state_path.read_bytes() == ns_before_dry
         assert len(fake_ha.todo_items) == 3
 
         # Run ha-sync --write.
@@ -444,8 +540,9 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         assert rc_rescan == 0
         assert len(fake_ha.pushes) == push_count_before
 
-        fake_ha.add_tap(legit_action)
-        fake_ha.add_tap(cancel_action)
+        # Replay both sibling buttons to confirm single-use sibling-button burn E2E.
+        fake_ha.add_tap(sibling_fraud_action)
+        fake_ha.add_tap(sibling_legit_action)
         capsys.readouterr()
         rc_resync = main(
             [
@@ -463,5 +560,9 @@ def test_home_assistant_end_to_end_two_cards_push_tap_sync_and_idempotency(
         assert rc_resync == 0
         stderr_resync = capsys.readouterr().err
         assert "recorded=0" in stderr_resync
+        assert "expired=0" in stderr_resync
         assert "already_used=2" in stderr_resync
+        assert "unknown=0" in stderr_resync
+        assert "deferred=0" in stderr_resync
+        assert "failed=0" in stderr_resync
         assert fake_ha.todo_items == []

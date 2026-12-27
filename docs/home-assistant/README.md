@@ -12,7 +12,7 @@ This guide configures SpendComb's outbound Home Assistant actionable notificatio
 
 ## 2. Import the Blueprint
 
-1. Copy [`spendcomb_verdict_inbox.yaml`](spendcomb_verdict_inbox.yaml) into your Home Assistant `config/blueprints/automation/spendcomb/` directory (or import its contents via **Settings → Automations & Scenes → Blueprints**).
+1. Copy [`spendcomb_verdict_inbox.yaml`](spendcomb_verdict_inbox.yaml) into your Home Assistant `config/blueprints/automation/spendcomb/` directory (or import its contents via **Settings → Automations & Scenes → Blueprints**). Requires Home Assistant **2024.10+** (plural `triggers:`/`conditions:`/`actions:` syntax; `local_todo` requires **2023.11+**).
 2. Create an automation from **SpendComb Verdict Inbox** and select `todo.spendcomb_inbox` as the **SpendComb Inbox To-do List**.
 3. The blueprint runs with `mode: queued` (`max: 25`) so rapid taps are all queued, accepts only `SPENDCOMB_(LEGIT|FRAUD|CANCEL)_[A-Z2-7]{26}` action IDs without newlines, and contains no secrets, URLs, or outbound calls.
 
@@ -22,7 +22,7 @@ Note: Automated tests validate the blueprint YAML and filter regex offline, but 
 
 1. Go to **Settings → People → Users → Add User**.
 2. Create a dedicated user (for example `spendcomb-sync`) with **Administrator** disabled.
-3. Sign in as that user once (or open its profile) and create a **Long-Lived Access Token**. Store it only in your runtime environment as `SPENDCOMB_HA_TOKEN`; never commit it to Git or paste it into `spendcomb.yaml`.
+3. Sign in **as that dedicated user** and create a **Long-Lived Access Token** under **Profile → Security → Long-Lived Access Tokens**. Note that Home Assistant does not provide per-service RBAC for non-admin Long-Lived Access Tokens, so store it only in your runtime environment as `SPENDCOMB_HA_TOKEN`; never commit it to Git or paste it into `spendcomb.yaml`.
 
 ## 4. Generate the Action Signing Secret
 
@@ -70,27 +70,30 @@ notifiers:
     timeout: 10
 ```
 
-Set the corresponding environment variables in your cron or systemd unit:
+Set the corresponding environment variables in a mode-`0600` environment file created with `umask 077` so secrets are never world-readable or exposed in process argument lists (`ps` or `/proc/<pid>/cmdline`). Use plain single-quoted `VAR='...'` assignments (no `export ` prefix, and no double quotes that expand `$`, `` ` ``, or `\` when sourced) so the same format works for both cron and systemd `EnvironmentFile=`:
 
 ```bash
-export SPENDCOMB_HA_URL="https://homeassistant.example"
-export SPENDCOMB_HA_TOKEN="<long-lived-access-token>"
-export SPENDCOMB_HA_ACTION_SECRET="<32+-random-bytes>"
-export SPENDCOMB_HA_REVIEW_URL="https://homeassistant.example/lovelace/finance"
+umask 077
+cat <<'EOF' > /path/to/spendcomb-ha.env
+SPENDCOMB_HA_URL='https://homeassistant.example'
+SPENDCOMB_HA_TOKEN='<long-lived-access-token>'
+SPENDCOMB_HA_ACTION_SECRET='<32+-random-bytes>'
+SPENDCOMB_HA_REVIEW_URL='https://homeassistant.example/lovelace/finance'
+EOF
 ```
 
 **Routing is not access control:** `account_routing` chooses a recipient from the normalized account label; use it only with trusted ledger or CSV sources.
 
 ## 6. Schedule Cron Jobs
 
-Store `SPENDCOMB_HA_URL`, `SPENDCOMB_HA_TOKEN`, `SPENDCOMB_HA_ACTION_SECRET`, and `SPENDCOMB_HA_REVIEW_URL` in a mode-`0600` environment file (for example `/path/to/spendcomb-ha.env` using `export VAR=...` lines for shell `source`) rather than inline on the command line so secrets are not exposed in process argument lists (`ps` or `/proc/<pid>/cmdline`). With systemd timers, point `EnvironmentFile=` at a separate file with plain `VAR=value` lines (no `export` prefix; systemd does not accept it), for example `EnvironmentFile=/path/to/spendcomb-ha.systemd.env`. Keep each crontab entry on one physical line, and store `state.yaml` and `notify-state.yaml` (mode `0600`) in a persistent directory outside Git:
+Load `/path/to/spendcomb-ha.env` (mode `0600`) with `set -a && . '/path/to/spendcomb-ha.env' && set +a` in cron, or pass `EnvironmentFile=/path/to/spendcomb-ha.env` in a systemd service unit. Keep each crontab entry on one physical line, quote paths, and store `state.yaml` and `notify-state.yaml` (mode `0600`) in a persistent directory outside Git:
 
 ```cron
 # Morning scan and actionable push (writes only notify-state.yaml)
-0 7 * * * . /path/to/spendcomb-ha.env && /path/to/spendcomb scan /path/to/main.bean --config /path/to/spendcomb.yaml --state /path/to/state.yaml --notify home_assistant
+0 7 * * * set -a && . '/path/to/spendcomb-ha.env' && set +a && '/path/to/spendcomb' scan '/path/to/main.bean' --config '/path/to/spendcomb.yaml' --state '/path/to/state.yaml' --notify home_assistant
 
 # Periodic outbound verdict pickup (run dry-run without --write first to verify)
-*/15 * * * * . /path/to/spendcomb-ha.env && /path/to/spendcomb ha-sync /path/to/main.bean --config /path/to/spendcomb.yaml --state /path/to/state.yaml --write
+*/15 * * * * set -a && . '/path/to/spendcomb-ha.env' && set +a && '/path/to/spendcomb' ha-sync '/path/to/main.bean' --config '/path/to/spendcomb.yaml' --state '/path/to/state.yaml' --write
 ```
 
 Run both commands in preview mode first (`--dry-run-notify` on `scan`, and omitting `--write` on `ha-sync`).
@@ -100,7 +103,7 @@ Run both commands in preview mode first (`--dry-run-notify` on `scan`, and omitt
 By default (`allow_local_targets: false`), SpendComb blocks private/loopback IPs and cleartext `http://` URLs.
 
 - If Home Assistant is reachable via public HTTPS (for example `https://homeassistant.example`), leave `allow_local_targets: false`.
-- If SpendComb runs in Docker or on another machine on a trusted LAN and connects to a private-address or local `http://` Home Assistant instance (such as `http://192.0.2.10:8123` or a Docker bridge name), set `allow_local_targets: true` and make sure the container network allows egress to that address and port.
+- If SpendComb runs in Docker or on another machine on a trusted LAN and connects to a local or private-address Home Assistant instance (such as `http://<private-lan-ip>:8123` or a Docker bridge name), set `allow_local_targets: true` and make sure the container network allows egress to that address and port. Plaintext `http://` with `allow_local_targets: true` permits only loopback, RFC 1918, CGNAT, and IPv6 ULA ranges (documentation placeholders such as `192.0.2.x` are rejected over cleartext `http://`).
 - **Global scope warning:** `allow_local_targets: true` applies to **every** remote source (such as SimpleFIN) and **every** notifier (including HTTPS webhooks) configured in that `spendcomb.yaml` file. Enable it only on trusted networks, or run a separate config file for local-only Home Assistant traffic.
 
 ## 8. Operational Limits
@@ -108,5 +111,6 @@ By default (`allow_local_targets: false`), SpendComb blocks private/loopback IPs
 - **Next-sync latency:** Taps are not applied instantly; they take effect on the next `spendcomb ha-sync --write` run.
 - **Lost taps when offline:** If the Home Assistant Companion app is not running or cannot reach Home Assistant when a button is tapped, the event can be dropped.
 - **14-day expiry:** Action tokens expire 14 days (UTC) after issuance and cannot be reused once consumed.
-- **Secret rotation:** Changing `SPENDCOMB_HA_ACTION_SECRET` immediately invalidates every previously sent button that has not yet been synced.
+- **Secret rotation:** Changing `SPENDCOMB_HA_ACTION_SECRET` immediately invalidates every previously sent button that has not yet been synced; those taps classify as `unknown` and are left in `todo.spendcomb_inbox` by `ha-sync --write` until manually deleted.
+- **Button eligibility & inbox cap:** Action buttons are sent only to `mobile_app_*` targets (`Cancel sub` only on `price_hike`, `price_creep`, and `trial_to_paid`, never `zombie_renewal`; other `high`-severity alerts get `Legit` and `Fraud`). `todo.get_items` responses are bounded at `1 MiB`.
 - **Tracking only:** Tapping **Cancel sub** marks the subscription canceled in SpendComb (preserving existing `expected_refund` and `refund_due_by` values); it never contacts the merchant or cancels billing.

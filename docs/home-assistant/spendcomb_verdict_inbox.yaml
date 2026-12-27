@@ -5,6 +5,8 @@ blueprint:
     To-do list for outbound pickup by `spendcomb ha-sync`. Contains no secrets,
     URLs, or network calls.
   domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
   input:
     inbox_entity:
       name: SpendComb Inbox To-do List
@@ -31,10 +33,10 @@ conditions:
       {{
         trigger.event.data is mapping
         and trigger.event.data.get('action') is string
-        and '\n' not in trigger.event.data.action
-        and '\r' not in trigger.event.data.action
+        and '\n' not in trigger.event.data['action']
+        and '\r' not in trigger.event.data['action']
         and (
-          trigger.event.data.action
+          trigger.event.data['action']
           | regex_match('^SPENDCOMB_(LEGIT|FRAUD|CANCEL)_[A-Z2-7]{26}$')
         )
       }}
@@ -44,4 +46,4 @@ actions:
     target:
       entity_id: !input inbox_entity
     data:
-      item: "{{ trigger.event.data.action }}"
+      item: "{{ trigger.event.data['action'] }}"
