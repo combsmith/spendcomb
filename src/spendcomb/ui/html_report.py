@@ -119,6 +119,10 @@ _HTML_TEMPLATE = r"""<!doctype html>
     background: var(--accent); color: #0f172a; border: none; border-radius: 6px;
     padding: 6px 12px; font-size: 0.82rem; font-weight: 700; cursor: pointer;
   }
+  .drawer-btn.secondary {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+  }
+  .storage-note { color: var(--medium); font-size: 0.78rem; }
   .patch-textarea {
     width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
     border-radius: 6px; padding: 10px; font-family: ui-monospace, SFMono-Regular, monospace;
@@ -170,8 +174,20 @@ _HTML_TEMPLATE = r"""<!doctype html>
     </div>
     <div class="drawer-actions">
       <button type="button" class="drawer-btn" id="select-patch-btn">Select all YAML</button>
+      <button type="button" class="drawer-btn secondary" id="download-patch-btn">
+        Download verdicts-patch.yaml
+      </button>
+      <button type="button" class="drawer-btn secondary" id="discard-all-btn">Discard all</button>
     </div>
   </div>
+  <div class="muted" id="download-hint">
+    If no file downloads (some browsers block blob downloads under strict offline policy),
+    copy the YAML from the textarea below.
+  </div>
+  <div class="muted" id="export-status">
+    0 changed since last export — export often to avoid losing work.
+  </div>
+  <div class="storage-note" id="storage-warning" hidden></div>
   <div class="stage-warn" id="drawer-warning" hidden></div>
   <textarea id="patch-export-textarea" class="patch-textarea" readonly rows="10"
     aria-label="Exported YAML verdict patch"></textarea>
@@ -179,6 +195,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
     <span class="cmd-label">Apply Patch Command</span>
     <div><code id="verdict-import-cmd"></code></div>
     <div class="muted" id="verdict-import-note"></div>
+  </div>
+  <div>
+    <span class="cmd-label">Batch CLI Commands</span>
+    <div class="muted" id="batch-cli-note">
+      Fallback only: these shell commands run one by one and are not applied as a single unit.
+    </div>
+    <textarea id="batch-cli-textarea" class="patch-textarea" readonly rows="5"
+      aria-label="Batch CLI commands"></textarea>
   </div>
 </section>
 <h2>Recurring Subscriptions</h2>
@@ -244,6 +268,9 @@ _HTML_TEMPLATE = r"""<!doctype html>
   );
 
   const syntheticRules = new Set(["dormant_account", "zombie_renewal", "refund_overdue"]);
+  const validVerdicts = new Set(["legit", "cancel", "fraud", "ignore"]);
+  const storageKey = data.scan_fingerprint ? "spendcomb:v1:" + String(data.scan_fingerprint) : "";
+  const changedSinceExport = new Set();
   const stagedByTxId = new Map();
   const txMetaById = new Map();
   (data.findings || []).forEach(function (f) {
@@ -603,6 +630,187 @@ _HTML_TEMPLATE = r"""<!doctype html>
 
   const maxPatchRows = 5000;
   const maxPatchBytes = 4 * 1024 * 1024;
+  const storageUnavailableMsg =
+    "Browser storage is unavailable or full — staged decisions will be lost when this page " +
+    "closes. Export often.";
+
+  function getLocalStore() {
+    try {
+      const store = window.localStorage;
+      if (!store) return null;
+      return store;
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function setStorageWarning(msg) {
+    const elWarn = document.getElementById("storage-warning");
+    if (!elWarn) return;
+    elWarn.textContent = msg || "";
+    elWarn.hidden = !msg;
+  }
+
+  function validateRestoredEntry(txId, rawItem) {
+    const meta = txMetaById.get(txId);
+    if (!meta || meta.txConflict || rowHasUnsafeIdentForPatch(meta)) return null;
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) return null;
+    if (rawItem.fingerprint !== meta.fingerprint) return null;
+    let verdict = rawItem.verdict;
+    if (verdict !== null) {
+      if (typeof verdict !== "string" || !validVerdicts.has(verdict)) return null;
+      if (verdict === "cancel" && !refundAmountRe.test(meta.amount)) return null;
+    }
+    let reviewedAt = rawItem.reviewedAt;
+    if (reviewedAt !== null) {
+      if (typeof reviewedAt !== "string" || !isValidIsoDate(reviewedAt)) return null;
+    }
+    if (verdict === null) reviewedAt = null;
+    if (typeof rawItem.note !== "string") return null;
+    if (typeof rawItem.refundAmount !== "string" || typeof rawItem.refundDueBy !== "string") {
+      return null;
+    }
+    const amt = rawItem.refundAmount.trim();
+    const due = rawItem.refundDueBy.trim();
+    if (amt !== "" || due !== "") {
+      if (!refundAmountRe.test(amt) || !isValidIsoDate(due)) return null;
+    }
+    if (verdict === null && rawItem.note === "" && amt === "" && due === "") {
+      return null;
+    }
+    return {
+      verdict: verdict,
+      reviewedAt: reviewedAt,
+      note: rawItem.note,
+      refundAmount: rawItem.refundAmount,
+      refundDueBy: rawItem.refundDueBy
+    };
+  }
+
+  function loadStagedFromStorage() {
+    if (!storageKey) {
+      setStorageWarning(storageUnavailableMsg);
+      return;
+    }
+    const store = getLocalStore();
+    if (!store) {
+      setStorageWarning(storageUnavailableMsg);
+      return;
+    }
+    let rawSaved = null;
+    try {
+      rawSaved = store.getItem(storageKey);
+    } catch (_err) {
+      setStorageWarning(storageUnavailableMsg);
+      return;
+    }
+    if (!rawSaved) return;
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawSaved);
+    } catch (_err) {
+      return;
+    }
+    if (
+      !parsed ||
+      typeof parsed !== "object" ||
+      Array.isArray(parsed) ||
+      parsed.version !== 1 ||
+      !parsed.entries ||
+      typeof parsed.entries !== "object" ||
+      Array.isArray(parsed.entries)
+    ) {
+      return;
+    }
+    Object.keys(parsed.entries).forEach(function (txId) {
+      if (!Object.prototype.hasOwnProperty.call(parsed.entries, txId)) return;
+      const clean = validateRestoredEntry(txId, parsed.entries[txId]);
+      if (clean) stagedByTxId.set(txId, clean);
+    });
+  }
+
+  function saveStagedToStorage() {
+    if (!storageKey) return;
+    const store = getLocalStore();
+    if (!store) {
+      setStorageWarning(storageUnavailableMsg);
+      return;
+    }
+    try {
+      if (stagedByTxId.size === 0) {
+        store.removeItem(storageKey);
+        return;
+      }
+      const entries = {};
+      stagedByTxId.forEach(function (entry, txId) {
+        const meta = txMetaById.get(txId);
+        if (!meta) return;
+        entries[txId] = {
+          fingerprint: meta.fingerprint,
+          verdict: entry.verdict,
+          reviewedAt: entry.reviewedAt,
+          note: entry.note,
+          refundAmount: entry.refundAmount,
+          refundDueBy: entry.refundDueBy
+        };
+      });
+      store.setItem(storageKey, JSON.stringify({ version: 1, entries: entries }));
+    } catch (_err) {
+      setStorageWarning(storageUnavailableMsg);
+    }
+  }
+
+  function updateExportStatus() {
+    const statusEl = document.getElementById("export-status");
+    if (!statusEl) return;
+    statusEl.textContent =
+      changedSinceExport.size +
+      " changed since last export — export often to avoid losing work.";
+  }
+
+  function markChanged(txId) {
+    changedSinceExport.add(txId);
+    saveStagedToStorage();
+    updateExportDrawer();
+  }
+
+  function markExported() {
+    changedSinceExport.clear();
+    updateExportStatus();
+  }
+
+  function buildBatchCliCommands(refundEval) {
+    if (unsafeStatePath) {
+      return "# Cannot render CLI commands: state path contains control characters";
+    }
+    if (unsafeTargetPath) {
+      return "# Cannot render CLI commands: target path contains control characters";
+    }
+    const cmds = [];
+    Array.from(stagedByTxId.keys()).sort().forEach(function (txId) {
+      const entry = stagedByTxId.get(txId);
+      const meta = txMetaById.get(txId);
+      if (!entry || !meta) return;
+      if (entry.verdict) {
+        cmds.push(
+          buildVerdictCmd(meta, entry.verdict, {
+            note: entry.note,
+            reviewedAt: entry.reviewedAt
+          })
+        );
+      }
+      const st = refundEval.statusByTx.get(txId);
+      if (st && st.state === "complete") {
+        cmds.push(
+          buildRefundCmd(meta, {
+            refundAmount: entry.refundAmount.trim(),
+            refundDueBy: entry.refundDueBy.trim()
+          })
+        );
+      }
+    });
+    return cmds.join("\n");
+  }
 
   function updateExportDrawer() {
     const refundEval = evaluateRefunds();
@@ -664,6 +872,8 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const imp = buildVerdictImportCmd();
     document.getElementById("verdict-import-cmd").textContent = imp.cmd;
     document.getElementById("verdict-import-note").textContent = imp.note;
+    document.getElementById("batch-cli-textarea").value = buildBatchCliCommands(refundEval);
+    updateExportStatus();
     syncRowIndicators(refundEval);
   }
 
@@ -674,7 +884,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
       cur[field] = node.value;
       cleanupEntryIfEmpty(txId);
       syncSiblingInputs(txId, field, node.value, node);
-      updateExportDrawer();
+      markChanged(txId);
     });
   }
 
@@ -721,7 +931,7 @@ _HTML_TEMPLATE = r"""<!doctype html>
           cur.reviewedAt = localTodayIso();
         }
         cleanupEntryIfEmpty(f.tx_id);
-        updateExportDrawer();
+        markChanged(f.tx_id);
       });
       btns.appendChild(btn);
     });
@@ -766,10 +976,16 @@ _HTML_TEMPLATE = r"""<!doctype html>
     );
   }
 
-  function buildVerdictCmd(f, verdict) {
+  function buildVerdictCmd(f, verdict, opts) {
     const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
     const fpArg = f.fingerprint ? " --fingerprint=" + shQuote(f.fingerprint) : "";
     let extra = "";
+    if (opts && opts.reviewedAt) {
+      extra += " --reviewed-at=" + shQuote(opts.reviewedAt);
+    }
+    if (opts && opts.note) {
+      extra += " --note=" + shQuote(opts.note);
+    }
     if (verdict === "cancel") {
       const slug = f.subscription_slug || f.merchant_key || f.rule_id;
       extra += " --subscription-slug=" + shQuote(slug);
@@ -796,14 +1012,16 @@ _HTML_TEMPLATE = r"""<!doctype html>
     );
   }
 
-  function buildRefundCmd(f) {
+  function buildRefundCmd(f, opts) {
     const stateArg = data.state_path ? " --state=" + shQuote(data.state_path) : "";
     const slug = f.subscription_slug || f.merchant_key || f.rule_id;
+    const expAmt = opts && opts.refundAmount ? opts.refundAmount : "<AMOUNT>";
+    const dueBy = opts && opts.refundDueBy ? opts.refundDueBy : "<YYYY-MM-DD>";
     let cmd =
       "spendcomb refund set --write" +
       stateArg +
-      " --expected-amount=" + shQuote("<AMOUNT>") +
-      " --due-by=" + shQuote("<YYYY-MM-DD>") +
+      " --expected-amount=" + shQuote(expAmt) +
+      " --due-by=" + shQuote(dueBy) +
       " --account=" + shQuote(f.account) +
       " --currency=" + shQuote(f.currency) +
       " --cadence=" + shQuote(f.cadence || "monthly");
@@ -944,9 +1162,51 @@ _HTML_TEMPLATE = r"""<!doctype html>
     if (typeof ta.setSelectionRange === "function") {
       ta.setSelectionRange(0, ta.value.length);
     }
+    markExported();
+  });
+  document.getElementById("download-patch-btn").addEventListener("click", function () {
+    markExported();
+    try {
+      const yamlText = document.getElementById("patch-export-textarea").value;
+      if (
+        typeof Blob !== "function" ||
+        typeof URL === "undefined" ||
+        typeof URL.createObjectURL !== "function"
+      ) {
+        return;
+      }
+      const blob = new Blob([yamlText], { type: "application/x-yaml;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = el("a");
+      link.href = url;
+      link.download = "verdicts-patch.yaml";
+      link.hidden = true;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      if (typeof URL.revokeObjectURL === "function") {
+        setTimeout(function () {
+          try {
+            URL.revokeObjectURL(url);
+          } catch (_err) {
+            return;
+          }
+        }, 250);
+      }
+    } catch (_err) {
+      return;
+    }
+  });
+  document.getElementById("discard-all-btn").addEventListener("click", function () {
+    stagedByTxId.clear();
+    changedSinceExport.clear();
+    saveStagedToStorage();
+    renderFindings();
+    updateExportDrawer();
   });
   document.getElementById("search-input").addEventListener("input", renderFindings);
   document.getElementById("severity-filter").addEventListener("change", renderFindings);
+  loadStagedFromStorage();
   renderFindings();
   renderSubs();
   updateExportDrawer();
