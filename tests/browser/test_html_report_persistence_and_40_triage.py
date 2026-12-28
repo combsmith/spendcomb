@@ -182,6 +182,9 @@ def test_local_storage_persistence_validation_and_discard(
         assert "TX-UNKNOWN" not in yaml_after
         assert "TX-P1" not in yaml_after
         assert "TX-P2" in yaml_after
+        assert "2 saved staged decision(s)" in (
+            rpage.locator("#storage-warning").text_content() or ""
+        )
 
         for bad_entry in (
             {
@@ -221,16 +224,8 @@ def test_local_storage_persistence_validation_and_discard(
                 "verdict": "legit",
                 "reviewedAt": "2026-12-01",
                 "note": "",
-                "refundAmount": "0",
+                "refundAmount": 10,
                 "refundDueBy": "2026-12-31",
-            },
-            {
-                "fingerprint": "1" * 24,
-                "verdict": "legit",
-                "reviewedAt": "2026-12-01",
-                "note": "",
-                "refundAmount": "10.00",
-                "refundDueBy": "bad-date",
             },
         ):
             payload = {"version": 1, "entries": {"TX-P1": bad_entry}}
@@ -241,7 +236,67 @@ def test_local_storage_persistence_validation_and_discard(
             rpage.reload(wait_until="load")
             nav_count += 1
             assert "TX-P1" not in rpage.locator("#patch-export-textarea").input_value()
+            assert "1 saved staged decision(s)" in (
+                rpage.locator("#storage-warning").text_content() or ""
+            )
         reopened.assert_clean(expected_navigations=nav_count)
+    finally:
+        ctx.close()
+
+
+@pytest.mark.parametrize(
+    ("refund_amount", "refund_due_by"),
+    [
+        ("14.99", ""),
+        ("14.99", "2026-12-3"),
+        ("14.", ""),
+        ("0", "2026-12-31"),
+        ("", "2026-12"),
+    ],
+)
+def test_reload_keeps_decision_with_half_entered_refund(
+    tmp_path: Path,
+    browser_pair: tuple[str, Any],
+    open_report: Callable[..., Any],
+    refund_amount: str,
+    refund_due_by: str,
+) -> None:
+    """A refund still being typed must not discard the verdict and note on reload (#110)."""
+    _engine, browser = browser_pair
+    report = tmp_path / "half.html"
+    write_html_report(_sample_result(), report, state_path=tmp_path / "state.yaml")
+    ctx = browser.new_context()
+    try:
+        session = open_report(report, context=ctx)
+        page = session.page
+        row = page.locator('#findings-body tr[data-tx-id="TX-P1"]').first
+        row.locator('button.stage-btn[data-verdict="cancel"]').click()
+        row.locator(".stage-note").fill("cancel by phone")
+        row.locator(".stage-refund-amt").fill(refund_amount)
+        row.locator(".stage-refund-due").fill(refund_due_by)
+        # A due date on its own must survive too, with no verdict or note beside it.
+        row2 = page.locator('#findings-body tr[data-tx-id="TX-P2"]').first
+        row2.locator(".stage-refund-due").fill("2026-1")
+        if page.locator("#storage-warning").is_visible():
+            pytest.skip("engine does not support file:// localStorage")
+
+        page.reload(wait_until="load")
+
+        cancel_btn = row.locator('button.stage-btn[data-verdict="cancel"]')
+        assert cancel_btn.get_attribute("aria-pressed") == "true"
+        assert row.locator(".stage-note").input_value() == "cancel by phone"
+        assert row.locator(".stage-refund-amt").input_value() == refund_amount
+        assert row.locator(".stage-refund-due").input_value() == refund_due_by
+        assert "Incomplete refund" in (row.locator(".stage-warn").text_content() or "")
+        assert row2.locator(".stage-refund-due").input_value() == "2026-1"
+        assert not page.locator("#storage-warning").is_visible()
+
+        # The verdict exports; the incomplete refund stays out of the YAML and the CLI block.
+        patch = page.locator("#patch-export-textarea").input_value()
+        assert "cancel by phone" in patch
+        assert "expected_refund" not in patch
+        assert "refund set" not in page.locator("#batch-cli-textarea").input_value()
+        session.assert_clean(expected_navigations=2)
     finally:
         ctx.close()
 
