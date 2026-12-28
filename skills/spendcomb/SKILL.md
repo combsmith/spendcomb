@@ -12,7 +12,7 @@ Use SpendComb to audit recurring subscriptions, detect price hikes and duplicate
 ## Core Rules
 
 1. **Deterministic math only.** Never calculate run-rates, medians, percentages, or anomaly thresholds mentally. Always read figures directly from `spendcomb` CLI JSON, the Fava extension, or `spendcomb-mcp` tool responses.
-2. **Read-only by default.** Never pass `--write` or `--allow-write` unless the user explicitly asks to persist a verdict, refund expectation, or Beancount annotation.
+2. **Read-only by default.** Never pass `--write` or `--allow-write` unless the user explicitly asks to persist a verdict, refund expectation, Beancount annotation, or Home Assistant inbox sync (which also clears processed Local To-do items).
 3. **Never leak secrets or raw ledgers.** Keep `state.yaml`, config files, ledger paths, tokens, and API credentials outside Git and public outputs.
 4. **Preserve refund tracking on cancellation.** When recording a `cancel` verdict for a tracked subscription, pass `--subscription-slug` when known (or let Fava/MCP resolve it) so `expected_refund` and `refund_due_by` remain intact for overdue-refund checks. On Beancount scans, SpendComb merges user-owned `subscriptions.bean` rules with `state.yaml` read-only in memory and fails fast on conflicting fields naming both locations.
 
@@ -62,6 +62,10 @@ spendcomb refund clear --write --state state.yaml --target path/to/main.bean str
 
 # Batch-annotate Beancount findings (dry-run without --write; recommend --lookback-days 90 --active-only)
 spendcomb scan path/to/main.bean --lookback-days 90 --active-only --annotate-ledger --write --state state.yaml
+
+# Pull signed Home Assistant Local To-do button taps outbound (dry-run without --write; see docs/home-assistant/README.md)
+spendcomb ha-sync path/to/main.bean --config spendcomb.yaml --state state.yaml
+spendcomb ha-sync path/to/main.bean --config spendcomb.yaml --state state.yaml --write
 ```
 
 ## Optional Fava & MCP Surfaces

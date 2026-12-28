@@ -1,0 +1,49 @@
+blueprint:
+  name: SpendComb Verdict Inbox
+  description: >
+    Queues signed SpendComb notification action IDs into a Home Assistant Local
+    To-do list for outbound pickup by `spendcomb ha-sync`. Contains no secrets,
+    URLs, or network calls.
+  domain: automation
+  homeassistant:
+    min_version: "2024.10.0"
+  input:
+    inbox_entity:
+      name: SpendComb Inbox To-do List
+      description: >
+        Local To-do entity (`local_todo`) where SpendComb action tokens are
+        stored until the next `spendcomb ha-sync --write` run. Avoid cloud-backed
+        to-do integrations.
+      selector:
+        entity:
+          filter:
+            - domain: todo
+              integration: local_todo
+
+mode: queued
+max: 25
+
+triggers:
+  - trigger: event
+    event_type: mobile_app_notification_action
+
+conditions:
+  - condition: template
+    value_template: >-
+      {{
+        trigger.event.data is mapping
+        and trigger.event.data.get('action') is string
+        and '\n' not in trigger.event.data['action']
+        and '\r' not in trigger.event.data['action']
+        and (
+          trigger.event.data['action']
+          | regex_match('^SPENDCOMB_(LEGIT|FRAUD|CANCEL)_[A-Z2-7]{26}$')
+        )
+      }}
+
+actions:
+  - action: todo.add_item
+    target:
+      entity_id: !input inbox_entity
+    data:
+      item: "{{ trigger.event.data['action'] }}"
