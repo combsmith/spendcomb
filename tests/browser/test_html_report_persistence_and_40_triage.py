@@ -277,8 +277,7 @@ def test_reload_keeps_decision_with_half_entered_refund(
         # A due date on its own must survive too, with no verdict or note beside it.
         row2 = page.locator('#findings-body tr[data-tx-id="TX-P2"]').first
         row2.locator(".stage-refund-due").fill("2026-1")
-        if page.locator("#storage-warning").is_visible():
-            pytest.skip("engine does not support file:// localStorage")
+        assert not page.locator("#storage-warning").is_visible()
 
         page.reload(wait_until="load")
 
