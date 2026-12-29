@@ -748,10 +748,10 @@ def _split_meta_value_and_tail(line: str) -> tuple[str, str, str] | None:
     """Split a single metadata line into (prefix, value_token, trailing_comment_and_eol)."""
     eol = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
     body = line[: len(line) - len(eol)] if eol else line
-    match = re.match(r"^([ \t]+[a-z][a-z0-9_-]*:[ \t]*)(.*)$", body)
+    match = re.match(r"[ \t]+[a-z][a-z0-9_-]*:[ \t]*", body)
     if not match:
         return None
-    prefix, rest = match.group(1), match.group(2)
+    prefix, rest = match.group(), body[match.end() :]
     end_idx = _find_unquoted_semicolon(rest)
     val_stripped = rest[:end_idx].rstrip(" \t")
     return prefix, val_stripped, rest[len(val_stripped) :] + eol

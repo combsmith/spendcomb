@@ -18,7 +18,7 @@ _PREFIX_RE = re.compile(
 )
 _STORE_NUM_RE = re.compile(r"^#?\d{3,}$")
 _SHORT_DATE_RE = re.compile(r"^\d{2}/\d{2}$")
-_STAR_CODE_RE = re.compile(r"^\*(?=[A-Za-z0-9]{4,}$)[A-Za-z0-9]*[0-9][A-Za-z0-9]*$")
+_STAR_CODE_RE = re.compile(r"^\*(?=[A-Za-z]*[0-9])[A-Za-z0-9]{4,}$")
 _NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
 
 

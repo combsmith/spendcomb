@@ -22,7 +22,6 @@ _NUMBERED_POSTING_RE = re.compile(
     r"^(?:amount\d+(?:-in|-out|-currency)?|amount(?:-in|-out)\d+|"
     r"currency\d+|balance\d+|account(?:0|[2-9]|\d{2,}))$"
 )
-_DIRECTIVE_RE = re.compile(r"^(\S+)(.*)$")
 _PHYSICAL_LINE_SPLIT_RE = re.compile(r"\r\n|\r|\n")
 
 _FIELD_MAP: dict[str, str] = {
@@ -281,11 +280,8 @@ def _parse_rules_line(state: _RulesState, line_no: int, raw_line: str, errors: l
         return
     if raw_line.startswith(("#", ";")):
         return
-    match = _DIRECTIVE_RE.match(raw_line)
-    if match is None:
-        errors.append(f"line {line_no} (invalid): unrecognized rule line")
-        return
-    name, rest = match.group(1), match.group(2)
+    name = raw_line.split(maxsplit=1)[0]
+    rest = raw_line[len(name) :]
     if name not in _SUPPORTED_DIRECTIVES:
         errors.append(f"line {line_no} ({name}): unsupported directive or rule")
         return
