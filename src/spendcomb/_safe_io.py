@@ -410,7 +410,7 @@ _NON_LOCAL_HTTP_NETS = (
     ipaddress.ip_network("203.0.113.0/24"),
     ipaddress.ip_network("2001:db8::/32"),
 )
-_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")  # NOSONAR(S1313) RFC 6598 block, not a host
 
 
 def _is_local_http_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
