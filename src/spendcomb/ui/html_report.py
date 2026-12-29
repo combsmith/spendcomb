@@ -669,11 +669,12 @@ _HTML_TEMPLATE = r"""<!doctype html>
     if (typeof rawItem.refundAmount !== "string" || typeof rawItem.refundDueBy !== "string") {
       return undefined;
     }
-    const amt = rawItem.refundAmount.trim();
-    const due = rawItem.refundDueBy.trim();
-    if (amt === "" && due === "") return { refundAmount: "", refundDueBy: "" };
-    if (!refundAmountRe.test(amt) || !isValidIsoDate(due)) return undefined;
-    return { refundAmount: amt, refundDueBy: due };
+    // Keep a half-typed refund as saved: evaluateRefunds() flags it on the row and keeps it out
+    // of the YAML patch and CLI commands until both fields are valid.
+    return {
+      refundAmount: rawItem.refundAmount.trim(),
+      refundDueBy: rawItem.refundDueBy.trim()
+    };
   }
 
   function validateRestoredEntry(txId, rawItem) {
@@ -684,7 +685,14 @@ _HTML_TEMPLATE = r"""<!doctype html>
     const vPart = normalizeRestoredVerdict(rawItem, meta);
     const rPart = normalizeRestoredRefund(rawItem);
     if (!vPart || !rPart) return null;
-    if (vPart.verdict === null && rawItem.note === "" && rPart.refundAmount === "") return null;
+    if (
+      vPart.verdict === null &&
+      rawItem.note === "" &&
+      rPart.refundAmount === "" &&
+      rPart.refundDueBy === ""
+    ) {
+      return null;
+    }
     return {
       verdict: vPart.verdict,
       reviewedAt: vPart.reviewedAt,
@@ -729,14 +737,23 @@ _HTML_TEMPLATE = r"""<!doctype html>
     ) {
       return;
     }
+    let droppedCount = 0;
     Object.keys(parsed.entries).forEach(function (txId) {
-      if (!Object.prototype.hasOwnProperty.call(parsed.entries, txId)) return;
       const clean = validateRestoredEntry(txId, parsed.entries[txId]);
       if (clean) {
         stagedByTxId.set(txId, clean);
         changedSinceExport.add(txId);
+      } else {
+        droppedCount += 1;
       }
     });
+    if (droppedCount > 0) {
+      setStorageWarning(
+        droppedCount +
+          " saved staged decision(s) could not be restored (invalid or not matching this " +
+          "report). Review your staged rows before exporting."
+      );
+    }
   }
 
   function saveStagedToStorage() {
